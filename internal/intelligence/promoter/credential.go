@@ -48,6 +48,7 @@ type CredentialPromoter struct {
 	authorID pgtype.UUID
 	aiModel  *string
 	now      func() time.Time
+	composer *GuideComposer // structured enrichment (nil disables)
 }
 
 // CredentialPromoterOption configures a CredentialPromoter.
@@ -61,6 +62,12 @@ func WithCredentialClock(fn func() time.Time) CredentialPromoterOption {
 // WithCredentialAIModel sets the AI model name stamped on created rows.
 func WithCredentialAIModel(model string) CredentialPromoterOption {
 	return func(p *CredentialPromoter) { p.aiModel = &model }
+}
+
+// WithCredentialComposer injects the shared guide composer for structured-enrichment
+// composition on promote (nil leaves promotion deterministic).
+func WithCredentialComposer(c *GuideComposer) CredentialPromoterOption {
+	return func(p *CredentialPromoter) { p.composer = c }
 }
 
 // NewCredentialPromoter creates a credential promoter backed by the given store.
@@ -87,6 +94,7 @@ func (p *CredentialPromoter) Promote(ctx context.Context, recordID uuid.UUID) (P
 		entityType: p.Entity(),
 		notErr:     ErrNotCredentialPathway,
 		loadLabel:  "credential pathway",
+		composer:   p.composer,
 		getExisting: func(ctx context.Context, pgID pgtype.UUID) (gen.CredentialPathway, error) {
 			return p.store.GetCredentialPathwayByIntelRecord(ctx, pgID)
 		},

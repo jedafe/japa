@@ -63,6 +63,7 @@ type HousingPromoter struct {
 	authorID pgtype.UUID
 	aiModel  *string // AI model used for extraction (ADR-088, INTEL-003)
 	now      func() time.Time
+	composer *GuideComposer // structured enrichment (nil disables)
 }
 
 // HousingPromoterOption configures a HousingPromoter.
@@ -76,6 +77,12 @@ func WithHousingClock(fn func() time.Time) HousingPromoterOption {
 // WithHousingAIModel sets the AI model name stamped on created content rows (ADR-088).
 func WithHousingAIModel(model string) HousingPromoterOption {
 	return func(p *HousingPromoter) { p.aiModel = &model }
+}
+
+// WithHousingComposer injects the shared guide composer for structured-enrichment
+// composition on promote (nil leaves promotion deterministic).
+func WithHousingComposer(c *GuideComposer) HousingPromoterOption {
+	return func(p *HousingPromoter) { p.composer = c }
 }
 
 // NewHousingPromoter creates a promoter backed by the given store. The
@@ -105,6 +112,7 @@ func (p *HousingPromoter) Promote(ctx context.Context, recordID uuid.UUID) (Prom
 		entityType: p.Entity(),
 		notErr:     ErrNotHousing,
 		loadLabel:  "housing guide",
+		composer:   p.composer,
 		getExisting: func(ctx context.Context, pgID pgtype.UUID) (gen.HousingGuide, error) {
 			return p.store.GetHousingGuideByIntelRecord(ctx, pgID)
 		},

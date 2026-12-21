@@ -112,6 +112,7 @@ type UniversityPromoter struct {
 	enqueuer SpaceAutoPopulateEnqueuer // nil = no enrichment enqueue
 	aiModel  *string                   // AI model used for extraction (ADR-088, INTEL-003)
 	now      func() time.Time
+	composer *GuideComposer // structured enrichment (nil disables)
 }
 
 // UniversityPromoterOption configures a UniversityPromoter.
@@ -131,6 +132,12 @@ func WithUniversityAIModel(model string) UniversityPromoterOption {
 // space:auto_populate (Wikidata enrichment) for created universities.
 func WithUniversityEnqueuer(e SpaceAutoPopulateEnqueuer) UniversityPromoterOption {
 	return func(p *UniversityPromoter) { p.enqueuer = e }
+}
+
+// WithUniversityComposer injects the shared guide composer for structured-enrichment
+// composition on promote (nil leaves promotion deterministic).
+func WithUniversityComposer(c *GuideComposer) UniversityPromoterOption {
+	return func(p *UniversityPromoter) { p.composer = c }
 }
 
 // NewUniversityPromoter creates a promoter backed by the given store.
@@ -160,6 +167,7 @@ func (p *UniversityPromoter) Promote(ctx context.Context, recordID uuid.UUID) (P
 		entityType: p.Entity(),
 		notErr:     ErrNotUniversity,
 		loadLabel:  "university intel link",
+		composer:   p.composer,
 		getExisting: func(ctx context.Context, pgID pgtype.UUID) (gen.UniversityIntelLink, error) {
 			return p.store.GetUniversityIntelLinkByIntelRecord(ctx, pgID)
 		},

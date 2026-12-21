@@ -63,6 +63,7 @@ type TaxPromoter struct {
 	authorID pgtype.UUID // system/automation user credited as the guide author
 	aiModel  *string     // AI model used for extraction (ADR-088, INTEL-003)
 	now      func() time.Time
+	composer *GuideComposer // structured enrichment (nil disables)
 }
 
 // TaxPromoterOption configures a TaxPromoter.
@@ -76,6 +77,12 @@ func WithTaxClock(fn func() time.Time) TaxPromoterOption {
 // WithTaxAIModel sets the AI model name stamped on created content rows (ADR-088).
 func WithTaxAIModel(model string) TaxPromoterOption {
 	return func(p *TaxPromoter) { p.aiModel = &model }
+}
+
+// WithTaxComposer injects the shared guide composer for structured-enrichment
+// composition on promote (nil leaves promotion deterministic).
+func WithTaxComposer(c *GuideComposer) TaxPromoterOption {
+	return func(p *TaxPromoter) { p.composer = c }
 }
 
 // NewTaxPromoter creates a promoter backed by the given store. The ID
@@ -105,6 +112,7 @@ func (p *TaxPromoter) Promote(ctx context.Context, recordID uuid.UUID) (PromoteR
 		entityType: p.Entity(),
 		notErr:     ErrNotTax,
 		loadLabel:  "tax obligation guide",
+		composer:   p.composer,
 		getExisting: func(ctx context.Context, pgID pgtype.UUID) (gen.TaxObligationGuide, error) {
 			return p.store.GetTaxObligationGuideByIntelRecord(ctx, pgID)
 		},

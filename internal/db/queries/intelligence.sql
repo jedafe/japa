@@ -274,6 +274,19 @@ SET extracted = $2,
     last_verified_at = now()
 WHERE id = $1;
 
+
+-- name: UpdateIntelRecordEnrichedExtraction :exec
+-- Composition-enrichment write-back (spec: composition engine, 2026-12-21):
+-- replaces the extracted payload with the supplement/facts-merged version
+-- WITHOUT advancing pipeline_generation and WITHOUT touching verification
+-- timestamps. Enrichment is additive machine data layered on the same
+-- extraction snapshot — pipeline edges carrying the extraction-time
+-- generation remain valid against it, unlike reviewer edits or re-extraction
+-- which genuinely advance the snapshot (and do bump).
+UPDATE intel_records
+SET extracted = $2
+WHERE id = $1;
+
 -- name: UpdateIntelRecordExternalExtraction :exec
 -- External-extraction merge write (specs/2026-12-14-external-intel-extraction.md):
 -- one-shot update of the merged extraction payload, the recomputed

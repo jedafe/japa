@@ -67,6 +67,7 @@ type CommunityOrgPromoter struct {
 	authorID pgtype.UUID // system/automation user for review-log actor
 	aiModel  *string     // AI model used for extraction (ADR-088, INTEL-003)
 	now      func() time.Time
+	composer *GuideComposer // structured enrichment (nil disables)
 }
 
 // CommunityOrgPromoterOption configures a CommunityOrgPromoter.
@@ -81,6 +82,12 @@ func WithCommunityOrgClock(fn func() time.Time) CommunityOrgPromoterOption {
 // (ADR-088).
 func WithCommunityOrgAIModel(model string) CommunityOrgPromoterOption {
 	return func(p *CommunityOrgPromoter) { p.aiModel = &model }
+}
+
+// WithCommunityOrgComposer injects the shared guide composer for structured-enrichment
+// composition on promote (nil leaves promotion deterministic).
+func WithCommunityOrgComposer(c *GuideComposer) CommunityOrgPromoterOption {
+	return func(p *CommunityOrgPromoter) { p.composer = c }
 }
 
 // NewCommunityOrgPromoter creates a promoter backed by the given store. The
@@ -111,6 +118,7 @@ func (p *CommunityOrgPromoter) Promote(ctx context.Context, recordID uuid.UUID) 
 		entityType: p.Entity(),
 		notErr:     ErrNotCommunityOrg,
 		loadLabel:  "community organisation",
+		composer:   p.composer,
 		getExisting: func(ctx context.Context, pgID pgtype.UUID) (gen.CommunityOrganisation, error) {
 			return p.store.GetCommunityOrganisationByIntelRecord(ctx, pgID)
 		},

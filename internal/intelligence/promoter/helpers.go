@@ -7,15 +7,19 @@ package promoter
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgtype"
 
+	"github.com/jedafe/japa/internal/ai"
 	"github.com/jedafe/japa/internal/content"
 	"github.com/jedafe/japa/internal/db/gen"
 	"github.com/jedafe/japa/internal/intelligence/extractor"
+	"github.com/jedafe/japa/internal/intelligence/extractor/schemas"
 )
 
 // PersonaResolver is the minimal interface a promoter store needs to resolve
@@ -114,9 +118,77 @@ type domainPromoteOps[E any] struct {
 	entityType  string
 	notErr      error
 	loadLabel   string
+	composer    *GuideComposer // nil disables structured-enrichment composition
 	getExisting func(ctx context.Context, pgID pgtype.UUID) (E, error)
 	createPath  func(ctx context.Context, record gen.IntelRecord, source gen.IntelSource, ext extractor.Extraction) (PromoteResult, error)
 	updatePath  func(ctx context.Context, record gen.IntelRecord, existing E, ext extractor.Extraction) (PromoteResult, error)
+}
+
+// extractionWritebacker is the write-back surface the enrichment step needs.
+// The concrete stores satisfy it; test mocks that do not simply skip
+// persistence (the in-memory enrichment still drives projection either way).
+type extractionWritebacker interface {
+	UpdateIntelRecordEnrichedExtraction(ctx context.Context, arg gen.UpdateIntelRecordEnrichedExtractionParams) error
+}
+
+// enrichExtractionViaComposition runs one enrich-mode composition turn and
+// merges the result into a copy of the extraction: schema supplement and
+// additional facts fill-empty, then the composition marker stamps provenance.
+// The input extraction is never mutated — the caller swaps the reference.
+func enrichExtractionViaComposition(ctx context.Context, composer *GuideComposer, source gen.IntelSource, record gen.IntelRecord, ext extractor.Extraction) (extractor.Extraction, error) {
+	schema, ok := schemas.ForEntityType(record.EntityType)
+	if !ok {
+		return nil, fmt.Errorf("composer: no schema registered for entity type %q", record.EntityType)
+	}
+
+	title := stringField(ext, "title")
+	if title == "" {
+		title = source.Name
+	}
+
+	composed, err := composer.ComposeEnrich(ctx, ComposeInput{
+		EntityType: record.EntityType,
+		Title:      title,
+		Extraction: ext,
+		SourceURL:  source.SourceUrl,
+		SourceName: source.Name,
+		Schema:     schema,
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	// Copy-on-merge: callers upstream may hold the original reference.
+	merged := make(extractor.Extraction, len(ext)+len(composed.Supplement)+len(composed.Facts)+1)
+	for k, v := range ext {
+		merged[k] = v
+	}
+	merged = mergeSupplementFillEmpty(merged, composed.Supplement)
+	merged = mergeFactsFillEmpty(merged, composed.Facts)
+	merged[compositionMarkerKey] = compositionMarker("enrich", 0, time.Now())
+
+	return merged, nil
+}
+
+// writeBackEnrichedExtraction persists the enriched payload onto the intel
+// record. The query deliberately does NOT advance pipeline_generation:
+// enrichment is additive machine data over the same extraction snapshot, so
+// pipeline edges carrying the extraction-time generation remain valid — a
+// bump would stale-skip the very retries that must complete the projection.
+func writeBackEnrichedExtraction(ctx context.Context, wb extractionWritebacker, record gen.IntelRecord, ext extractor.Extraction) error {
+	payload, err := json.Marshal(ext)
+	if err != nil {
+		return fmt.Errorf("promoter: marshal enriched extraction: %w", err)
+	}
+
+	if err := wb.UpdateIntelRecordEnrichedExtraction(ctx, gen.UpdateIntelRecordEnrichedExtractionParams{
+		ID:        record.ID,
+		Extracted: payload,
+	}); err != nil {
+		return fmt.Errorf("promoter: write back enriched extraction: %w", err)
+	}
+
+	return nil
 }
 
 // promoteDomain is the shared Promote skeleton for the domain promoters:
@@ -147,6 +219,36 @@ func promoteDomain[E any](ctx context.Context, store intelReader, recordID uuid.
 	source, err := store.GetIntelSource(ctx, record.SourceID)
 	if err != nil {
 		return PromoteResult{}, fmt.Errorf("promoter: load intel source: %w", err)
+	}
+
+	// Structured-enrichment composition (operator directive 2026-12-21): the
+	// landing-page extraction only evidences what one captured page states —
+	// the multi-page corpus almost always carries more schema fields plus the
+	// reader-relevant facts no schema declares. One bounded enrich-mode turn
+	// fills both, the merged payload drives projection in-memory here, and
+	// the write-back persists it onto the intel record so every downstream
+	// consumer (Studio guide generation, admin views) reads the enriched
+	// truth. The _compose marker is the recompose trigger: present = skip,
+	// and re-crawls wipe it wholesale, so extraction advances re-enrich
+	// naturally. Capacity saturation propagates as a retryable failure — a
+	// busy cli must never silently pin the sparse extraction.
+	if ops.composer != nil && !hasCompositionMarker(ext) {
+		enriched, enrichErr := enrichExtractionViaComposition(ctx, ops.composer, source, record, ext)
+		if enrichErr != nil {
+			if errors.Is(enrichErr, ai.ErrCliBusy) {
+				return PromoteResult{}, fmt.Errorf("promoter: enrichment capacity: %w", enrichErr)
+			}
+			slog.Warn("promoter: enrichment composition failed — projecting unenriched extraction",
+				"entity_type", record.EntityType, "record", recordID, "error", enrichErr)
+		} else {
+			ext = enriched
+			if wb, ok := store.(extractionWritebacker); ok {
+				if writeErr := writeBackEnrichedExtraction(ctx, wb, record, ext); writeErr != nil {
+					slog.Warn("promoter: enrichment write-back failed — enrichment is projection-only",
+						"record", recordID, "error", writeErr)
+				}
+			}
+		}
 	}
 
 	// Does a projection row already exist for this intel record? A not-found

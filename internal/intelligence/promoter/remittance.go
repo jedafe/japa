@@ -73,6 +73,7 @@ type RemittancePromoter struct {
 	store    RemittanceStore
 	authorID pgtype.UUID // system/automation user for review-log actor
 	now      func() time.Time
+	composer *GuideComposer // structured enrichment (nil disables)
 }
 
 // RemittancePromoterOption configures a RemittancePromoter.
@@ -81,6 +82,12 @@ type RemittancePromoterOption func(*RemittancePromoter)
 // WithRemittanceClock overrides the clock used for timestamps (tests).
 func WithRemittanceClock(fn func() time.Time) RemittancePromoterOption {
 	return func(p *RemittancePromoter) { p.now = fn }
+}
+
+// WithRemittanceComposer injects the shared guide composer for structured-enrichment
+// composition on promote (nil leaves promotion deterministic).
+func WithRemittanceComposer(c *GuideComposer) RemittancePromoterOption {
+	return func(p *RemittancePromoter) { p.composer = c }
 }
 
 // NewRemittancePromoter creates a promoter backed by the given store. The
@@ -114,6 +121,7 @@ func (p *RemittancePromoter) Promote(ctx context.Context, recordID uuid.UUID) (P
 		entityType: p.Entity(),
 		notErr:     ErrNotRemittance,
 		loadLabel:  "remittance rate",
+		composer:   p.composer,
 		getExisting: func(ctx context.Context, pgID pgtype.UUID) (gen.RemittanceRate, error) {
 			return p.store.GetRemittanceRateByIntelRecord(ctx, pgID)
 		},

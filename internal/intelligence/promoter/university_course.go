@@ -13,6 +13,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"regexp"
 	"strings"
 	"time"
@@ -20,6 +21,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgtype"
 
+	"github.com/jedafe/japa/internal/ai"
 	"github.com/jedafe/japa/internal/content"
 	"github.com/jedafe/japa/internal/db/gen"
 	"github.com/jedafe/japa/internal/intelligence/extractor"
@@ -59,9 +61,10 @@ type UniversityCourseTxStore interface {
 // UniversityCoursePromoter promotes university_course intel_records into
 // university_course_offerings rows.
 type UniversityCoursePromoter struct {
-	store   UniversityCourseStore
-	aiModel *string
-	now     func() time.Time
+	store    UniversityCourseStore
+	aiModel  *string
+	now      func() time.Time
+	composer *GuideComposer // structured enrichment (nil disables)
 }
 
 // UniversityCoursePromoterOption configures a UniversityCoursePromoter.
@@ -75,6 +78,12 @@ func WithUniversityCourseClock(fn func() time.Time) UniversityCoursePromoterOpti
 // WithUniversityCourseAIModel sets the AI model name (ADR-088).
 func WithUniversityCourseAIModel(model string) UniversityCoursePromoterOption {
 	return func(p *UniversityCoursePromoter) { p.aiModel = &model }
+}
+
+// WithUniversityCourseComposer injects the shared guide composer for
+// structured-enrichment composition on promote (nil leaves promotion deterministic).
+func WithUniversityCourseComposer(c *GuideComposer) UniversityCoursePromoterOption {
+	return func(p *UniversityCoursePromoter) { p.composer = c }
 }
 
 // NewUniversityCoursePromoter creates a promoter backed by the given store.
@@ -124,6 +133,30 @@ func (p *UniversityCoursePromoter) promote(ctx context.Context, recordID uuid.UU
 	ext, err := parseExtraction(record.Extracted)
 	if err != nil {
 		return PromoteResult{}, fmt.Errorf("promoter: parse extracted: %w", err)
+	}
+
+	// Structured-enrichment composition — same marker-triggered flow the
+	// shared promoteDomain skeleton runs for the table-projection domains.
+	if p.composer != nil && !hasCompositionMarker(ext) {
+		source, srcErr := p.store.GetIntelSource(ctx, record.SourceID)
+		if srcErr != nil {
+			return PromoteResult{}, fmt.Errorf("promoter: load intel source: %w", srcErr)
+		}
+		enriched, enrichErr := enrichExtractionViaComposition(ctx, p.composer, source, record, ext)
+		switch {
+		case enrichErr != nil && errors.Is(enrichErr, ai.ErrCliBusy):
+			return PromoteResult{}, fmt.Errorf("promoter: enrichment capacity: %w", enrichErr)
+		case enrichErr != nil:
+			slog.Warn("promoter: enrichment composition failed — projecting unenriched extraction",
+				"record", recordID, "error", enrichErr)
+		default:
+			ext = enriched
+			if wb, ok := p.store.(extractionWritebacker); ok {
+				if writeErr := writeBackEnrichedExtraction(ctx, wb, record, ext); writeErr != nil {
+					slog.Warn("promoter: enrichment write-back failed", "record", recordID, "error", writeErr)
+				}
+			}
+		}
 	}
 
 	uniID, uniSlug, err := p.resolveUniversity(ctx, ext)

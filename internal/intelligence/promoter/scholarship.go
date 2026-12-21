@@ -279,6 +279,9 @@ func (p *ScholarshipPromoter) createPath(ctx context.Context, record gen.IntelRe
 	if composeErr != nil {
 		return PromoteResult{}, fmt.Errorf("promoter: composition capacity: %w", composeErr)
 	}
+	if composedBody != "" {
+		record = p.writeBackEnriched(ctx, record, ext)
+	}
 
 	// status='approved' is itself proof of the human boundary crossing. The
 	// reviewer id normally rides the promote payload so HITL provenance can be
@@ -595,6 +598,7 @@ func (p *ScholarshipPromoter) updatePath(ctx context.Context, record gen.IntelRe
 				// extraction — a fill-empty-only merge can surface new
 				// columns (deadline, application_url) the first pass missed.
 				effectiveExt = enriched
+				record = p.writeBackEnriched(ctx, record, effectiveExt)
 				params, changed = buildUpdateParams(existing, effectiveExt, effectiveOverrides)
 				params.ConfidenceOverall = record.ConfidenceOverall
 				params.FreshnessScore = freshScore
@@ -1206,7 +1210,31 @@ func (p *ScholarshipPromoter) composeBodyAndEnrich(ctx context.Context, source g
 		return "", ext, nil
 	}
 
-	return composed.Body, mergeSupplementFillEmpty(ext, composed.Supplement), nil
+	merged := mergeSupplementFillEmpty(ext, composed.Supplement)
+	merged = mergeFactsFillEmpty(merged, composed.Facts)
+	merged[compositionMarkerKey] = compositionMarker("guide", 0, time.Now())
+
+	return composed.Body, merged, nil
+}
+
+// writeBackEnriched persists the composition-enriched extraction onto the
+// intel record and returns the record unchanged — the write does not advance
+// pipeline_generation, so the copy the transaction staleness checks compare
+// against stays valid. Write failure degrades to projection-only enrichment:
+// the in-memory extraction still drives the projection, the unpersisted
+// marker simply means a later promote composes again.
+func (p *ScholarshipPromoter) writeBackEnriched(ctx context.Context, record gen.IntelRecord, ext extractor.Extraction) gen.IntelRecord {
+	wb, ok := p.store.(extractionWritebacker)
+	if !ok {
+		return record
+	}
+
+	if err := writeBackEnrichedExtraction(ctx, wb, record, ext); err != nil {
+		slog.Warn("promoter: enrichment write-back failed — enrichment is projection-only",
+			"record", pgToUUID(record.ID), "error", err)
+	}
+
+	return record
 }
 
 // bodyForGuide returns the composed body when composition produced one, the

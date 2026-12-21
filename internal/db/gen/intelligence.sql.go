@@ -3221,6 +3221,29 @@ func (q *Queries) UpdateIntelRecordConfidence(ctx context.Context, arg UpdateInt
 	return err
 }
 
+const updateIntelRecordEnrichedExtraction = `-- name: UpdateIntelRecordEnrichedExtraction :exec
+UPDATE intel_records
+SET extracted = $2
+WHERE id = $1
+`
+
+type UpdateIntelRecordEnrichedExtractionParams struct {
+	ID        pgtype.UUID     `json:"id"`
+	Extracted json.RawMessage `json:"extracted"`
+}
+
+// Composition-enrichment write-back (spec: composition engine, 2026-12-21):
+// replaces the extracted payload with the supplement/facts-merged version
+// WITHOUT advancing pipeline_generation and WITHOUT touching verification
+// timestamps. Enrichment is additive machine data layered on the same
+// extraction snapshot — pipeline edges carrying the extraction-time
+// generation remain valid against it, unlike reviewer edits or re-extraction
+// which genuinely advance the snapshot (and do bump).
+func (q *Queries) UpdateIntelRecordEnrichedExtraction(ctx context.Context, arg UpdateIntelRecordEnrichedExtractionParams) error {
+	_, err := q.db.Exec(ctx, updateIntelRecordEnrichedExtraction, arg.ID, arg.Extracted)
+	return err
+}
+
 const updateIntelRecordExternalExtraction = `-- name: UpdateIntelRecordExternalExtraction :exec
 UPDATE intel_records
 SET extracted = $2,

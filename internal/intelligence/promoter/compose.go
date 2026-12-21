@@ -101,6 +101,12 @@ type ComposeInput struct {
 type ComposeResult struct {
 	Body       string
 	Supplement extractor.Extraction
+	// Facts carries evidenced non-schema keys — reader-relevant facts the
+	// entity schema does not declare (the exhaustive-structured-data
+	// directive) plus fuzzy shadows of typed fields (deadline_text when the
+	// material states "early October" rather than an ISO date). Same
+	// evidence discipline as the supplement: no verbatim quote, no fact.
+	Facts extractor.Extraction
 }
 
 // Compose runs one generation turn and parses its output. Errors are
@@ -146,6 +152,135 @@ func (c *GuideComposer) Compose(ctx context.Context, in ComposeInput) (ComposeRe
 	return parseComposeOutput(text, in.Schema)
 }
 
+// ComposeEnrich runs the structured-enrichment variant for entities whose
+// projection carries no prose body (visa routes, jobs, housing, remittance —
+// their reader-facing guides generate downstream from the extraction). The
+// turn is supplement-only: no markdown, just the schema-fill and additional
+// facts JSON over the same multi-page source material. That keeps the cost
+// of structured exhaustiveness proportional — these turns run at roughly
+// half the guide-mode token budget and skip the body-substance gate.
+func (c *GuideComposer) ComposeEnrich(ctx context.Context, in ComposeInput) (ComposeResult, error) {
+	if c == nil || c.gateway == nil {
+		return ComposeResult{}, fmt.Errorf("composer: gateway not wired")
+	}
+
+	var passages []composePassage
+	if c.contexts != nil {
+		passages = c.contexts.build(ctx, in.SourceURL, in.Title)
+	}
+
+	prompt := buildEnrichPrompt(in, passages)
+
+	timeout := c.timeout
+	if timeout <= 0 {
+		timeout = 8 * time.Minute
+	}
+	callCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	maxTokens := c.maxTokens / 2
+	if maxTokens < 2048 {
+		maxTokens = 2048
+	}
+
+	resp, err := c.gateway.ChatWithTools(callCtx, "content_generation", ai.ChatWithToolsRequest{
+		Messages:  []ai.ChatMessage{{Role: "user", Content: prompt}},
+		Model:     c.model,
+		MaxTokens: maxTokens,
+		OneShot:   true,
+	})
+	if err != nil {
+		return ComposeResult{}, fmt.Errorf("composer: enrich dispatch: %w", err)
+	}
+
+	text := strings.TrimSpace(resp.Content)
+	if text == "" {
+		return ComposeResult{}, fmt.Errorf("composer: enrich returned empty text")
+	}
+
+	return parseEnrichOutput(text, in.Schema)
+}
+
+// parseEnrichOutput validates the supplement-only output: a bare JSON object,
+// optionally fenced. An honest empty object is success, not failure — when
+// the extraction is already complete there is nothing to add, and the
+// composition marker must still stamp or every future promote would retry
+// the turn forever. Invalid JSON IS failure: the turn broke its contract and
+// no provenance should persist.
+func parseEnrichOutput(text string, schema schemas.EntitySchema) (ComposeResult, error) {
+	raw := strings.TrimSpace(text)
+	raw = strings.TrimPrefix(raw, "```json")
+	raw = strings.TrimPrefix(raw, "```")
+	raw = strings.TrimSuffix(raw, "```")
+	raw = strings.TrimSpace(raw)
+
+	var parsed map[string]extriple.Triple
+	if err := json.Unmarshal([]byte(raw), &parsed); err != nil {
+		return ComposeResult{}, fmt.Errorf("composer: enrich output is not a JSON object: %w", err)
+	}
+
+	result := ComposeResult{Supplement: extractor.Extraction{}, Facts: extractor.Extraction{}}
+	routeStructuredFields(parsed, schema, result.Supplement, result.Facts)
+	return result, nil
+}
+
+// buildEnrichPrompt assembles the supplement-only contract: same corpus,
+// same evidence discipline, no prose deliverable.
+func buildEnrichPrompt(in ComposeInput, passages []composePassage) string {
+	var b strings.Builder
+
+	extractedLines := renderExtractionForPrompt(in.Extraction)
+	schemaFields := renderSchemaFieldList(in.Schema)
+	today := time.Now().UTC().Format("2006-01-02")
+
+	b.WriteString("You are enriching structured data for JapaConnect, a platform serving\n")
+	b.WriteString("people planning to relocate abroad. Your output is machine-consumed JSON —\n")
+	b.WriteString("no prose, no markdown, no commentary.\n\n")
+
+	fmt.Fprintf(&b, "ENTITY TYPE: %s\nTITLE: %s\nOFFICIAL SOURCE URL: %s\nTODAY'S DATE: %s\n\n", in.EntityType, in.Title, in.SourceURL, today)
+
+	b.WriteString("ALREADY-EXTRACTED STRUCTURED DATA (machine extraction from the source):\n")
+	b.WriteString(extractedLines)
+	b.WriteString("\n\n")
+
+	if len(passages) > 0 {
+		b.WriteString("SOURCE MATERIAL — the authoritative corpus, fetched by the platform from\n")
+		b.WriteString("the official site and its detail pages. Every value you emit must come from\n")
+		b.WriteString("these passages or the extracted data above — never from memory or the wider web.\n\n")
+		for i, p := range passages {
+			fmt.Fprintf(&b, "=== PASSAGE %d — %s ===\n%s\n\n", i+1, p.URL, p.Text)
+		}
+	} else {
+		b.WriteString("SOURCE MATERIAL: none could be fetched. Emit only what the extracted data\n")
+		b.WriteString("above already supports — which means almost certainly nothing ({}).\n\n")
+	}
+
+	b.WriteString(`YOUR TASK: output one single JSON object mapping field names to extraction
+triples {"value": ..., "confidence": 0..1, "evidence": "verbatim quote from the source material"}.
+
+The object carries two kinds of keys:
+
+(a) SCHEMA FIELDS — only from this list, only where the already-extracted data
+above is null or missing, only where the material states the value verbatim:
+` + schemaFields + `
+Use ISO 3166-1 alpha-3 codes for country_array fields, ISO 8601 dates, arrays
+for text_array fields.
+
+(b) ADDITIONAL FACTS — any other reader-relevant fact the material states
+verbatim but the schema has no field for: amounts, deadlines, requirements,
+process steps, quotas, fees, contact channels — anything a reader comparing
+options would want structured. snake_case keys. When a schema field's real
+value cannot fit its strict type (a fuzzy deadline, a fee range), emit it as
+the field name with a _text suffix instead. Never fabricate precision.
+
+Every key requires the verbatim evidence quote; unevidenced keys are discarded.
+If nothing beyond the already-extracted data is evidenced, output {}.
+Output ONLY the JSON object — no fencing, no explanation, nothing else.
+`)
+
+	return b.String()
+}
+
 // parseComposeOutput splits the delimiter contract and validates the
 // supplement against the schema. The body must be substantive — a turn
 // that echoes back a stub-length answer has not composed anything worth
@@ -181,22 +316,121 @@ func parseComposeOutput(text string, schema schemas.EntitySchema) (ComposeResult
 		return result, nil
 	}
 
+	result.Facts = extractor.Extraction{}
+	routeStructuredFields(parsed, schema, result.Supplement, result.Facts)
+
+	return result, nil
+}
+
+// routeStructuredFields distributes validated output keys into the schema
+// supplement or the additional-facts channel. Shared by the guide-mode and
+// enrich-mode parsers — the validation rules are one contract.
+func routeStructuredFields(parsed map[string]extriple.Triple, schema schemas.EntitySchema, supplement, facts extractor.Extraction) {
 	schemaFields := make(map[string]schemas.FieldSpec, len(schema.Fields))
 	for _, f := range schema.Fields {
 		schemaFields[f.Name] = f
 	}
 
+	factCount := 0
 	for name, triple := range parsed {
-		if _, ok := schemaFields[name]; !ok {
-			continue // never invent fields outside the schema
-		}
 		if triple.Value == nil || triple.Evidence == nil || *triple.Evidence == "" {
 			continue // same evidence discipline as extraction
 		}
-		result.Supplement[name] = triple
+		if _, ok := schemaFields[name]; ok {
+			supplement[name] = triple
+			continue
+		}
+		// Non-schema keys are additional facts — the exhaustiveness channel.
+		// Shape-validated and count-bounded so a malformed turn cannot smear
+		// garbage into the extraction payload; the marker key itself is
+		// reserved so a turn can never mint its own composed provenance.
+		if name == compositionMarkerKey || !validFactKey(name) || !validFactValue(triple.Value) {
+			continue
+		}
+		if factCount >= maxComposeFacts {
+			break
+		}
+		facts[name] = triple
+		factCount++
 	}
+}
 
-	return result, nil
+// compositionMarkerKey is the extraction key stamping composition provenance.
+// Its presence means this extraction payload already passed through
+// composition — re-crawls wipe it wholesale, which is exactly the recompose
+// trigger. Triple-shaped so parseExtraction round-trips it cleanly.
+const compositionMarkerKey = "_compose"
+
+// maxComposeFacts bounds the additional-facts channel per composition.
+const maxComposeFacts = 30
+
+// validFactKey accepts snake_case field names — the same shape schema fields
+// use — so facts stay machine-consumable downstream.
+func validFactKey(name string) bool {
+	if len(name) < 3 || len(name) > 48 {
+		return false
+	}
+	for i, r := range name {
+		switch {
+		case r >= 'a' && r <= 'z':
+		case r >= '0' && r <= '9' && i > 0:
+		case r == '_' && i > 0:
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+// validFactValue bounds fact values to plain data a reader benefits from:
+// scalars or string arrays. Objects are rejected — structured sub-shapes
+// belong in schema fields, not the exhaustiveness channel.
+func validFactValue(v any) bool {
+	switch t := v.(type) {
+	case string:
+		return len(t) > 0 && len(t) < 2000
+	case float64, bool:
+		return true
+	case []any:
+		if len(t) == 0 || len(t) > 40 {
+			return false
+		}
+		for _, e := range t {
+			s, ok := e.(string)
+			if !ok || s == "" {
+				return false
+			}
+		}
+		return true
+	}
+	return false
+}
+
+// hasCompositionMarker reports whether the extraction payload already
+// carries composition provenance.
+func hasCompositionMarker(ext extractor.Extraction) bool {
+	_, ok := ext[compositionMarkerKey]
+	return ok
+}
+
+// compositionMarker builds the provenance triple stamped into write-backs.
+func compositionMarker(mode string, passages int, now time.Time) extractor.FieldExtraction {
+	evidence := "machine composition provenance"
+	return extractor.FieldExtraction{
+		Value: map[string]any{
+			"at":       now.UTC().Format(time.RFC3339),
+			"mode":     mode,
+			"passages": passages,
+		},
+		Confidence: 1,
+		Evidence:   &evidence,
+	}
+}
+
+// mergeFactsFillEmpty adopts additional facts the extraction lacks — same
+// fill-empty discipline as the supplement merge.
+func mergeFactsFillEmpty(ext extractor.Extraction, facts extractor.Extraction) extractor.Extraction {
+	return mergeSupplementFillEmpty(ext, facts)
 }
 
 // mergeSupplementFillEmpty adopts supplement fields the extraction lacks.
@@ -292,15 +526,32 @@ WRITING DISCIPLINE — absolute rules:
 
 DELIVERABLE 2: after the guide, output exactly one line containing only
 ` + supplementDelimiter + `
-then a single JSON object mapping schema field names to extraction triples
+then a single JSON object mapping field names to extraction triples
 {"value": ..., "confidence": 0..1, "evidence": "verbatim quote from the source material"}.
-Include ONLY fields from this schema list, ONLY where the already-extracted
-data above is null or missing, and ONLY where the source material states
-the value verbatim:
+
+The JSON object carries two kinds of keys:
+
+(a) SCHEMA FIELDS — only from this list, only where the already-extracted
+data above is null or missing, only where the material states the value
+verbatim:
 ` + schemaFields + `
 Use ISO 3166-1 alpha-3 codes for country_array fields, ISO 8601 dates, arrays
-for text_array fields. If no additional fields are evidenced, output {} after
-the delimiter. Output nothing after the JSON object.
+for text_array fields.
+
+(b) ADDITIONAL FACTS — any other reader-relevant fact the material states
+verbatim but the schema has no field for: stipend amounts, benefit breakdowns,
+dependents policy, selection criteria, interview process, service obligations,
+application opening dates, number of rounds — anything a reader comparing
+offers would want structured. Use snake_case keys. IMPORTANT: when a schema
+field's real value cannot fit its strict type — a deadline stated as
+"early October annually" rather than an exact date, a fee stated as a range —
+emit it as the field name with a _text suffix (deadline_text, application_fee_text)
+instead of forcing it into the typed field. Never fabricate precision the
+material does not state.
+
+Every key — schema or fact — requires the verbatim evidence quote; unevidenced
+keys are discarded. If nothing is evidenced, output {} after the delimiter.
+Output nothing after the JSON object.
 `)
 
 	return b.String()
@@ -315,6 +566,9 @@ func renderExtractionForPrompt(ext extractor.Extraction) string {
 	}
 	var b strings.Builder
 	for name, triple := range ext {
+		if strings.HasPrefix(name, "_") {
+			continue // machine provenance keys are not extraction evidence
+		}
 		if triple.Value == nil {
 			fmt.Fprintf(&b, "- %s: null\n", name)
 			continue

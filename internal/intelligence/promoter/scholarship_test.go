@@ -1548,13 +1548,13 @@ func TestScholarshipPromoter_PublishedStatusDoesNotDemoteMissingProjection(t *te
 // composition (the production Masters row wedge, 2026-12-21).
 func TestBodyExtractionFromPreservesCreationStubRendering(t *testing.T) {
 	ext := extractor.Extraction{
-		fieldTitle:         {Value: "Commonwealth Master’s Scholarships", Confidence: 0.9},
+		fieldTitle:            {Value: "Commonwealth Master’s Scholarships", Confidence: 0.9},
 		"description_summary": {Value: "Full-time taught Master’s study at a UK university.", Confidence: 0.9},
-		"country":          {Value: []any{"GBR"}, Confidence: 0.9},
-		"degree_level":     {Value: "masters", Confidence: 0.9},
-		"university":       {Value: "University of Oxford", Confidence: 0.9},
-		"eligible_countries": {Value: []any{"Nigeria", "Ghana"}, Confidence: 0.9},
-		"application_url":  {Value: "https://example.org/apply", Confidence: 0.9},
+		"country":             {Value: []any{"GBR"}, Confidence: 0.9},
+		"degree_level":        {Value: "masters", Confidence: 0.9},
+		"university":          {Value: "University of Oxford", Confidence: 0.9},
+		"eligible_countries":  {Value: []any{"Nigeria", "Ghana"}, Confidence: 0.9},
+		"application_url":     {Value: "https://example.org/apply", Confidence: 0.9},
 	}
 
 	creation := buildScholarshipBody(ext)

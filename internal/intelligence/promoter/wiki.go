@@ -69,6 +69,7 @@ type WikiPromoter struct {
 	authorID pgtype.UUID
 	aiModel  *string // AI model used for extraction (ADR-088, INTEL-003)
 	now      func() time.Time
+	composer *GuideComposer // structured enrichment (nil disables)
 }
 
 // WikiPromoterOption configures a WikiPromoter.
@@ -82,6 +83,12 @@ func WithWikiClock(fn func() time.Time) WikiPromoterOption {
 // WithWikiAIModel sets the AI model name stamped on created content rows (ADR-088).
 func WithWikiAIModel(model string) WikiPromoterOption {
 	return func(p *WikiPromoter) { p.aiModel = &model }
+}
+
+// WithWikiComposer injects the shared guide composer for structured-enrichment
+// composition on promote (nil leaves promotion deterministic).
+func WithWikiComposer(c *GuideComposer) WikiPromoterOption {
+	return func(p *WikiPromoter) { p.composer = c }
 }
 
 // NewWikiPromoter creates a promoter backed by the given store. The
@@ -111,6 +118,7 @@ func (p *WikiPromoter) Promote(ctx context.Context, recordID uuid.UUID) (Promote
 		entityType: p.Entity(),
 		notErr:     ErrNotWikiPage,
 		loadLabel:  "wiki page",
+		composer:   p.composer,
 		getExisting: func(ctx context.Context, pgID pgtype.UUID) (gen.WikiPage, error) {
 			return p.store.GetWikiPageByIntelRecord(ctx, pgID)
 		},

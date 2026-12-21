@@ -48,6 +48,7 @@ type JobPromoter struct {
 	authorID pgtype.UUID
 	aiModel  *string // AI model used for extraction (ADR-088, INTEL-003)
 	now      func() time.Time
+	composer *GuideComposer // structured enrichment (nil disables)
 }
 
 // JobPromoterOption configures a JobPromoter.
@@ -61,6 +62,12 @@ func WithJobClock(fn func() time.Time) JobPromoterOption {
 // WithJobAIModel sets the AI model name stamped on created content rows (ADR-088).
 func WithJobAIModel(model string) JobPromoterOption {
 	return func(p *JobPromoter) { p.aiModel = &model }
+}
+
+// WithJobComposer injects the shared guide composer for structured-enrichment
+// composition on promote (nil leaves promotion deterministic).
+func WithJobComposer(c *GuideComposer) JobPromoterOption {
+	return func(p *JobPromoter) { p.composer = c }
 }
 
 // NewJobPromoter creates a promoter backed by the given store.
@@ -87,6 +94,7 @@ func (p *JobPromoter) Promote(ctx context.Context, recordID uuid.UUID) (PromoteR
 		entityType: p.Entity(),
 		notErr:     ErrNotJob,
 		loadLabel:  "job",
+		composer:   p.composer,
 		getExisting: func(ctx context.Context, pgID pgtype.UUID) (gen.IntelJob, error) {
 			return p.store.GetIntelJobByIntelRecord(ctx, pgID)
 		},

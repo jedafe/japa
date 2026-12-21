@@ -2,6 +2,7 @@ package promoter
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"testing"
 	"time"
@@ -11,6 +12,7 @@ import (
 
 	"github.com/jedafe/japa/internal/db/gen"
 	"github.com/jedafe/japa/internal/intelligence/extractor"
+	"github.com/jedafe/japa/internal/intelligence/extriple"
 )
 
 // mockCredentialStore is an in-memory implementation of CredentialStore used
@@ -26,6 +28,7 @@ type mockCredentialStore struct {
 	createCalls    []gen.CreateCredentialPathwayIntelParams
 	updateCalls    []gen.UpdateCredentialPathwayIntelParams
 	reviewLogCalls []gen.CreateIntelReviewLogParams
+	writebacks     []gen.UpdateIntelRecordEnrichedExtractionParams
 	statusCalls    []gen.UpdateIntelRecordStatusParams
 }
 
@@ -307,5 +310,133 @@ func TestCredentialPromoter_UpdateRespectsEditorialOverrides(t *testing.T) {
 
 	if contains(res.ChangedFields, "regulatory_body") {
 		t.Errorf("ChangedFields = %v, must NOT contain %q (overridden)", res.ChangedFields, "regulatory_body")
+	}
+}
+
+// writebackCalls records enriched-extraction persistence on the mock.
+func (m *mockCredentialStore) UpdateIntelRecordEnrichedExtraction(_ context.Context, arg gen.UpdateIntelRecordEnrichedExtractionParams) error {
+	m.writebacks = append(m.writebacks, arg)
+	return nil
+}
+
+func TestCredentialPromoter_EnrichmentComposesAndWritesBack(t *testing.T) {
+	t.Parallel()
+
+	recordID := pgtype.UUID{Bytes: uuid.New(), Valid: true}
+	sourceID := pgtype.UUID{Bytes: uuid.New(), Valid: true}
+
+	ext := extractor.Extraction{
+		"profession_slug":          {Value: "nurse"},
+		"issuing_country":          {Value: []any{"USA"}},
+		"destination_country":      {Value: []any{"CAN"}},
+		"pathway_type":             {Value: "bridging_exam"},
+		"official_application_url": {Value: "https://apply.example.com"},
+	}
+
+	store := &mockCredentialStore{
+		record: gen.IntelRecord{
+			ID:         recordID,
+			SourceID:   sourceID,
+			EntityType: "credential_pathway",
+			Extracted:  extractionJSON(t, ext),
+		},
+		source:         gen.IntelSource{ID: sourceID, SourceUrl: "https://example.com/source", SourceType: "official", TrustLevel: 1},
+		professionID:   pgtype.UUID{Bytes: uuid.New(), Valid: true},
+		issuingSpaceID: pgtype.UUID{Bytes: uuid.New(), Valid: true},
+		destSpaceID:    pgtype.UUID{Bytes: uuid.New(), Valid: true},
+	}
+
+	gw := &fakeComposerGateway{response: `{
+		"timeline_estimate": {"value": "8-14 months", "confidence": 0.85, "evidence": "takes 8-14 months"},
+		"exam_pass_rate": {"value": "72% first attempt", "confidence": 0.8, "evidence": "72% pass on first attempt"}
+	}`}
+	composer := NewGuideComposer(gw, time.Minute)
+	composer.contexts = nil
+
+	p := NewCredentialPromoter(
+		store,
+		pgtype.UUID{Bytes: uuid.New(), Valid: true},
+		WithCredentialComposer(composer),
+	)
+
+	res, err := p.Promote(t.Context(), uuid.UUID(recordID.Bytes))
+	if err != nil {
+		t.Fatalf("Promote: %v", err)
+	}
+	if res.Action != ActionCreated {
+		t.Fatalf("Action = %q, want created", res.Action)
+	}
+
+	// the schema supplement reached the projection
+	if len(store.createCalls) != 1 {
+		t.Fatalf("create calls = %d", len(store.createCalls))
+	}
+	if store.createCalls[0].TimelineEstimate == nil || *store.createCalls[0].TimelineEstimate != "8-14 months" {
+		got := "<nil>"
+		if store.createCalls[0].TimelineEstimate != nil {
+			got = *store.createCalls[0].TimelineEstimate
+		}
+		t.Fatalf("timeline_estimate = %q, want supplemented value", got)
+	}
+
+	// write-back fired once with marker + fact merged
+	if len(store.writebacks) != 1 {
+		t.Fatalf("writebacks = %d, want 1", len(store.writebacks))
+	}
+	var payload map[string]extriple.Triple
+	if err := json.Unmarshal(store.writebacks[0].Extracted, &payload); err != nil {
+		t.Fatalf("write-back payload: %v", err)
+	}
+	if _, ok := payload[compositionMarkerKey]; !ok {
+		t.Fatal("write-back must stamp the composition marker")
+	}
+	if fact, ok := payload["exam_pass_rate"]; !ok || fact.Value != "72% first attempt" {
+		t.Fatal("write-back must carry the additional fact")
+	}
+}
+
+func TestCredentialPromoter_MarkedExtractionSkipsComposition(t *testing.T) {
+	t.Parallel()
+
+	recordID := pgtype.UUID{Bytes: uuid.New(), Valid: true}
+	sourceID := pgtype.UUID{Bytes: uuid.New(), Valid: true}
+
+	ext := extractor.Extraction{
+		"profession_slug":          {Value: "nurse"},
+		"issuing_country":          {Value: []any{"USA"}},
+		"destination_country":      {Value: []any{"CAN"}},
+		"pathway_type":             {Value: "bridging_exam"},
+		"official_application_url": {Value: "https://apply.example.com"},
+		compositionMarkerKey:       compositionMarker("enrich", 0, time.Now()),
+	}
+
+	store := &mockCredentialStore{
+		record: gen.IntelRecord{
+			ID:         recordID,
+			SourceID:   sourceID,
+			EntityType: "credential_pathway",
+			Extracted:  extractionJSON(t, ext),
+		},
+		source:         gen.IntelSource{ID: sourceID, SourceUrl: "https://example.com/source", SourceType: "official", TrustLevel: 1},
+		professionID:   pgtype.UUID{Bytes: uuid.New(), Valid: true},
+		issuingSpaceID: pgtype.UUID{Bytes: uuid.New(), Valid: true},
+		destSpaceID:    pgtype.UUID{Bytes: uuid.New(), Valid: true},
+	}
+
+	gw := &fakeComposerGateway{response: `{}`}
+	composer := NewGuideComposer(gw, time.Minute)
+	composer.contexts = nil
+
+	p := NewCredentialPromoter(
+		store,
+		pgtype.UUID{Bytes: uuid.New(), Valid: true},
+		WithCredentialComposer(composer),
+	)
+
+	if _, err := p.Promote(t.Context(), uuid.UUID(recordID.Bytes)); err != nil {
+		t.Fatalf("Promote: %v", err)
+	}
+	if gw.gotCat != "" {
+		t.Fatal("marked extraction must skip the composition turn entirely")
 	}
 }

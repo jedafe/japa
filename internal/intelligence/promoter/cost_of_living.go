@@ -74,6 +74,7 @@ type CostOfLivingPromoter struct {
 	store    CostOfLivingStore
 	authorID pgtype.UUID // system/automation user for review-log actor
 	now      func() time.Time
+	composer *GuideComposer // structured enrichment (nil disables)
 }
 
 // CostOfLivingPromoterOption configures a CostOfLivingPromoter.
@@ -82,6 +83,12 @@ type CostOfLivingPromoterOption func(*CostOfLivingPromoter)
 // WithCostOfLivingClock overrides the clock used for timestamps (tests).
 func WithCostOfLivingClock(fn func() time.Time) CostOfLivingPromoterOption {
 	return func(p *CostOfLivingPromoter) { p.now = fn }
+}
+
+// WithCostOfLivingComposer injects the shared guide composer for structured-enrichment
+// composition on promote (nil leaves promotion deterministic).
+func WithCostOfLivingComposer(c *GuideComposer) CostOfLivingPromoterOption {
+	return func(p *CostOfLivingPromoter) { p.composer = c }
 }
 
 // NewCostOfLivingPromoter creates a promoter backed by the given store. The
@@ -118,6 +125,7 @@ func (p *CostOfLivingPromoter) Promote(ctx context.Context, recordID uuid.UUID) 
 		entityType: p.Entity(),
 		notErr:     ErrNotCostOfLiving,
 		loadLabel:  "comparison item",
+		composer:   p.composer,
 		getExisting: func(ctx context.Context, pgID pgtype.UUID) (gen.ComparisonItem, error) {
 			return p.store.GetComparisonItemByIntelRecord(ctx, pgID)
 		},

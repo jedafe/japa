@@ -593,6 +593,18 @@ func (s *Store) UpdateIntelRecordExtracted(ctx context.Context, arg gen.UpdateIn
 	return nil
 }
 
+// UpdateIntelRecordEnrichedExtraction replaces the extracted payload with
+// the composition-enriched version without advancing pipeline_generation —
+// enrichment is additive machine data over the same extraction snapshot, so
+// pipeline edges carrying the extraction-time generation stay valid.
+func (s *Store) UpdateIntelRecordEnrichedExtraction(ctx context.Context, arg gen.UpdateIntelRecordEnrichedExtractionParams) error {
+	if err := s.queries.UpdateIntelRecordEnrichedExtraction(ctx, arg); err != nil {
+		return fmt.Errorf("stores: update intel record enriched extraction: %w", err)
+	}
+
+	return nil
+}
+
 // UpdateIntelRecordRecrawl refreshes one existing record from a same-key
 // re-crawl. The SQL itself preserves extracted_at for an unchanged payload.
 func (s *Store) UpdateIntelRecordRecrawl(ctx context.Context, arg gen.UpdateIntelRecordRecrawlParams) error {

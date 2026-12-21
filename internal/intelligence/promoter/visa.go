@@ -66,6 +66,7 @@ type VisaPromoter struct {
 	authorID pgtype.UUID // system/automation user credited as the guide author
 	aiModel  *string     // AI model used for extraction (ADR-088, INTEL-003)
 	now      func() time.Time
+	composer *GuideComposer // structured enrichment (nil disables)
 }
 
 // VisaPromoterOption configures a VisaPromoter.
@@ -79,6 +80,12 @@ func WithVisaClock(fn func() time.Time) VisaPromoterOption {
 // WithVisaAIModel sets the AI model name stamped on created content rows (ADR-088).
 func WithVisaAIModel(model string) VisaPromoterOption {
 	return func(p *VisaPromoter) { p.aiModel = &model }
+}
+
+// WithVisaComposer injects the shared guide composer for structured-enrichment
+// composition on promote (nil leaves promotion deterministic).
+func WithVisaComposer(c *GuideComposer) VisaPromoterOption {
+	return func(p *VisaPromoter) { p.composer = c }
 }
 
 // NewVisaPromoter creates a promoter backed by the given store. The ID
@@ -108,6 +115,7 @@ func (p *VisaPromoter) Promote(ctx context.Context, recordID uuid.UUID) (Promote
 		entityType: p.Entity(),
 		notErr:     ErrNotVisa,
 		loadLabel:  "visa route",
+		composer:   p.composer,
 		getExisting: func(ctx context.Context, pgID pgtype.UUID) (gen.VisaRoute, error) {
 			return p.store.GetVisaRouteByIntelRecord(ctx, pgID)
 		},

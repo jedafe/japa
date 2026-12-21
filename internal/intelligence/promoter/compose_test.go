@@ -2,7 +2,10 @@ package promoter
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"github.com/jackc/pgx/v5/pgtype"
+	"github.com/jedafe/japa/internal/db/gen"
 	"strings"
 	"testing"
 	"time"
@@ -212,5 +215,149 @@ func TestBodyForGuidePrefersComposed(t *testing.T) {
 	}
 	if got := bodyForGuide("", ext); got == "# Composed markdown" || got == "" {
 		t.Error("empty composed must fall back to the deterministic stub")
+	}
+}
+
+func TestComposeRoutesNonSchemaKeysToFacts(t *testing.T) {
+	gw := &fakeComposerGateway{response: comprehensiveBody() + "\n" + supplementDelimiter + "\n" + `{
+		"application_url": {"value": "https://example.org/apply", "confidence": 0.9, "evidence": "apply at example.org"},
+		"dependents_policy": {"value": "No allowance for dependents", "confidence": 0.8, "evidence": "does not cover dependents"},
+		"deadline_text": {"value": "early October annually", "confidence": 0.8, "evidence": "applications open in early October"},
+		"unfounded_fact": {"value": "garbage without evidence"},
+		"bad key!": {"value": "bad key shape", "confidence": 0.5, "evidence": "q"},
+		"_compose": {"value": "self-minted", "confidence": 1, "evidence": "x"}
+	}`}
+	c := NewGuideComposer(gw, time.Minute)
+	c.contexts = nil
+
+	result, err := c.Compose(context.Background(), ComposeInput{EntityType: "scholarship", Title: "X", Schema: schemas.Scholarship})
+	if err != nil {
+		t.Fatalf("compose: %v", err)
+	}
+
+	if _, ok := result.Supplement["application_url"]; !ok {
+		t.Fatal("schema field should route to supplement")
+	}
+	if _, ok := result.Facts["dependents_policy"]; !ok {
+		t.Fatal("non-schema evidenced key should route to facts")
+	}
+	if _, ok := result.Facts["deadline_text"]; !ok {
+		t.Fatal("fuzzy shadow key should route to facts")
+	}
+	if _, ok := result.Facts["unfounded_fact"]; ok {
+		t.Fatal("unevidenced fact must drop")
+	}
+	if _, ok := result.Facts["bad key!"]; ok {
+		t.Fatal("malformed key must drop")
+	}
+	if _, ok := result.Facts[compositionMarkerKey]; ok {
+		t.Fatal("marker key is reserved — a turn must not mint provenance")
+	}
+}
+
+func TestComposeEnrichParsesBareJSON(t *testing.T) {
+	gw := &fakeComposerGateway{response: `{
+		"visa_fee": {"value": "185 USD", "confidence": 0.9, "evidence": "the fee is $185"},
+		"processing_time": {"value": "3-6 weeks", "confidence": 0.8, "evidence": "takes 3-6 weeks"}
+	}`}
+	c := NewGuideComposer(gw, time.Minute)
+	c.contexts = nil
+
+	result, err := c.ComposeEnrich(context.Background(), ComposeInput{EntityType: "visa", Title: "X", Schema: schemas.Scholarship})
+	if err != nil {
+		t.Fatalf("enrich: %v", err)
+	}
+	if result.Body != "" {
+		t.Fatal("enrich mode carries no prose body")
+	}
+	if len(result.Facts) != 2 {
+		t.Fatalf("expected 2 facts, got %d", len(result.Facts))
+	}
+}
+
+func TestComposeEnrichEmptyObjectIsSuccess(t *testing.T) {
+	gw := &fakeComposerGateway{response: `{}`}
+	c := NewGuideComposer(gw, time.Minute)
+	c.contexts = nil
+
+	if _, err := c.ComposeEnrich(context.Background(), ComposeInput{EntityType: "visa", Title: "X", Schema: schemas.Scholarship}); err != nil {
+		t.Fatalf("honest-empty must succeed so the marker stamps: %v", err)
+	}
+}
+
+func TestComposeEnrichInvalidJSONFails(t *testing.T) {
+	gw := &fakeComposerGateway{response: `sorry, I could not find anything`}
+	c := NewGuideComposer(gw, time.Minute)
+	c.contexts = nil
+
+	if _, err := c.ComposeEnrich(context.Background(), ComposeInput{EntityType: "visa", Title: "X", Schema: schemas.Scholarship}); err == nil {
+		t.Fatal("contract-breaking output must fail so no provenance persists")
+	}
+}
+
+func TestCompositionMarkerRoundTrips(t *testing.T) {
+	ext := extractor.Extraction{
+		"title": {Value: "X", Confidence: 1},
+	}
+	if hasCompositionMarker(ext) {
+		t.Fatal("unmarked extraction must not report a marker")
+	}
+	ext[compositionMarkerKey] = compositionMarker("enrich", 0, time.Now())
+	if !hasCompositionMarker(ext) {
+		t.Fatal("stamped extraction must report a marker")
+	}
+}
+
+func TestEnrichExtractionFillEmptyAndMarks(t *testing.T) {
+	gw := &fakeComposerGateway{response: `{
+		"deadline_text": {"value": "October annually", "confidence": 0.8, "evidence": "every October"},
+		"country": {"value": ["FRA"], "confidence": 0.9, "evidence": "france"}
+	}`}
+	c := NewGuideComposer(gw, time.Minute)
+	c.contexts = nil
+
+	ext := extractor.Extraction{
+		"title":   {Value: "Visa X", Confidence: 1},
+		"country": {Value: []any{"GBR"}, Confidence: 0.7},
+	}
+	record := extractionRecordForTest(t, ext)
+
+	enriched, err := enrichExtractionViaComposition(context.Background(), c, sourceForTest(), record, ext)
+	if err != nil {
+		t.Fatalf("enrich: %v", err)
+	}
+
+	// fill-empty: existing country wins, absent deadline_text lands
+	if got := stringField(enriched, "country"); got != "GBR" {
+		t.Fatalf("extraction value must win over supplement, got %q", got)
+	}
+	if !hasCompositionMarker(enriched) {
+		t.Fatal("enriched extraction must carry the marker")
+	}
+	if _, ok := ext[compositionMarkerKey]; ok {
+		t.Fatal("input extraction must never be mutated")
+	}
+}
+
+// extractionRecordForTest builds a minimal scholarship intel record carrying
+// the given extraction — enrichExtractionViaComposition reads entity type and
+// source linkage off it.
+func extractionRecordForTest(t *testing.T, ext extractor.Extraction) gen.IntelRecord {
+	t.Helper()
+	payload, err := json.Marshal(ext)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return gen.IntelRecord{
+		ID:         pgtype.UUID{Bytes: [16]byte{1}, Valid: true},
+		EntityType: "scholarship",
+		Extracted:  payload,
+	}
+}
+
+func sourceForTest() gen.IntelSource {
+	return gen.IntelSource{
+		Name:      "Test Source",
+		SourceUrl: "https://example.org/program",
 	}
 }
