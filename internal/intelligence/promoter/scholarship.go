@@ -1354,6 +1354,12 @@ func bodyExtractionFrom(existing gen.Scholarship, ext extractor.Extraction, over
 
 	mergeExtractedField(out, titleOverrides, fieldTitle, fieldTitle,
 		strVal(existing.Title), extStr(ext, fieldTitle))
+	// country passes through verbatim: writeField renders list values
+	// comma-joined at creation time, and the still-stub comparison must
+	// reproduce that rendering byte-for-byte — normalizing to the first
+	// element here would break the match for every country-carried stub.
+	mergeExtractedField(out, overrides, "country", "country",
+		strVal(existing.Country), extRawValue(ext, "country"))
 	// description (extraction key: description_summary)
 	mergeExtractedField(out, overrides, "description", "description_summary",
 		strPtrVal(existing.Description), extDescription(ext))
@@ -1369,8 +1375,12 @@ func bodyExtractionFrom(existing gen.Scholarship, ext extractor.Extraction, over
 		out["funding"] = extractor.FieldExtraction{Value: v, Confidence: 1}
 	}
 
+	// eligible_countries passes through verbatim for the same reason as
+	// country: formatFieldValue comma-joins the extraction's []any at
+	// creation, but a normalized []string renders as "[a b]" — drift that
+	// breaks the still-stub byte comparison.
 	mergeExtractedField(out, overrides, "eligible_countries", "eligible_countries",
-		strSliceVal(existing.EligibleCountries), extStrSlice(ext, "eligible_countries"))
+		strSliceVal(existing.EligibleCountries), extRawValue(ext, "eligible_countries"))
 	mergeExtractedField(out, overrides, "application_url", "application_url",
 		strPtrVal(existing.ApplicationUrl), extStrPtr(ext, "application_url"))
 
@@ -1444,25 +1454,26 @@ func extStr(ext extractor.Extraction, key string) func() (any, bool) {
 	}
 }
 
-// extStrPtr reads a *string extraction for key.
-func extStrPtr(ext extractor.Extraction, key string) func() (any, bool) {
+// extRawValue reads the extraction value for key verbatim — unlike extStr it
+// does not normalize list values to the first element, so writeField renders
+// the merged extraction exactly as it rendered the raw extraction at
+// creation time (comma-joined lists).
+func extRawValue(ext extractor.Extraction, key string) func() (any, bool) {
 	return func() (any, bool) {
 		if f, ok := ext[key]; ok && f.Value != nil {
-			if s := stringPtrField(ext, key); s != nil {
-				return *s, true
-			}
+			return f.Value, true
 		}
 
 		return nil, false
 	}
 }
 
-// extStrSlice reads a non-empty []string extraction for key.
-func extStrSlice(ext extractor.Extraction, key string) func() (any, bool) {
+// extStrPtr reads a *string extraction for key.
+func extStrPtr(ext extractor.Extraction, key string) func() (any, bool) {
 	return func() (any, bool) {
 		if f, ok := ext[key]; ok && f.Value != nil {
-			if s := stringSliceField(ext, key); len(s) > 0 {
-				return s, true
+			if s := stringPtrField(ext, key); s != nil {
+				return *s, true
 			}
 		}
 

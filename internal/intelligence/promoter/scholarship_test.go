@@ -1540,3 +1540,36 @@ func TestScholarshipPromoter_PublishedStatusDoesNotDemoteMissingProjection(t *te
 		}
 	}
 }
+
+// Regression: the still-stub comparison builds its reference body through
+// bodyExtractionFrom, while creation writes buildScholarshipBody over the raw
+// extraction. Every key writeField renders — country included — must survive
+// the merge byte-identically, or a never-composed row can never trigger
+// composition (the production Masters row wedge, 2026-12-21).
+func TestBodyExtractionFromPreservesCreationStubRendering(t *testing.T) {
+	ext := extractor.Extraction{
+		fieldTitle:         {Value: "Commonwealth Master’s Scholarships", Confidence: 0.9},
+		"description_summary": {Value: "Full-time taught Master’s study at a UK university.", Confidence: 0.9},
+		"country":          {Value: []any{"GBR"}, Confidence: 0.9},
+		"degree_level":     {Value: "masters", Confidence: 0.9},
+		"university":       {Value: "University of Oxford", Confidence: 0.9},
+		"eligible_countries": {Value: []any{"Nigeria", "Ghana"}, Confidence: 0.9},
+		"application_url":  {Value: "https://example.org/apply", Confidence: 0.9},
+	}
+
+	creation := buildScholarshipBody(ext)
+	comparison := buildScholarshipBody(bodyExtractionFrom(gen.Scholarship{}, ext, map[string]struct{}{}))
+
+	if creation != comparison {
+		t.Fatalf("stub rendering drifted across the merge\n creation: %q\ncomparison: %q", creation, comparison)
+	}
+
+	// Multi-value country lists must render comma-joined identically too.
+	multi := extractor.Extraction{
+		fieldTitle: {Value: "X", Confidence: 0.9},
+		"country":  {Value: []any{"GBR", "FRA"}, Confidence: 0.9},
+	}
+	if buildScholarshipBody(multi) != buildScholarshipBody(bodyExtractionFrom(gen.Scholarship{}, multi, map[string]struct{}{})) {
+		t.Fatal("multi-value country rendering drifted across the merge")
+	}
+}
