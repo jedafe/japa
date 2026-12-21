@@ -295,7 +295,7 @@ func (p *GuideContentPromoter) composeGuide(ctx context.Context, source gen.Inte
 	}
 	merged = mergeSupplementFillEmpty(merged, composed.Supplement)
 	merged = mergeFactsFillEmpty(merged, composed.Facts)
-	merged[compositionMarkerKey] = compositionMarker("guide", 0, time.Now())
+	merged[compositionMarkerKey] = compositionMarker("guide", composed.Passages, time.Now())
 
 	return composed.Body, merged, nil
 }

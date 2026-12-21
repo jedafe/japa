@@ -176,7 +176,7 @@ func enrichExtractionViaComposition(ctx context.Context, composer *GuideComposer
 	}
 	merged = mergeSupplementFillEmpty(merged, composed.Supplement)
 	merged = mergeFactsFillEmpty(merged, composed.Facts)
-	merged[compositionMarkerKey] = compositionMarker("enrich", 0, time.Now())
+	merged[compositionMarkerKey] = compositionMarker("enrich", composed.Passages, time.Now())
 
 	return merged, nil
 }

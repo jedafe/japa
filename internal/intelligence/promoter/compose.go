@@ -107,6 +107,10 @@ type ComposeResult struct {
 	// material states "early October" rather than an ISO date). Same
 	// evidence discipline as the supplement: no verbatim quote, no fact.
 	Facts extractor.Extraction
+	// Passages counts the source-corpus passages the turn read — provenance
+	// for the composition marker, so operators can distinguish thin-corpus
+	// compositions (spider-thin sites, JS shells) from rich ones.
+	Passages int
 }
 
 // Compose runs one generation turn and parses its output. Errors are
@@ -149,7 +153,12 @@ func (c *GuideComposer) Compose(ctx context.Context, in ComposeInput) (ComposeRe
 		return ComposeResult{}, fmt.Errorf("composer: generation returned empty text")
 	}
 
-	return parseComposeOutput(text, in.Schema)
+	result, parseErr := parseComposeOutput(text, in.Schema)
+	if parseErr == nil {
+		result.Passages = len(passages)
+	}
+
+	return result, parseErr
 }
 
 // ComposeEnrich runs the structured-enrichment variant for entities whose
@@ -198,7 +207,12 @@ func (c *GuideComposer) ComposeEnrich(ctx context.Context, in ComposeInput) (Com
 		return ComposeResult{}, fmt.Errorf("composer: enrich returned empty text")
 	}
 
-	return parseEnrichOutput(text, in.Schema)
+	result, parseErr := parseEnrichOutput(text, in.Schema)
+	if parseErr == nil {
+		result.Passages = len(passages)
+	}
+
+	return result, parseErr
 }
 
 // parseEnrichOutput validates the supplement-only output: a bare JSON object,

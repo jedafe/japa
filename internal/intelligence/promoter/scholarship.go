@@ -882,7 +882,9 @@ func (p *ScholarshipPromoter) syncGuideContent(ctx context.Context, tx TxStore, 
 		return nil
 	}
 
-	updated, err := tx.UpdateContent(ctx, buildContentUpdateParams(contentRow, newTitle, newSlug, newBody, newHash, p.seoGuideMinWords()))
+	updateParams := buildContentUpdateParams(contentRow, newTitle, newSlug, newBody, newHash, p.seoGuideMinWords())
+	updateParams.FieldValues = mergeFieldValuesPreserveEditorial(contentRow.FieldValues, scholarshipFieldValues(ext))
+	updated, err := tx.UpdateContent(ctx, updateParams)
 	if err != nil {
 		return fmt.Errorf("promoter: update guide content: %w", err)
 	}
@@ -1224,7 +1226,7 @@ func (p *ScholarshipPromoter) composeBodyAndEnrich(ctx context.Context, source g
 
 	merged := mergeSupplementFillEmpty(ext, composed.Supplement)
 	merged = mergeFactsFillEmpty(merged, composed.Facts)
-	merged[compositionMarkerKey] = compositionMarker("guide", 0, time.Now())
+	merged[compositionMarkerKey] = compositionMarker("guide", composed.Passages, time.Now())
 
 	return composed.Body, merged, nil
 }
@@ -1589,6 +1591,34 @@ func seoForPromotedUpdate(contentRow gen.GetContentByIDRow, body string, guideMi
 	}
 	derived := content.ProseSeoIndexable(contentRow.Status, contentRow.Visibility, body, guideMinWords)
 	return &derived
+}
+
+// mergeFieldValuesPreserveEditorial rebuilds the machine-owned field_values
+// bag from the (enriched) extraction while overlaying the editorially owned
+// underscore keys the existing row carries — _seo_indexable_manual and its
+// kin are human pins a machine refresh must never clobber, and machine
+// writes never mint them (extractedFieldValues drops underscore keys).
+func mergeFieldValuesPreserveEditorial(existing, fresh []byte) []byte {
+	freshMap := map[string]any{}
+	if err := json.Unmarshal(fresh, &freshMap); err != nil {
+		return fresh
+	}
+
+	existingMap := map[string]any{}
+	if err := json.Unmarshal(existing, &existingMap); err == nil {
+		for key, value := range existingMap {
+			if strings.HasPrefix(key, "_") {
+				freshMap[key] = value
+			}
+		}
+	}
+
+	merged, err := json.Marshal(freshMap)
+	if err != nil {
+		return fresh
+	}
+
+	return merged
 }
 
 func buildContentUpdateParams(contentRow gen.GetContentByIDRow, title, slug, body, hash string, guideMinWords int) gen.UpdateContentParams {
