@@ -183,13 +183,13 @@ func TestComposeGatewayFailurePropagates(t *testing.T) {
 
 func TestMergeSupplementFillEmpty(t *testing.T) {
 	ext := extractor.Extraction{
-		"deadline":      {Value: "2026-10-06", Confidence: 0.9, Evidence: strptr("existing evidence wins")},
+		"deadline":       {Value: "2026-10-06", Confidence: 0.9, Evidence: strptr("existing evidence wins")},
 		"funding_amount": {Value: nil, Confidence: 0, Evidence: nil},
 	}
 	supplement := extractor.Extraction{
-		"deadline":      {Value: "2025-11-05", Confidence: 0.95, Evidence: strptr("new evidence")},
+		"deadline":       {Value: "2025-11-05", Confidence: 0.95, Evidence: strptr("new evidence")},
 		"funding_amount": {Value: "fully funded", Confidence: 0.9, Evidence: strptr("fully funded quote")},
-		"contact_email": {Value: "info@example.org", Confidence: 0.8, Evidence: strptr("contact us")},
+		"contact_email":  {Value: "info@example.org", Confidence: 0.8, Evidence: strptr("contact us")},
 	}
 
 	merged := mergeSupplementFillEmpty(ext, supplement)
