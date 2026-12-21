@@ -1648,3 +1648,56 @@ func TestCliOneShotInteractiveReservation(t *testing.T) {
 		}
 	})
 }
+
+// Regression: rejected (over-cap) attempts must never refresh the gauge
+// TTL. Production observed the inverse wedge — a deploy restart killed a
+// mid-flight turn, the leaked count then kept every retry rejected, and
+// each rejection refreshed the expiry, so the phantom slot never died.
+// Acceptance-only expiry self-heals the leak within ceiling+margin.
+func TestCliGaugeRejectedAttemptsDoNotRefreshExpire(t *testing.T) {
+	if testing.Short() {
+		t.Skip("spawns subprocesses")
+	}
+
+	cliTestProduction(t)
+
+	binDir := t.TempDir()
+	ws := t.TempDir()
+	bin := writeFakeDevin(t, binDir)
+
+	gauge := &overCapGauge{}
+	rt := &CliCliRuntime{
+		Settings: &mapSettings{vals: map[string]string{
+			"agent.cli.devin_binary_path": bin,
+			"agent.cli.workspace_dir":     ws,
+		}},
+		Links: &fakeLinks{},
+		Gauge: gauge,
+	}
+	SetCliCliRuntime(rt)
+	defer SetCliCliRuntime(nil)
+
+	p := NewCliCliProvider("test-devin", cliKindDevin)
+	_, err := p.Send(context.Background(), Request{
+		Category: "content_generation",
+		Payload:  map[string]any{"prompt": "hi"},
+	})
+	if !errors.Is(err, ErrCliBusy) {
+		t.Fatalf("err = %v, want ErrCliBusy", err)
+	}
+	if gauge.expireCalls != 0 {
+		t.Errorf("expire calls = %d — rejected attempts must not refresh the gauge TTL", gauge.expireCalls)
+	}
+}
+
+// overCapGauge always reports one over the cap so every attempt rejects.
+type overCapGauge struct {
+	expireCalls int
+}
+
+func (g *overCapGauge) Incr(_ context.Context, _ string) (int64, error) { return 99, nil }
+func (g *overCapGauge) Decr(_ context.Context, _ string) (int64, error) { return 98, nil }
+func (g *overCapGauge) Expire(_ context.Context, _ string, _ time.Duration) error {
+	g.expireCalls++
+	return nil
+}

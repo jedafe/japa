@@ -980,7 +980,6 @@ func (p *CliCliProvider) runTurn(ctx context.Context, rt *CliCliRuntime, params 
 		key := cliGaugeKey(p.kind)
 		n, err := rt.Gauge.Incr(ctx, key)
 		if err == nil {
-			_ = rt.Gauge.Expire(ctx, key, time.Duration(timeoutSeconds+60)*time.Second)
 			// Interactive reservation: one-shot turns (extraction and
 			// generation are CONTINUOUS background load) may not consume
 			// the final slot — an operator mid-conversation must never
@@ -995,6 +994,17 @@ func (p *CliCliProvider) runTurn(ctx context.Context, rt *CliCliRuntime, params 
 				_, _ = rt.Gauge.Decr(ctx, key)
 				return cliRunResult{}, fmt.Errorf("%w: %s — %d turns already running (cap %d); retry shortly", ErrCliBusy, p.kind, n-1, effectiveCap)
 			}
+			// The expire lands only on ACCEPTANCE — never on rejection. A
+			// crashed turn leaks its count until the key dies; refreshing
+			// the TTL on every rejected attempt (as the retry churn does
+			// continuously) kept the phantom alive forever and wedged the
+			// gauge permanently — exactly what production observed when a
+			// deploy restart killed a mid-flight composition. Accepted-only
+			// expiry still outlives every live turn (ceiling + margin from
+			// the last accepted acquire, and no turn outlives its ceiling)
+			// while a leak now self-heals within the same bound no matter
+			// how hot the retry loop runs.
+			_ = rt.Gauge.Expire(ctx, key, time.Duration(timeoutSeconds+60)*time.Second)
 			defer func() { _, _ = rt.Gauge.Decr(context.WithoutCancel(ctx), key) }()
 		}
 		// Gauge failure degrades open — the platform turn locks still bound
