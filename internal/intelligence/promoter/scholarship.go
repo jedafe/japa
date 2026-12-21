@@ -279,9 +279,6 @@ func (p *ScholarshipPromoter) createPath(ctx context.Context, record gen.IntelRe
 	if composeErr != nil {
 		return PromoteResult{}, fmt.Errorf("promoter: composition capacity: %w", composeErr)
 	}
-	if composedBody != "" {
-		record = p.writeBackEnriched(ctx, record, ext)
-	}
 
 	// status='approved' is itself proof of the human boundary crossing. The
 	// reviewer id normally rides the promote payload so HITL provenance can be
@@ -377,6 +374,13 @@ func (p *ScholarshipPromoter) createPath(ctx context.Context, record gen.IntelRe
 
 		return nil
 	})
+
+	// Prose-path write-back ordering (see GuideContentPromoter): the marker
+	// must not persist before the projection commits — a lost projection
+	// would otherwise strand the row on the deterministic body forever.
+	if err == nil && composedBody != "" {
+		record = p.writeBackEnriched(ctx, record, ext)
+	}
 
 	return result, err
 }
@@ -603,7 +607,6 @@ func (p *ScholarshipPromoter) updatePath(ctx context.Context, record gen.IntelRe
 				// extraction — a fill-empty-only merge can surface new
 				// columns (deadline, application_url) the first pass missed.
 				effectiveExt = enriched
-				record = p.writeBackEnriched(ctx, record, effectiveExt)
 				params, changed = buildUpdateParams(existing, effectiveExt, effectiveOverrides)
 				params.ConfidenceOverall = record.ConfidenceOverall
 				params.FreshnessScore = freshScore
@@ -634,6 +637,10 @@ func (p *ScholarshipPromoter) updatePath(ctx context.Context, record gen.IntelRe
 
 		return txErr
 	})
+
+	if err == nil && composedBody != "" {
+		record = p.writeBackEnriched(ctx, record, effectiveExt)
+	}
 
 	return result, err
 }

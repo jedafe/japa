@@ -223,6 +223,7 @@ func (p *GuideContentPromoter) Promote(ctx context.Context, recordID uuid.UUID) 
 	// composed, re-crawl wipes = recompose. Capacity saturation propagates
 	// as retryable so a busy cli never silently pins the thin stub.
 	composedBody := ""
+	composeSucceeded := false
 	if p.composer != nil && p.guideCategory != "" && !hasCompositionMarker(ext) {
 		body, enriched, composeErr := p.composeGuide(ctx, source, record, ext)
 		if composeErr != nil {
@@ -234,12 +235,7 @@ func (p *GuideContentPromoter) Promote(ctx context.Context, recordID uuid.UUID) 
 		} else {
 			composedBody = body
 			ext = enriched
-			if wb, ok := p.store.(extractionWritebacker); ok {
-				if writeErr := writeBackEnrichedExtraction(ctx, wb, record, ext); writeErr != nil {
-					slog.Warn("promoter: enrichment write-back failed — enrichment is projection-only",
-						"record", recordID, "error", writeErr)
-				}
-			}
+			composeSucceeded = true
 		}
 	}
 
@@ -251,6 +247,22 @@ func (p *GuideContentPromoter) Promote(ctx context.Context, recordID uuid.UUID) 
 		result, err = p.guideUpdatePath(ctx, record, source, ext, composedBody)
 	} else {
 		result, err = p.guideCreatePath(ctx, record, source, ext, composedBody)
+	}
+
+	// The write-back lands only after the projection commits. Prose-path
+	// ordering is the inverse of the structured skeleton's: the composed
+	// body does not ride the write-back, so persisting the marker before
+	// the projection would let a projection failure strand the row — the
+	// retry would skip composition and pin the deterministic body. Writing
+	// back after success keeps every failure mode self-healing: a lost
+	// write-back simply means the next promote composes again.
+	if err == nil && composeSucceeded {
+		if wb, ok := p.store.(extractionWritebacker); ok {
+			if writeErr := writeBackEnrichedExtraction(ctx, wb, record, ext); writeErr != nil {
+				slog.Warn("promoter: enrichment write-back failed — enrichment is projection-only",
+					"record", recordID, "error", writeErr)
+			}
+		}
 	}
 
 	return result, err
