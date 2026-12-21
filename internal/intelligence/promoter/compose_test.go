@@ -71,6 +71,7 @@ func TestComposeParsesBodyAndSupplement(t *testing.T) {
 	gw := &fakeComposerGateway{response: comprehensiveBody() + "\n" + supplementDelimiter + "\n" + supplementJSON}
 
 	c := NewGuideComposer(gw, time.Minute)
+	c.contexts = nil // unit tests never fetch
 	result, err := c.Compose(context.Background(), ComposeInput{
 		EntityType: "scholarship",
 		Title:      "Chevening Scholarships",
@@ -105,7 +106,7 @@ func TestComposeParsesBodyAndSupplement(t *testing.T) {
 
 	// The prompt must carry the research discipline — the core contract.
 	prompt := gw.gotReq.Messages[0].Content
-	for _, must := range []string{"web tools to fetch", "never fabricate", supplementDelimiter, "step by step"} {
+	for _, must := range []string{"PASSAGE", "never fabricate", supplementDelimiter, "step by step", "do not research"} {
 		if !strings.Contains(strings.ToLower(prompt), strings.ToLower(must)) {
 			t.Errorf("prompt missing contract element %q", must)
 		}
@@ -122,6 +123,7 @@ func TestComposeDropsUnevidencedAndUnknownSupplementFields(t *testing.T) {
 	gw := &fakeComposerGateway{response: comprehensiveBody() + "\n" + supplementDelimiter + "\n" + supplementJSON}
 
 	c := NewGuideComposer(gw, time.Minute)
+	c.contexts = nil // unit tests never fetch
 	result, err := c.Compose(context.Background(), ComposeInput{
 		EntityType: "scholarship", Title: "T", Extraction: extractor.Extraction{}, Schema: schemas.Scholarship,
 	})
@@ -140,6 +142,7 @@ func TestComposeDropsUnevidencedAndUnknownSupplementFields(t *testing.T) {
 func TestComposeRejectsThinBody(t *testing.T) {
 	gw := &fakeComposerGateway{response: "A short stub answer." + "\n" + supplementDelimiter + "\n{}"}
 	c := NewGuideComposer(gw, time.Minute)
+	c.contexts = nil // unit tests never fetch
 	_, err := c.Compose(context.Background(), ComposeInput{
 		EntityType: "scholarship", Title: "T", Extraction: extractor.Extraction{}, Schema: schemas.Scholarship,
 	})
@@ -151,6 +154,7 @@ func TestComposeRejectsThinBody(t *testing.T) {
 func TestComposeKeepsBodyWhenSupplementMalformed(t *testing.T) {
 	gw := &fakeComposerGateway{response: comprehensiveBody() + "\n" + supplementDelimiter + "\n{not json"}
 	c := NewGuideComposer(gw, time.Minute)
+	c.contexts = nil // unit tests never fetch
 	result, err := c.Compose(context.Background(), ComposeInput{
 		EntityType: "scholarship", Title: "T", Extraction: extractor.Extraction{}, Schema: schemas.Scholarship,
 	})
@@ -168,6 +172,7 @@ func TestComposeKeepsBodyWhenSupplementMalformed(t *testing.T) {
 func TestComposeGatewayFailurePropagates(t *testing.T) {
 	gw := &fakeComposerGateway{err: errors.New("provider down")}
 	c := NewGuideComposer(gw, time.Minute)
+	c.contexts = nil // unit tests never fetch
 	_, err := c.Compose(context.Background(), ComposeInput{
 		EntityType: "scholarship", Title: "T", Extraction: extractor.Extraction{}, Schema: schemas.Scholarship,
 	})

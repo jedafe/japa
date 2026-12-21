@@ -55,12 +55,12 @@ type ComposerGateway interface {
 
 // GuideComposer composes comprehensive guide bodies for intel projections.
 type GuideComposer struct {
-	gateway    ComposerGateway
-	model      string
-	maxTokens  int
-	timeout    time.Duration
-	now        func() time.Time
-	categories []string // dispatch categories in fallback order; first hit wins upstream
+	gateway   ComposerGateway
+	model     string
+	maxTokens int
+	timeout   time.Duration
+	now       func() time.Time
+	contexts  *composeContextBuilder // platform-side research; nil in unit tests
 }
 
 // GuideComposerOption configures a GuideComposer.
@@ -79,6 +79,7 @@ func NewGuideComposer(gateway ComposerGateway, timeout time.Duration, opts ...Gu
 		maxTokens: 8192,
 		timeout:   timeout,
 		now:       time.Now,
+		contexts:  newComposeContextBuilder(),
 	}
 	for _, opt := range opts {
 		opt(c)
@@ -111,7 +112,12 @@ func (c *GuideComposer) Compose(ctx context.Context, in ComposeInput) (ComposeRe
 		return ComposeResult{}, fmt.Errorf("composer: gateway not wired")
 	}
 
-	prompt := buildComposePrompt(in)
+	var passages []composePassage
+	if c.contexts != nil {
+		passages = c.contexts.build(ctx, in.SourceURL)
+	}
+
+	prompt := buildComposePrompt(in, passages)
 
 	timeout := c.timeout
 	if timeout <= 0 {
@@ -213,8 +219,10 @@ func mergeSupplementFillEmpty(ext extractor.Extraction, supplement extractor.Ext
 	return ext
 }
 
-// buildComposePrompt assembles the research-inviting generation contract.
-func buildComposePrompt(in ComposeInput) string {
+// buildComposePrompt assembles the synthesis-only generation contract. The
+// source material is inlined as numbered passages — the agent writes from
+// them alone, which is what makes the turn fast, bounded, and truthful.
+func buildComposePrompt(in ComposeInput, passages []composePassage) string {
 	var b strings.Builder
 
 	extractedLines := renderExtractionForPrompt(in.Extraction)
@@ -226,55 +234,69 @@ func buildComposePrompt(in ComposeInput) string {
 
 	fmt.Fprintf(&b, "ENTITY TYPE: %s\nTITLE: %s\nOFFICIAL SOURCE URL: %s\nTODAY'S DATE: %s\n\n", in.EntityType, in.Title, in.SourceURL, today)
 
-	b.WriteString("ALREADY-EXTRACTED STRUCTURED DATA (from the source's landing page):\n")
+	b.WriteString("ALREADY-EXTRACTED STRUCTURED DATA (machine extraction from the source):\n")
 	b.WriteString(extractedLines)
 	b.WriteString("\n\n")
+
+	if len(passages) > 0 {
+		b.WriteString("SOURCE MATERIAL — the authoritative corpus for this guide, fetched by the\n")
+		b.WriteString("platform from the official site and its detail pages. Every factual claim\n")
+		b.WriteString("you write must come from these passages or the extracted data above.\n\n")
+		for i, p := range passages {
+			fmt.Fprintf(&b, "=== PASSAGE %d — %s ===\n%s\n\n", i+1, p.URL, p.Text)
+		}
+	} else {
+		b.WriteString("SOURCE MATERIAL: none could be fetched. Write only what the extracted\n")
+		b.WriteString("data above supports — a shorter guide is correct here; never pad with\n")
+		b.WriteString("general knowledge about similar programs.\n\n")
+	}
 
 	b.WriteString(`YOUR TASK — two deliverables, in order:
 
 DELIVERABLE 1: a comprehensive guide in clean markdown. The reader must finish it
 fully understanding what this offer is and exactly how to get it. Required shape:
 
-1. **Overview** — what the offer is, who runs it, what makes it significant. Not
-   marketing copy: concrete facts (scale, prestige, selectivity, history where notable).
-2. **What it covers** — the full benefit breakdown: tuition, stipend amounts,
-   living allowance, travel, insurance, duration, number of awards — everything
-   the official material states, with figures.
-3. **Eligibility** — who can apply: citizenship/residency requirements, degree
-   requirements, work experience, age limits, language requirements, GPA or
-   academic thresholds — the complete list, not a sample.
-4. **How to apply — step by step** — the actual application process as a numbered
-   sequence: accounts to create, documents to prepare, forms, essays, references,
-   interviews, selection stages, timeline from opening to decision.
-5. **Key dates and deadlines** — application windows, deadlines, decision dates.
-   Always state dates with their year and note "as of ` + today + `" for anything time-sensitive.
-6. **Official links** — where to apply and where to verify, as markdown links.
+1. A short "Key facts" summary box (markdown table) near the top: deadline,
+   funding level, duration, eligibility-in-brief, application link.
+2. **Overview** — what the offer is, who runs it, what makes it significant.
+   Concrete facts, not marketing copy.
+3. **What it covers** — the full benefit breakdown stated in the material:
+   tuition, stipend amounts, living allowance, travel, insurance, duration,
+   number of awards — with figures wherever the material states them.
+4. **Eligibility** — the complete requirements list: citizenship/residency,
+   degree, work experience, age limits, language requirements, academic
+   thresholds — everything the material states, not a sample.
+5. **How to apply — step by step** — the application process as a numbered
+   sequence exactly as the material describes it: accounts, documents, forms,
+   essays, references, interviews, selection stages, timeline to decision.
+6. **Key dates and deadlines** — application windows, deadlines, decision
+   dates, always with the year. Note "as of ` + today + `" for time-sensitive facts.
+7. **Official links** — where to apply and verify, as markdown links, using
+   the passage URLs and any application URL the material states.
 
-RESEARCH DISCIPLINE — this is mandatory, not optional:
-- Use your web tools to fetch the official source URL above, then follow its
-  official detail pages: eligibility, how to apply, application timeline,
-  FAQs, benefits/coverage pages. The landing page alone is NEVER sufficient —
-  the detail lives one click deeper.
-- Ground every factual claim in pages you actually fetched. Never write from
-  memory — rules, amounts, and deadlines change.
-- If a fact cannot be confirmed on official pages, either omit it or mark it
-  explicitly as unverified. Never fabricate figures, dates, quotes, or URLs.
-- Do not copy text wholesale — synthesize. Write for a reader comparing their
-  options: precise, concrete, complete. Aim for thorough coverage; 800-1500
-  words is typical for a major offer, less only when the offer is genuinely narrow.
+WRITING DISCIPLINE — absolute rules:
+- Write ONLY from the source material and extracted data above. Do not use
+  your web tools, do not research the wider web, do not recall similar
+  programs from memory — rules, amounts, and deadlines differ and memory
+  fabricates. The material above is the corpus; nothing else exists.
+- If a fact a reader needs is not in the material, say so plainly in one
+  short line ("the official pages do not state X in the material captured —
+  verify at the source link below") rather than omitting the section or
+  inventing the fact. Never fabricate figures, dates, quotes, or URLs.
+- Do not copy text wholesale — synthesize. Write for a reader comparing
+  their options: precise, concrete, complete. 800-1500 words when the
+  material is rich; shorter only when the material is genuinely thin.
 - Never mention that you are an AI or that this text was machine-generated.
-- Write in markdown: use ## section headings, bullet lists for requirements,
-  a numbered list for application steps, and a short "Key facts" summary box
-  (markdown table) near the top with deadline, funding level, duration,
-  eligibility-in-brief, and application link.
+- Use ## section headings, bullet lists for requirements, a numbered list
+  for application steps.
 
 DELIVERABLE 2: after the guide, output exactly one line containing only
 ` + supplementDelimiter + `
 then a single JSON object mapping schema field names to extraction triples
-{"value": ..., "confidence": 0..1, "evidence": "verbatim quote from a page you fetched"}.
+{"value": ..., "confidence": 0..1, "evidence": "verbatim quote from the source material"}.
 Include ONLY fields from this schema list, ONLY where the already-extracted
-data above is null or missing, and ONLY where an official page you fetched
-states the value verbatim:
+data above is null or missing, and ONLY where the source material states
+the value verbatim:
 ` + schemaFields + `
 Use ISO 3166-1 alpha-3 codes for country_array fields, ISO 8601 dates, arrays
 for text_array fields. If no additional fields are evidenced, output {} after
