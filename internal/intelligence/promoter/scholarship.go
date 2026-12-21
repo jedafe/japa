@@ -6,7 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"html"
+	"log/slog"
 	"math"
 	"math/big"
 	"strconv"
@@ -16,9 +16,11 @@ import (
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgtype"
 
+	"github.com/jedafe/japa/internal/ai"
 	"github.com/jedafe/japa/internal/content"
 	"github.com/jedafe/japa/internal/db/gen"
 	"github.com/jedafe/japa/internal/intelligence/extractor"
+	"github.com/jedafe/japa/internal/intelligence/extractor/schemas"
 	"github.com/jedafe/japa/internal/intelligence/reviewerctx"
 	"github.com/jedafe/japa/internal/intelligence/services"
 	slugpkg "github.com/jedafe/japa/internal/slug"
@@ -97,6 +99,7 @@ type ScholarshipPromoter struct {
 	thresholdsConfigured bool        // true once WithConfidenceThresholds has been applied
 	now                  func() time.Time
 	guideMinWords        int
+	composer             *GuideComposer // nil = deterministic stub bodies only
 }
 
 // ScholarshipPromoterOption configures a ScholarshipPromoter.
@@ -130,6 +133,15 @@ func WithConfidenceThresholds(auto, review float64) ScholarshipPromoterOption {
 // matching the service-layer derivation's fallback chain.
 func WithGuideMinWords(n int) ScholarshipPromoterOption {
 	return func(p *ScholarshipPromoter) { p.guideMinWords = n }
+}
+
+// WithComposer wires the guide composition engine. When set, promotion
+// replaces the deterministic stub body with one comprehensive agent-written
+// guide per composing promotion, and supplementary structured fields the
+// composition turn evidences merge fill-empty-only into the extraction
+// before params build. Nil keeps pure-stub behavior (tests, minimal wiring).
+func WithComposer(c *GuideComposer) ScholarshipPromoterOption {
+	return func(p *ScholarshipPromoter) { p.composer = c }
 }
 
 // NewScholarshipPromoter creates a promoter backed by the given store. The
@@ -258,6 +270,16 @@ func (p *ScholarshipPromoter) createPath(ctx context.Context, record gen.IntelRe
 		}
 	}
 
+	// Composition runs before the transaction: minute-scale agent work must
+	// never hold a database transaction open. New projections always compose
+	// — the reader-facing body is born comprehensive rather than born a stub
+	// awaiting enrichment. On failure the composed body is empty and every
+	// downstream body falls back to the deterministic stub unchanged.
+	composedBody, ext, composeErr := p.composeBodyAndEnrich(ctx, source, ext)
+	if composeErr != nil {
+		return PromoteResult{}, fmt.Errorf("promoter: composition capacity: %w", composeErr)
+	}
+
 	// status='approved' is itself proof of the human boundary crossing. The
 	// reviewer id normally rides the promote payload so HITL provenance can be
 	// stamped, but a legacy/operator requeue without it must still publish —
@@ -282,7 +304,7 @@ func (p *ScholarshipPromoter) createPath(ctx context.Context, record gen.IntelRe
 		intelStatus := "review_required"
 
 		if autoPublish || humanApproved || editoriallyPublished {
-			g, err := p.createScholarshipGuide(ctx, tx, record, source, ext, hasReviewer, reviewerID, countrySpaceID, now)
+			g, err := p.createScholarshipGuide(ctx, tx, record, source, ext, composedBody, hasReviewer, reviewerID, countrySpaceID, now)
 			if err != nil {
 				return err
 			}
@@ -304,7 +326,7 @@ func (p *ScholarshipPromoter) createPath(ctx context.Context, record gen.IntelRe
 			// Studio and publish, instead of starting from a blank page.
 			// The draft fails every public-visibility gate (status !=
 			// 'published'), so finder/detail/sitemap behavior is unchanged.
-			g, err := p.createScholarshipGuideStub(ctx, tx, record, source, ext, countrySpaceID, now)
+			g, err := p.createScholarshipGuideStub(ctx, tx, record, source, ext, composedBody, countrySpaceID, now)
 			if err != nil {
 				return err
 			}
@@ -359,13 +381,13 @@ func (p *ScholarshipPromoter) createPath(ctx context.Context, record gen.IntelRe
 // createScholarshipGuide creates the published contents guide for a
 // scholarship inside the promotion transaction and returns the content row
 // ID to link through scholarships.guide_id.
-func (p *ScholarshipPromoter) createScholarshipGuide(ctx context.Context, tx TxStore, record gen.IntelRecord, source gen.IntelSource, ext extractor.Extraction, hasReviewer bool, reviewerID, countrySpaceID pgtype.UUID, now time.Time) (pgtype.UUID, error) {
+func (p *ScholarshipPromoter) createScholarshipGuide(ctx context.Context, tx TxStore, record gen.IntelRecord, source gen.IntelSource, ext extractor.Extraction, composedBody string, hasReviewer bool, reviewerID, countrySpaceID pgtype.UUID, now time.Time) (pgtype.UUID, error) {
 	title := stringField(ext, fieldTitle)
 	if title == "" {
 		title = source.Name
 	}
 
-	bodyText := buildScholarshipBody(ext)
+	bodyText := bodyForGuide(composedBody, ext)
 
 	slug := content.Slugify(title)
 	if slug == "" || slug == "untitled" {
@@ -390,7 +412,7 @@ func (p *ScholarshipPromoter) createScholarshipGuide(ctx context.Context, tx TxS
 		Title:        title,
 		Slug:         slug,
 		Body:         bodyText,
-		BodyHtml:     bodyHTML(bodyText),
+		BodyHtml:     content.RenderBodyHTML(bodyText),
 		FieldValues:  scholarshipFieldValues(ext),
 		ContentHash:  &hash,
 		GeoSpaceID:   countrySpaceID,
@@ -434,13 +456,13 @@ func (p *ScholarshipPromoter) createScholarshipGuide(ctx context.Context, tx TxS
 // raw material — the editor's job is enrichment, not transcription. Born
 // draft + non-indexable; publishing happens through the review-approval
 // flow or directly in Studio.
-func (p *ScholarshipPromoter) createScholarshipGuideStub(ctx context.Context, tx TxStore, record gen.IntelRecord, source gen.IntelSource, ext extractor.Extraction, countrySpaceID pgtype.UUID, now time.Time) (pgtype.UUID, error) {
+func (p *ScholarshipPromoter) createScholarshipGuideStub(ctx context.Context, tx TxStore, record gen.IntelRecord, source gen.IntelSource, ext extractor.Extraction, composedBody string, countrySpaceID pgtype.UUID, now time.Time) (pgtype.UUID, error) {
 	title := stringField(ext, fieldTitle)
 	if title == "" {
 		title = source.Name
 	}
 
-	bodyText := buildScholarshipBody(ext)
+	bodyText := bodyForGuide(composedBody, ext)
 
 	slug := content.Slugify(title)
 	if slug == "" || slug == "untitled" {
@@ -465,7 +487,7 @@ func (p *ScholarshipPromoter) createScholarshipGuideStub(ctx context.Context, tx
 		Title:           title,
 		Slug:            slug,
 		Body:            bodyText,
-		BodyHtml:        bodyHTML(bodyText),
+		BodyHtml:        content.RenderBodyHTML(bodyText),
 		FieldValues:     scholarshipFieldValues(ext),
 		ContentHash:     &hash,
 		GeoSpaceID:      countrySpaceID,
@@ -536,16 +558,57 @@ func (p *ScholarshipPromoter) updatePath(ctx context.Context, record gen.IntelRe
 		changed = append(changed, "verification_status", "override_source")
 	}
 
-	if !approving && len(changed) == 0 {
-		return p.bumpFreshness(ctx, existing, params)
-	}
-
+	// The guide row loads before the freshness shortcut because its body
+	// state is itself a composition trigger: a row still carrying the exact
+	// deterministic stub has never been composed (rows predating the
+	// composer, plus rows whose composition failed and fell back), and a
+	// no-change re-crawl is exactly the cheap moment to fix that.
 	var contentRow gen.GetContentByIDRow
 	if existing.GuideID.Valid {
 		contentRow, err = p.store.GetContentByID(ctx, existing.GuideID)
 		if err != nil {
 			return PromoteResult{}, fmt.Errorf("promoter: load existing guide content: %w", err)
 		}
+	}
+
+	// Composition triggers on the update path — always before the
+	// transaction, never inside it:
+	//   - approval: the publication moment — readers are about to see this
+	//   - extraction fields changed: the body must reflect the new state
+	//   - the body still equals the deterministic stub: never composed
+	// Editor-locked rows never compose — the lock is the human-ownership
+	// marker and machine regeneration would overwrite human work.
+	composedBody := ""
+	if p.composer != nil && existing.GuideID.Valid && !contentRow.IsLocked {
+		stubOfCurrentState := buildScholarshipBody(bodyExtractionFrom(existing, effectiveExt, effectiveOverrides))
+		stillStub := contentRow.Body == stubOfCurrentState
+		if approving || len(changed) > 0 || stillStub {
+			var enriched extractor.Extraction
+			var composeErr error
+			composedBody, enriched, composeErr = p.composeBodyAndEnrich(ctx, source, effectiveExt)
+			if composeErr != nil {
+				return PromoteResult{}, fmt.Errorf("promoter: composition capacity: %w", composeErr)
+			}
+			if composedBody != "" {
+				// Supplement fields are part of the machine projection, so
+				// the update params must be rebuilt over the enriched
+				// extraction — a fill-empty-only merge can surface new
+				// columns (deadline, application_url) the first pass missed.
+				effectiveExt = enriched
+				params, changed = buildUpdateParams(existing, effectiveExt, effectiveOverrides)
+				params.ConfidenceOverall = record.ConfidenceOverall
+				params.FreshnessScore = freshScore
+				if approving {
+					params.VerificationStatus = ActionVerified
+					params.OverrideSource = overrideSourceForApproval(existing)
+					changed = append(changed, "verification_status", "override_source")
+				}
+			}
+		}
+	}
+
+	if !approving && len(changed) == 0 && composedBody == "" {
+		return p.bumpFreshness(ctx, existing, params)
 	}
 
 	reviewLogParams, err := p.buildAutoUpdateReviewLog(record, existing, params, changed, approving)
@@ -558,7 +621,7 @@ func (p *ScholarshipPromoter) updatePath(ctx context.Context, record gen.IntelRe
 	err = p.store.WithTx(ctx, func(tx TxStore) error {
 		var txErr error
 
-		result, txErr = p.applyUpdateTx(ctx, tx, record, source, existing, effectiveExt, effectiveOverrides, &params, reviewLogParams, contentRow, changed, approving, reviewerID, now)
+		result, txErr = p.applyUpdateTx(ctx, tx, record, source, existing, effectiveExt, effectiveOverrides, &params, reviewLogParams, contentRow, composedBody, changed, approving, reviewerID, now)
 
 		return txErr
 	})
@@ -570,7 +633,7 @@ func (p *ScholarshipPromoter) updatePath(ctx context.Context, record gen.IntelRe
 // creation on first approval, guide-content sync, the scholarship update,
 // intel-record promotion marking, and the auto_update review log. It returns
 // the PromoteResult to assign on success.
-func (p *ScholarshipPromoter) applyUpdateTx(ctx context.Context, tx TxStore, record gen.IntelRecord, source gen.IntelSource, existing gen.Scholarship, ext extractor.Extraction, overrides map[string]struct{}, params *gen.UpdateScholarshipParams, reviewLogParams *gen.CreateIntelReviewLogParams, contentRow gen.GetContentByIDRow, changed []string, approving bool, reviewerID pgtype.UUID, now time.Time) (PromoteResult, error) {
+func (p *ScholarshipPromoter) applyUpdateTx(ctx context.Context, tx TxStore, record gen.IntelRecord, source gen.IntelSource, existing gen.Scholarship, ext extractor.Extraction, overrides map[string]struct{}, params *gen.UpdateScholarshipParams, reviewLogParams *gen.CreateIntelReviewLogParams, contentRow gen.GetContentByIDRow, composedBody string, changed []string, approving bool, reviewerID pgtype.UUID, now time.Time) (PromoteResult, error) {
 	// Lock the intel row before touching the scholarship projection. This
 	// keeps lock ordering consistent with review edits (intel → scholarship)
 	// and, just as importantly, verifies that ingestion/review editing did not
@@ -587,7 +650,7 @@ func (p *ScholarshipPromoter) applyUpdateTx(ctx context.Context, tx TxStore, rec
 	}
 
 	if approving {
-		if err := p.createGuideOnApprove(ctx, tx, source, existing, ext, overrides, params, reviewerID, now); err != nil {
+		if err := p.createGuideOnApprove(ctx, tx, source, existing, ext, overrides, params, composedBody, reviewerID, now); err != nil {
 			return PromoteResult{}, err
 		}
 	}
@@ -598,7 +661,7 @@ func (p *ScholarshipPromoter) applyUpdateTx(ctx context.Context, tx TxStore, rec
 	// the body and stamped publication state — and the pre-loaded contentRow
 	// still carries the draft status the sync would revert.
 	if existing.GuideID.Valid && !approving {
-		if err := p.syncGuideContent(ctx, tx, contentRow, existing, ext, overrides, *params, changed); err != nil {
+		if err := p.syncGuideContent(ctx, tx, contentRow, existing, ext, overrides, *params, composedBody, changed); err != nil {
 			return PromoteResult{}, err
 		}
 	}
@@ -709,9 +772,9 @@ func (p *ScholarshipPromoter) buildAutoUpdateReviewLog(record gen.IntelRecord, e
 
 // createGuideOnApprove creates the published guide contents row on first
 // reviewer approval and stamps params.GuideID to the new row.
-func (p *ScholarshipPromoter) createGuideOnApprove(ctx context.Context, tx TxStore, source gen.IntelSource, existing gen.Scholarship, ext extractor.Extraction, overrides map[string]struct{}, params *gen.UpdateScholarshipParams, reviewerID pgtype.UUID, now time.Time) error {
+func (p *ScholarshipPromoter) createGuideOnApprove(ctx context.Context, tx TxStore, source gen.IntelSource, existing gen.Scholarship, ext extractor.Extraction, overrides map[string]struct{}, params *gen.UpdateScholarshipParams, composedBody string, reviewerID pgtype.UUID, now time.Time) error {
 	mergedExt := bodyExtractionFrom(existing, ext, overrides)
-	bodyText := buildScholarshipBody(mergedExt)
+	bodyText := bodyForGuide(composedBody, mergedExt)
 
 	// Stub invariant: approval publishes the linked draft wrapper in place —
 	// same row the editor may already have enriched — rather than inserting
@@ -744,7 +807,7 @@ func (p *ScholarshipPromoter) createGuideOnApprove(ctx context.Context, tx TxSto
 		Title:        params.Title,
 		Slug:         slug,
 		Body:         bodyText,
-		BodyHtml:     bodyHTML(bodyText),
+		BodyHtml:     content.RenderBodyHTML(bodyText),
 		FieldValues:  scholarshipFieldValues(ext),
 		ContentHash:  &hash,
 		GeoSpaceID:   params.CountrySpaceID,
@@ -783,14 +846,14 @@ func (p *ScholarshipPromoter) createGuideOnApprove(ctx context.Context, tx TxSto
 
 // syncGuideContent updates the published guide contents row when
 // source-derived title/body changed, preserving editorial overrides.
-func (p *ScholarshipPromoter) syncGuideContent(ctx context.Context, tx TxStore, contentRow gen.GetContentByIDRow, existing gen.Scholarship, ext extractor.Extraction, overrides map[string]struct{}, params gen.UpdateScholarshipParams, changed []string) error {
+func (p *ScholarshipPromoter) syncGuideContent(ctx context.Context, tx TxStore, contentRow gen.GetContentByIDRow, existing gen.Scholarship, ext extractor.Extraction, overrides map[string]struct{}, params gen.UpdateScholarshipParams, composedBody string, changed []string) error {
 	newTitle := contentRow.Title
 	if sliceContains(changed, fieldTitle) && !isOverridden(overrides, fieldTitle) {
 		newTitle = params.Title
 	}
 
 	mergedExt := bodyExtractionFrom(existing, ext, overrides)
-	newBody := buildScholarshipBody(mergedExt)
+	newBody := bodyForGuide(composedBody, mergedExt)
 	newHash := content.ComputeContentHash(newBody)
 
 	newSlug, err := p.ensureUniqueSlug(ctx, tx, content.Slugify(newTitle), existing.GuideID)
@@ -1102,6 +1165,59 @@ func applyBoolPtrField(overrides map[string]struct{}, key string, get func() *bo
 // ---------------------------------------------------------------------------
 // Body / content helpers
 // ---------------------------------------------------------------------------
+
+// composeBodyAndEnrich runs one composition turn for this promotion when the
+// composer is wired, returning the comprehensive body and the extraction
+// enriched with the composition's supplementary fields (fill-empty-only).
+// Composition is strictly additive and transactionless by design — it runs
+// before the promotion transaction opens, and any failure degrades to the
+// deterministic stub body with the extraction untouched. The composed body
+// is markdown; the deterministic fallback is plain text — both are valid
+// contents.body shapes in this pipeline.
+func (p *ScholarshipPromoter) composeBodyAndEnrich(ctx context.Context, source gen.IntelSource, ext extractor.Extraction) (string, extractor.Extraction, error) {
+	if p.composer == nil {
+		return "", ext, nil
+	}
+
+	title := stringField(ext, fieldTitle)
+	if title == "" {
+		title = source.Name
+	}
+
+	composed, err := p.composer.Compose(ctx, ComposeInput{
+		EntityType: "scholarship",
+		Title:      title,
+		Extraction: ext,
+		SourceURL:  source.SourceUrl,
+		SourceName: source.Name,
+		Schema:     schemas.Scholarship,
+	})
+	if err != nil {
+		// Cli saturation is a scheduling condition, not a composition-quality
+		// failure: extraction and composition share the single one-shot gauge
+		// slot, so crawl-wave promotions contend by design. Degrading to the
+		// stub here would leave thin content until the next re-crawl — propagate
+		// instead so the promote task retries on backoff when capacity exists.
+		if errors.Is(err, ai.ErrCliBusy) {
+			return "", ext, err
+		}
+		slog.Warn("promoter: guide composition failed — falling back to deterministic stub",
+			"source", source.Name, "error", err)
+		return "", ext, nil
+	}
+
+	return composed.Body, mergeSupplementFillEmpty(ext, composed.Supplement), nil
+}
+
+// bodyForGuide returns the composed body when composition produced one, the
+// deterministic stub otherwise — the single decision point every guide-write
+// path shares.
+func bodyForGuide(composed string, ext extractor.Extraction) string {
+	if composed != "" {
+		return composed
+	}
+	return buildScholarshipBody(ext)
+}
 
 // buildScholarshipBody turns a scholarship extraction into a plain-text guide
 // body. It includes title, description, university, degree level, deadline,
@@ -1434,7 +1550,7 @@ func buildContentUpdateParams(contentRow gen.GetContentByIDRow, title, slug, bod
 		Title:           title,
 		Slug:            slug,
 		Body:            body,
-		BodyHtml:        bodyHTML(body),
+		BodyHtml:        content.RenderBodyHTML(body),
 		FieldValues:     contentRow.FieldValues,
 		ContentHash:     &hash,
 		GeoSpaceID:      contentRow.GeoSpaceID,
@@ -2151,14 +2267,6 @@ func jsonOrNull(b []byte) any {
 // bodyHTML renders a minimal HTML wrapper around the plain-text body. The
 // body column is the source of truth; body_html is a best-effort render.
 // Shared with other promoters (e.g. visa) that still create contents rows.
-func bodyHTML(body string) string {
-	if body == "" {
-		return ""
-	}
-
-	return "<p>" + html.EscapeString(body) + "</p>"
-}
-
 // maxSlugAttempts bounds the number of suffix candidates tried when a
 // generated scholarship title slug collides with an existing contents row.
 const maxSlugAttempts = 100

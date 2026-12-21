@@ -360,7 +360,10 @@ one-shot turn. The prompt is self-contained: everything the task requires
 
 - Write directly from the prompt. Do not research the platform, do not
   look for existing content, do not verify against live data — the prompt
-  already carries what the platform chose to give you.
+  already carries what the platform chose to give you. Exception: when the
+  prompt itself instructs you to fetch specific external sources (a source
+  document, an official page), that instruction is part of the contract —
+  use your web tools for exactly that research, nothing broader.
 - No platform MCP tools exist in this context. Do not probe for them.
 - Shell commands are always rejected here. If grounding genuinely helps,
   the read and search tools can browse ` + "`knowledge/`" + ` (the platform

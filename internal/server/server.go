@@ -3422,6 +3422,22 @@ func NewServer(database *db.DB, cfg *config.Config) *chi.Mux {
 		// source content skips the LLM call (24hr TTL, cataloged key).
 		extractor.WithCache(vkClient.Redis()),
 	)
+	// Guide composition engine (operator directive 2026-12-20): at promotion
+	// time one content_generation turn writes the comprehensive reader-facing
+	// body — replacing the thin deterministic field-list stub — and surfaces
+	// supplementary structured fields the single captured landing page could
+	// not evidence. Metered through the same gateway wrapper as extraction so
+	// composition spend lands in ai_usage_log. intel.composition_enabled=false
+	// degrades every promoter to pre-composition stub behavior with zero spend.
+	var intelGuideComposer *promoter.GuideComposer
+	if settingsService.GetBoolOr(context.Background(), "intel.composition_enabled", true) {
+		intelGuideComposer = promoter.NewGuideComposer(
+			&intelMeteredAIGateway{inner: aiDispatcher, usage: intelAIUsage},
+			time.Duration(settingsService.GetIntOr(context.Background(), "intel.composition_timeout_seconds", 480))*time.Second,
+			promoter.WithComposerModel(settingsService.GetStringOr(context.Background(), "ai.model.default.content_generation", "")),
+		)
+	}
+
 	intelExtractionAssessor := extractassist.NewAssessor(aiDispatcher, settingsService, vkClient.Redis())
 	intelExtractorAdapter := &intelExtractorPortAdapter{ext: intelExtractor, assist: intelExtractionAssessor, usage: intelAIUsage}
 	// External-extraction assist (specs/2026-12-16-intel-systemone-extraction-assist.md
@@ -3495,6 +3511,7 @@ func NewServer(database *db.DB, cfg *config.Config) *chi.Mux {
 				promoter.WithGuideMinWords(
 					settingsService.GetIntOr(context.Background(), "seo.sitemap.guide_min_words", content.DefaultGuideMinWords()),
 				),
+				promoter.WithComposer(intelGuideComposer),
 			),
 		},
 		schemas.EntityTypeJob: &intelPromoterPortAdapter{
