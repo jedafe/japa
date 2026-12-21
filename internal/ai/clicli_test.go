@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -479,11 +480,28 @@ func (m *mapSettings) GetStringOr(_ context.Context, key, fallback string) strin
 	}
 	return fallback
 }
-func (m *mapSettings) GetIntOr(_ context.Context, key string, fallback int) int { return fallback }
+func (m *mapSettings) GetIntOr(_ context.Context, key string, fallback int) int {
+	if v, ok := m.vals[key]; ok {
+		if n, err := strconv.Atoi(v); err == nil {
+			return n
+		}
+	}
+	return fallback
+}
 func (m *mapSettings) GetFloatOr(_ context.Context, key string, fallback float64) float64 {
+	if v, ok := m.vals[key]; ok {
+		if f, err := strconv.ParseFloat(v, 64); err == nil {
+			return f
+		}
+	}
 	return fallback
 }
 func (m *mapSettings) GetBoolOr(_ context.Context, key string, fallback bool) bool {
+	if v, ok := m.vals[key]; ok {
+		if b, err := strconv.ParseBool(v); err == nil {
+			return b
+		}
+	}
 	return fallback
 }
 
@@ -1608,12 +1626,16 @@ func TestCliOneShotInteractiveReservation(t *testing.T) {
 
 	// One turn already running (incr reports 2) against the default cap of
 	// 2: a conversational turn fits exactly in the final slot, but a
-	// one-shot background turn must be refused — the reservation exists so
-	// pipeline waves can never starve a concurrent operator conversation.
+	// one-shot background turn must never acquire it — the reservation
+	// exists so pipeline waves can never starve a concurrent operator
+	// conversation. One-shots now queue in-process rather than failing
+	// fast, so the test pins the wait budget to one second: refusal
+	// arrives as busy only after the queue window closes.
 	rt := &CliCliRuntime{
 		Settings: &mapSettings{vals: map[string]string{
-			"agent.cli.devin_binary_path": bin,
-			"agent.cli.workspace_dir":     ws,
+			"agent.cli.devin_binary_path":         bin,
+			"agent.cli.workspace_dir":             ws,
+			"agent.cli.oneshot_slot_wait_seconds": "1",
 		}},
 		Links: &fakeLinks{},
 		Gauge: &countGauge{incr: 2},
@@ -1668,8 +1690,9 @@ func TestCliGaugeRejectedAttemptsDoNotRefreshExpire(t *testing.T) {
 	gauge := &overCapGauge{}
 	rt := &CliCliRuntime{
 		Settings: &mapSettings{vals: map[string]string{
-			"agent.cli.devin_binary_path": bin,
-			"agent.cli.workspace_dir":     ws,
+			"agent.cli.devin_binary_path":         bin,
+			"agent.cli.workspace_dir":             ws,
+			"agent.cli.oneshot_slot_wait_seconds": "1",
 		}},
 		Links: &fakeLinks{},
 		Gauge: gauge,
@@ -1700,4 +1723,164 @@ func (g *overCapGauge) Decr(_ context.Context, _ string) (int64, error) { return
 func (g *overCapGauge) Expire(_ context.Context, _ string, _ time.Duration) error {
 	g.expireCalls++
 	return nil
+}
+
+// contestableGauge reports over-cap for the first `rejections` increments,
+// then accepts — simulating a slot that frees mid-wait.
+type contestableGauge struct {
+	calls      int
+	rejections int
+	expires    int
+}
+
+func (g *contestableGauge) Incr(_ context.Context, _ string) (int64, error) {
+	g.calls++
+	if g.calls <= g.rejections {
+		return 99, nil
+	}
+	return 1, nil
+}
+func (g *contestableGauge) Decr(_ context.Context, _ string) (int64, error) { return 0, nil }
+func (g *contestableGauge) Expire(_ context.Context, _ string, _ time.Duration) error {
+	g.expires++
+	return nil
+}
+
+func shrinkSlotPollCadence(t *testing.T) {
+	t.Helper()
+	floor, spread, execFloor := cliSlotPollFloor, cliSlotPollSpread, cliSlotExecuteFloor
+	cliSlotPollFloor = 20 * time.Millisecond
+	cliSlotPollSpread = 20 * time.Millisecond
+	cliSlotExecuteFloor = time.Millisecond
+	t.Cleanup(func() {
+		cliSlotPollFloor, cliSlotPollSpread, cliSlotExecuteFloor = floor, spread, execFloor
+	})
+}
+
+// The core of the slot-waiting design: a one-shot turn that finds the gauge
+// full queues in-process and proceeds when a slot frees — no ErrCliBusy, no
+// asynq retry churn, no burned retry budget.
+func TestCliOneShotWaitsAndWinsSlot(t *testing.T) {
+	if testing.Short() {
+		t.Skip("spawns subprocesses")
+	}
+	cliTestProduction(t)
+	shrinkSlotPollCadence(t)
+
+	binDir := t.TempDir()
+	ws := t.TempDir()
+	bin := writeFakeDevin(t, binDir)
+
+	gauge := &contestableGauge{rejections: 3}
+	rt := &CliCliRuntime{
+		Settings: &mapSettings{vals: map[string]string{
+			"agent.cli.devin_binary_path":         bin,
+			"agent.cli.workspace_dir":             ws,
+			"agent.cli.oneshot_slot_wait_seconds": "30",
+		}},
+		Links: &fakeLinks{},
+		Gauge: gauge,
+	}
+	SetCliCliRuntime(rt)
+	defer SetCliCliRuntime(nil)
+
+	p := NewCliCliProvider("test-devin", cliKindDevin)
+	start := time.Now()
+	_, err := p.Send(context.Background(), Request{
+		Category: "content_generation",
+		Payload:  map[string]any{"prompt": "hi"},
+	})
+	if err != nil {
+		t.Fatalf("waited turn must proceed once a slot frees: %v", err)
+	}
+	if gauge.calls < 4 {
+		t.Fatalf("gauge calls = %d — expected the initial rejection plus polls", gauge.calls)
+	}
+	if gauge.expires != 1 {
+		t.Fatalf("expires = %d — only the winning acquire may refresh the TTL", gauge.expires)
+	}
+	t.Logf("turn completed after %v of in-process queueing", time.Since(start).Round(50*time.Millisecond))
+}
+
+// Saturation beyond the wait budget degrades to ErrCliBusy — the same
+// single capacity failure mode callers had under fail-fast, preserving
+// asynq retry as the deep-overload escape.
+func TestCliOneShotWaitBudgetExhausts(t *testing.T) {
+	if testing.Short() {
+		t.Skip("spawns subprocesses")
+	}
+	cliTestProduction(t)
+	shrinkSlotPollCadence(t)
+
+	binDir := t.TempDir()
+	ws := t.TempDir()
+	bin := writeFakeDevin(t, binDir)
+
+	rt := &CliCliRuntime{
+		Settings: &mapSettings{vals: map[string]string{
+			"agent.cli.devin_binary_path":         bin,
+			"agent.cli.workspace_dir":             ws,
+			"agent.cli.oneshot_slot_wait_seconds": "1",
+		}},
+		Links: &fakeLinks{},
+		Gauge: &overCapGauge{},
+	}
+	SetCliCliRuntime(rt)
+	defer SetCliCliRuntime(nil)
+
+	p := NewCliCliProvider("test-devin", cliKindDevin)
+	start := time.Now()
+	_, err := p.Send(context.Background(), Request{
+		Category: "content_generation",
+		Payload:  map[string]any{"prompt": "hi"},
+	})
+	if !errors.Is(err, ErrCliBusy) {
+		t.Fatalf("err = %v, want ErrCliBusy after the wait budget closes", err)
+	}
+	if elapsed := time.Since(start); elapsed > 3*time.Second {
+		t.Fatalf("wait lasted %v — should close near the 1s budget", elapsed)
+	}
+}
+
+// Interactive turns never queue: the operator reads the busy signal
+// immediately even when a generous one-shot wait budget is configured.
+func TestCliInteractiveNeverWaits(t *testing.T) {
+	if testing.Short() {
+		t.Skip("spawns subprocesses")
+	}
+	cliTestProduction(t)
+	shrinkSlotPollCadence(t)
+
+	binDir := t.TempDir()
+	ws := t.TempDir()
+	bin := writeFakeDevin(t, binDir)
+
+	rt := &CliCliRuntime{
+		Settings: &mapSettings{vals: map[string]string{
+			"agent.cli.devin_binary_path":         bin,
+			"agent.cli.workspace_dir":             ws,
+			"agent.cli.oneshot_slot_wait_seconds": "300",
+		}},
+		Links: &fakeLinks{},
+		Gauge: &overCapGauge{},
+	}
+	SetCliCliRuntime(rt)
+	defer SetCliCliRuntime(nil)
+
+	p := NewCliCliProvider("test-devin", cliKindDevin)
+	p.rowID = testProviderRowID(0xcd)
+	start := time.Now()
+	_, err := p.ChatWithTools(context.Background(), ChatWithToolsRequest{
+		Messages: []ChatMessage{{Role: "user", Content: "operator here"}},
+		Model:    "devin-cli",
+	})
+	if err == nil {
+		t.Fatal("expected immediate busy for the interactive turn")
+	}
+	if !errors.Is(err, ErrCliBusy) {
+		t.Fatalf("err = %v, want ErrCliBusy", err)
+	}
+	if elapsed := time.Since(start); elapsed > 500*time.Millisecond {
+		t.Fatalf("interactive busy took %v — must be immediate, never queued", elapsed)
+	}
 }

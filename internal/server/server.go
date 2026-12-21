@@ -3433,7 +3433,7 @@ func NewServer(database *db.DB, cfg *config.Config) *chi.Mux {
 	if settingsService.GetBoolOr(context.Background(), "intel.composition_enabled", true) {
 		intelGuideComposer = promoter.NewGuideComposer(
 			&intelMeteredAIGateway{inner: aiDispatcher, usage: intelAIUsage},
-			time.Duration(settingsService.GetIntOr(context.Background(), "intel.composition_timeout_seconds", 480))*time.Second,
+			time.Duration(settingsService.GetIntOr(context.Background(), "intel.composition_timeout_seconds", 780))*time.Second,
 			promoter.WithComposerModel(settingsService.GetStringOr(context.Background(), "ai.model.default.content_generation", "")),
 		)
 	}

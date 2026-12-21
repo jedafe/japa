@@ -492,6 +492,133 @@ func getCliCliRuntime() *CliCliRuntime {
 // terminal error.
 var ErrCliBusy = errors.New("ai: cli agent busy")
 
+// cliSlotPollFloor/Spread bound the jittered acquire poll cadence. Turns
+// run minutes; a handful of seconds of reclaim latency is noise against
+// that scale, and the valkey roundtrip cost of a wave of waiters polling
+// at this cadence is trivial. Package vars rather than consts so tests can
+// shrink the cadence instead of sleeping real seconds. cliSlotExecuteFloor
+// is the minimum caller budget worth starting a turn with.
+var (
+	cliSlotPollFloor    = 4 * time.Second
+	cliSlotPollSpread   = 4 * time.Second
+	cliSlotExecuteFloor = 90 * time.Second
+)
+
+// acquireCliSlot counts the turn against the concurrency gauge, queueing
+// one-shot turns in-process when the cap is full. Returns a release func
+// when the slot is held (nil when the gauge degraded open — Incr errors
+// mean the turn proceeds uncounted, defense-in-depth rather than hard
+// dependency) or ErrCliBusy when saturation outlasts the wait budget.
+//
+// Semantics preserved from the fail-fast design:
+//   - interactive reservation: one-shots compete for cap-1 slots, never
+//     the operator's final slot
+//   - acceptance-only expire: rejected poll attempts never refresh the
+//     key TTL, so crash leaks self-heal within ceiling+margin regardless
+//     of churn
+//   - interactive turns never queue — immediate honest busy
+func (p *CliCliProvider) acquireCliSlot(ctx context.Context, rt *CliCliRuntime, cfg cliConfig, params cliTurnParams) (func(), error) {
+	timeoutSeconds := cfg.turnTimeoutSeconds
+	if timeoutSeconds <= 0 {
+		timeoutSeconds = 1800
+	}
+	expireTTL := time.Duration(timeoutSeconds+60) * time.Second
+	key := cliGaugeKey(p.kind)
+
+	// Interactive reservation: one-shot turns (extraction and generation
+	// are CONTINUOUS background load) may not consume the final slot — an
+	// operator mid-conversation must never find chat permanently busy
+	// because the pipeline is saturating the subscription windows. cap-1
+	// for one-shots, floor of 1 so a cap-1 deployment still functions.
+	effectiveCap := cfg.maxConcurrent
+	if params.noPersistence && cfg.maxConcurrent > 1 {
+		effectiveCap = cfg.maxConcurrent - 1
+	}
+
+	release := func() {
+		_, _ = rt.Gauge.Decr(context.WithoutCancel(ctx), key)
+	}
+
+	tryAcquire := func() (bool, error) {
+		n, err := rt.Gauge.Incr(ctx, key)
+		if err != nil {
+			// Degrade open: the gauge is defense-in-depth, not a hard
+			// dependency — the platform turn locks still bound concurrency.
+			return false, err
+		}
+		if n <= int64(effectiveCap) {
+			// The expire lands only on ACCEPTANCE — never on rejection.
+			// A crashed turn leaks its count until the key dies; refreshing
+			// the TTL on rejected attempts kept phantoms alive forever
+			// under retry churn — the wedge production observed. Accepted-
+			// only expiry still outlives every live turn while leaks heal.
+			_ = rt.Gauge.Expire(ctx, key, expireTTL)
+			return true, nil
+		}
+		_, _ = rt.Gauge.Decr(ctx, key)
+		return false, nil
+	}
+
+	acquired, err := tryAcquire()
+	if err != nil {
+		return nil, nil
+	}
+	if acquired {
+		return release, nil
+	}
+
+	// Interactive turns fail fast honestly — the operator reads the busy
+	// signal immediately and chooses; queuing them behind minute-scale
+	// pipeline work would feel like a hang.
+	if !params.noPersistence || cfg.oneShotSlotWaitSeconds <= 0 {
+		return nil, fmt.Errorf("%w: %s cli slots saturated (cap %d); retry shortly", ErrCliBusy, p.kind, effectiveCap)
+	}
+
+	// One-shot in-process queue: poll with jitter until a slot frees, the
+	// wait budget or the caller's context expires. A wait that fails for
+	// ANY reason degrades to ErrCliBusy — semantically identical to the
+	// old fail-fast, so callers keep exactly one capacity failure mode.
+	waitBudget := time.Duration(cfg.oneShotSlotWaitSeconds) * time.Second
+	waitStart := time.Now()
+	for {
+		remaining := waitBudget - time.Since(waitStart)
+		if remaining <= 0 {
+			return nil, fmt.Errorf("%w: %s cli slots saturated beyond the %ds wait budget (cap %d)", ErrCliBusy, p.kind, cfg.oneShotSlotWaitSeconds, effectiveCap)
+		}
+
+		poll := cliSlotPollFloor + time.Duration(time.Now().UnixNano()%int64(cliSlotPollSpread))
+		if poll > remaining {
+			poll = remaining
+		}
+
+		timer := time.NewTimer(poll)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return nil, fmt.Errorf("%w: %s cli slot wait interrupted — caller budget exhausted", ErrCliBusy, p.kind)
+		case <-timer.C:
+		}
+
+		acquired, err := tryAcquire()
+		if err != nil {
+			return nil, nil
+		}
+		if acquired {
+			// Execution floor: a turn starting with seconds of caller
+			// budget left is guaranteed to die mid-write — the partial
+			// burn is pure waste. Release the slot and let the retry
+			// start with a fresh budget.
+			if deadline, ok := ctx.Deadline(); ok && time.Until(deadline) < cliSlotExecuteFloor {
+				release()
+				return nil, fmt.Errorf("%w: %s cli slot won too late to execute within the caller budget", ErrCliBusy, p.kind)
+			}
+			slog.Info("ai: cli one-shot turn won a slot after queueing",
+				"kind", p.kind, "waited", time.Since(waitStart).Round(time.Second))
+			return release, nil
+		}
+	}
+}
+
 func cliGaugeKey(kind cliKind) string {
 	return "jc:clicli:running:" + string(kind)
 }
@@ -965,47 +1092,22 @@ func (p *CliCliProvider) runTurn(ctx context.Context, rt *CliCliRuntime, params 
 	// every downstream consumer (stdin, prompt file) carries them.
 	params.prompt = promptForKind(p.kind, params.systemPrompt, params.prompt)
 
-	// --- Concurrency gauge: over-cap turns fail fast honestly. Per-kind
-	// because the subscriptions are independent usage windows. The expire
-	// must OUTLIVE the turn ceiling: a fixed short TTL lets the key die
-	// mid-turn, silently undercounting concurrent load exactly when the
-	// cap matters most. turn ceiling + margin, same correct-by-construction
-	// discipline as the conversation lock; crash leaks self-heal within
-	// the same bound. ---
+	// --- Concurrency gauge. Per-kind because the subscriptions are
+	// independent usage windows. One-shot turns (extraction, composition —
+	// CONTINUOUS background load) queue in-process for a slot up to the
+	// configured wait budget rather than failing fast: the fail-fast
+	// posture made bulk pipeline waves burn their asynq retry budgets on
+	// second-scale churn — production watched a promote task exhaust every
+	// retry without ever winning the slot. Interactive turns keep the
+	// immediate honest busy signal — an operator prefers knowing at once
+	// over hanging minutes behind pipeline work. ---
 	if rt.Gauge != nil && cfg.maxConcurrent > 0 {
-		timeoutSeconds := cfg.turnTimeoutSeconds
-		if timeoutSeconds <= 0 {
-			timeoutSeconds = 1800
+		release, busyErr := p.acquireCliSlot(ctx, rt, cfg, params)
+		if busyErr != nil {
+			return cliRunResult{}, busyErr
 		}
-		key := cliGaugeKey(p.kind)
-		n, err := rt.Gauge.Incr(ctx, key)
-		if err == nil {
-			// Interactive reservation: one-shot turns (extraction and
-			// generation are CONTINUOUS background load) may not consume
-			// the final slot — an operator mid-conversation must never
-			// find chat permanently busy because the pipeline is
-			// saturating the subscription windows. cap-1 for one-shots,
-			// floor of 1 so a cap-1 deployment still functions.
-			effectiveCap := cfg.maxConcurrent
-			if params.noPersistence && cfg.maxConcurrent > 1 {
-				effectiveCap = cfg.maxConcurrent - 1
-			}
-			if n > int64(effectiveCap) {
-				_, _ = rt.Gauge.Decr(ctx, key)
-				return cliRunResult{}, fmt.Errorf("%w: %s — %d turns already running (cap %d); retry shortly", ErrCliBusy, p.kind, n-1, effectiveCap)
-			}
-			// The expire lands only on ACCEPTANCE — never on rejection. A
-			// crashed turn leaks its count until the key dies; refreshing
-			// the TTL on every rejected attempt (as the retry churn does
-			// continuously) kept the phantom alive forever and wedged the
-			// gauge permanently — exactly what production observed when a
-			// deploy restart killed a mid-flight composition. Accepted-only
-			// expiry still outlives every live turn (ceiling + margin from
-			// the last accepted acquire, and no turn outlives its ceiling)
-			// while a leak now self-heals within the same bound no matter
-			// how hot the retry loop runs.
-			_ = rt.Gauge.Expire(ctx, key, time.Duration(timeoutSeconds+60)*time.Second)
-			defer func() { _, _ = rt.Gauge.Decr(context.WithoutCancel(ctx), key) }()
+		if release != nil {
+			defer release()
 		}
 		// Gauge failure degrades open — the platform turn locks still bound
 		// concurrency; the cap is defense-in-depth, not a hard dependency.
@@ -1126,7 +1228,12 @@ type cliConfig struct {
 	codexNetworkAccess bool
 	maxConcurrent      int
 	turnTimeoutSeconds int
-	mcpURL             string
+	// oneShotSlotWaitSeconds bounds how long a one-shot turn queues
+	// in-process for a gauge slot before degrading to ErrCliBusy — the
+	// burst-absorption window that keeps bulk pipeline waves from burning
+	// asynq retry budgets on second-scale churn.
+	oneShotSlotWaitSeconds int
+	mcpURL                 string
 }
 
 func (p *CliCliProvider) turnConfig(ctx context.Context, rt *CliCliRuntime) cliConfig {
@@ -1137,6 +1244,10 @@ func (p *CliCliProvider) turnConfig(ctx context.Context, rt *CliCliRuntime) cliC
 		codexNetworkAccess: true,
 		maxConcurrent:      2,
 		turnTimeoutSeconds: 1800,
+		// Five minutes absorbs a queue depth of roughly one average turn —
+		// deeper overload still degrades to asynq backoff, but at minutes-
+		// per-attempt rather than attempts-per-second.
+		oneShotSlotWaitSeconds: 300,
 	}
 	// Per-kind binary: setting key agent.cli.<kind>_binary_path, default the
 	// bare binary name resolved on the service user's PATH.
@@ -1152,6 +1263,7 @@ func (p *CliCliProvider) turnConfig(ctx context.Context, rt *CliCliRuntime) cliC
 	cfg.codexNetworkAccess = rt.Settings.GetBoolOr(ctx, "agent.cli.codex_network_access", cfg.codexNetworkAccess)
 	cfg.maxConcurrent = rt.Settings.GetIntOr(ctx, "agent.cli.max_concurrent", cfg.maxConcurrent)
 	cfg.turnTimeoutSeconds = rt.Settings.GetIntOr(ctx, "agent.cli.turn_timeout_seconds", cfg.turnTimeoutSeconds)
+	cfg.oneShotSlotWaitSeconds = rt.Settings.GetIntOr(ctx, "agent.cli.oneshot_slot_wait_seconds", cfg.oneShotSlotWaitSeconds)
 	cfg.mcpURL = rt.Settings.GetStringOr(ctx, "agent.cli.mcp_url", cfg.mcpURL)
 	return cfg
 }
