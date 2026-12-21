@@ -141,7 +141,18 @@ func enrichExtractionViaComposition(ctx context.Context, composer *GuideComposer
 		return nil, fmt.Errorf("composer: no schema registered for entity type %q", record.EntityType)
 	}
 
-	title := stringField(ext, "title")
+	// Schemas name their identity field differently — title for most,
+	// course_title for university courses, and so on. Probe the common
+	// shapes before falling back to the source name: the title drives
+	// title-aware link boosting in the context builder, so specificity
+	// here decides which detail pages the turn actually reads.
+	title := ""
+	for _, key := range []string{"title", "course_title", "name", "org_name", "job_title", "profession_name"} {
+		if v := stringField(ext, key); v != "" {
+			title = v
+			break
+		}
+	}
 	if title == "" {
 		title = source.Name
 	}
