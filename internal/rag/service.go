@@ -404,16 +404,30 @@ func (s *Service) Retrieve(ctx context.Context, query, language string, geoSpace
 		return nil, err
 	}
 
-	// Cache the results.
-	if s.cache != nil && len(results) > 0 {
-		if data, err := json.Marshal(results); err == nil {
-			if err := s.cache.Set(ctx, cacheKey, data, ragQueryCacheTTL).Err(); err != nil {
-				slog.Warn("rag: retrieve: cache set failed", "error", err)
-			}
-		}
-	}
+	s.cacheRetrievalResults(ctx, cacheKey, results)
 
 	return results, nil
+}
+
+// cacheRetrievalResults writes retrieval results to the jc:rag:query:{hash}
+// entry — including empty result sets (§121 scan/cache amendment
+// 2026-12-22): negative entries are no staler than positive ones under
+// ADR-069's 10-minute envelope, and off-corpus queries otherwise re-pay an
+// embedding plus vector search on every repetition. Both retrieval paths
+// share this writer so the negative-caching contract cannot drift.
+func (s *Service) cacheRetrievalResults(ctx context.Context, cacheKey string, results []RetrievedChunk) {
+	if s.cache == nil {
+		return
+	}
+
+	data, err := json.Marshal(results)
+	if err != nil {
+		return
+	}
+
+	if err := s.cache.Set(ctx, cacheKey, data, ragQueryCacheTTL).Err(); err != nil {
+		slog.Warn("rag: retrieval cache set failed", "error", err)
+	}
 }
 
 // FormatContext formats retrieved chunks into the sourced-context string

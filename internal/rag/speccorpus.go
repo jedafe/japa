@@ -35,6 +35,7 @@ import (
 	"github.com/pgvector/pgvector-go"
 
 	"github.com/jedafe/japa/internal/db/gen"
+	"github.com/jedafe/japa/internal/valkey"
 	"github.com/jedafe/japa/internal/worker"
 )
 
@@ -94,12 +95,13 @@ func (s *Service) specCorpusEnabled(ctx context.Context) bool {
 // SpecReindexStats summarizes a ReindexSpecCorpus run for logs and the admin
 // route response.
 type SpecReindexStats struct {
-	FilesScanned       int `json:"files_scanned"`
-	FilesIndexed       int `json:"files_indexed"`
-	FilesSkipped       int `json:"files_skipped_unchanged"`
-	FilesSkippedTooBig int `json:"files_skipped_too_big"`
-	ChunksWritten      int `json:"chunks_written"`
-	SourcesSwept       int `json:"sources_swept"`
+	FilesScanned           int `json:"files_scanned"`
+	FilesIndexed           int `json:"files_indexed"`
+	FilesSkipped           int `json:"files_skipped_unchanged"`
+	FilesSkippedTooBig     int `json:"files_skipped_too_big"`
+	FilesSkippedUnreadable int `json:"files_skipped_unreadable"`
+	ChunksWritten          int `json:"chunks_written"`
+	SourcesSwept           int `json:"sources_swept"`
 }
 
 // ReindexSpecCorpus walks dir as a single-root corpus — the legacy caller
@@ -222,6 +224,8 @@ func (s *Service) ReindexSpecCorpusRoots(ctx context.Context, roots []string) (*
 	stats := &SpecReindexStats{}
 	onDisk := make(map[string]bool)
 
+	var protected []string
+
 	prefixes, skipped := specRootPrefixes(clean)
 	for _, skippedRoot := range skipped {
 		slog.Warn("rag: spec corpus: skipping root with colliding base name", "root", skippedRoot)
@@ -240,7 +244,7 @@ func (s *Service) ReindexSpecCorpusRoots(ctx context.Context, roots []string) (*
 			continue
 		}
 
-		if err := s.reindexSpecRoot(ctx, root, prefixes[i], model, maxTokens, stats, onDisk); err != nil {
+		if err := s.reindexSpecRoot(ctx, root, prefixes[i], model, maxTokens, stats, onDisk, &protected); err != nil {
 			if i == 0 {
 				return stats, err
 			}
@@ -262,9 +266,16 @@ func (s *Service) ReindexSpecCorpusRoots(ctx context.Context, roots []string) (*
 	}
 
 	// Sweep: registry rows whose path is gone on disk lose their chunks too.
-	if err := s.sweepSpecSources(ctx, onDisk, scannedPrefix, prefixes, stats); err != nil {
+	if err := s.sweepSpecSources(ctx, onDisk, scannedPrefix, prefixes, protected, stats); err != nil {
 		return stats, err
 	}
+
+	// Indexed and swept content must be visible to the next query, not after
+	// cache expiry — negative entries would otherwise hide fresh content for
+	// the TTL (§121 scan/cache amendment). Family-wide because both corpora
+	// share the key family; acceptable because spec reindex is rare and
+	// operator-triggered.
+	s.invalidateRetrievalCache(ctx)
 
 	slog.Info("rag: spec corpus: reindex complete",
 		"scanned", stats.FilesScanned,
@@ -285,7 +296,7 @@ func (s *Service) ReindexSpecCorpusRoots(ctx context.Context, roots []string) (*
 // the root set) and sweep normally. Sweep failures degrade to warnings per
 // row — a partial sweep never blocks the index run; a listing failure
 // aborts because the sweep cannot know what exists.
-func (s *Service) sweepSpecSources(ctx context.Context, onDisk, scannedPrefix map[string]bool, prefixes []string, stats *SpecReindexStats) error {
+func (s *Service) sweepSpecSources(ctx context.Context, onDisk, scannedPrefix map[string]bool, prefixes, protected []string, stats *SpecReindexStats) error {
 	registered, err := s.store.ListSpecSources(ctx)
 	if err != nil {
 		return fmt.Errorf("rag: spec corpus: list sources for sweep: %w", err)
@@ -301,6 +312,12 @@ func (s *Service) sweepSpecSources(ctx context.Context, onDisk, scannedPrefix ma
 
 	for _, src := range registered {
 		if onDisk[src.Path] {
+			continue
+		}
+
+		// Walk-error protection: rows at or beneath a path the scan could
+		// not reach survive — their absence from onDisk proves nothing.
+		if specPathProtected(src.Path, protected) {
 			continue
 		}
 
@@ -326,6 +343,68 @@ func (s *Service) sweepSpecSources(ctx context.Context, onDisk, scannedPrefix ma
 	}
 
 	return nil
+}
+
+// specPathProtected reports whether a stored row path sits at or beneath a
+// scan-protected path. The exact-match arm covers protected files; the
+// boundary-suffixed arm covers directory contents without sibling-prefix
+// false positives ("spec" must not protect "spec2").
+func specPathProtected(path string, protected []string) bool {
+	for _, p := range protected {
+		if path == p || strings.HasPrefix(path, p+"/") {
+			return true
+		}
+	}
+
+	return false
+}
+
+// invalidateRetrievalCache drops every jc:rag:query:* entry — SCAN+DELETE,
+// best-effort with warnings. Spec reindex completion is the only caller:
+// indexed and swept content must reach the next query rather than hiding
+// behind cached entries (negative ones especially) until TTL expiry. SCAN
+// iterates the keyspace incrementally, so this never blocks Valkey; the
+// family is small in practice.
+func (s *Service) invalidateRetrievalCache(ctx context.Context) {
+	if s.cache == nil {
+		return
+	}
+
+	pattern := valkey.MustKey("rag:query:*")
+
+	var (
+		cursor  uint64
+		deleted int
+	)
+
+	for {
+		keys, next, err := s.cache.Scan(ctx, cursor, pattern, 200).Result()
+		if err != nil {
+			slog.Warn("rag: retrieval cache invalidation scan failed — stale entries expire with the TTL", "error", err)
+
+			return
+		}
+
+		if len(keys) > 0 {
+			if err := s.cache.Del(ctx, keys...).Err(); err != nil {
+				slog.Warn("rag: retrieval cache invalidation delete failed — stale entries expire with the TTL", "error", err)
+
+				return
+			}
+
+			deleted += len(keys)
+		}
+
+		if next == 0 {
+			break
+		}
+
+		cursor = next
+	}
+
+	if deleted > 0 {
+		slog.Info("rag: invalidated cached retrieval entries after spec reindex", "count", deleted)
+	}
 }
 
 // specRowOwnerPrefix resolves which configured extra root owns a stored
@@ -396,10 +475,33 @@ func specCorpusPrunedDir(name string) bool {
 	return false
 }
 
+// specCorpusDisplayPath computes the canonical stored-path form for one
+// filesystem path under a corpus root: forward slashes, root-relative,
+// carrying the root's base-name prefix for non-primary roots. Shared by the
+// file indexer and the walk-error protector so both speak the same path
+// namespace as stored rows.
+func specCorpusDisplayPath(root, pathPrefix, path string) (string, error) {
+	rel, err := filepath.Rel(root, path)
+	if err != nil {
+		return "", err
+	}
+
+	rel = filepath.ToSlash(rel)
+	if pathPrefix != "" {
+		rel = pathPrefix + "/" + rel
+	}
+
+	return rel, nil
+}
+
 // indexSpecWalkFile processes one non-directory walk entry: extension and
 // secret filtering, stored-path computation, size guard, content-hash skip,
-// and indexing. A nil-returning entry is a skip, not a failure — indexing
-// errors are the only walk-fatal file outcome.
+// and indexing. A nil-returning entry is a skip, not a failure. Stat and
+// read failures degrade to skips because onDisk is already marked — the
+// file exists, only its bytes are unreachable, so its rows must survive
+// the sweep exactly as if it had been indexed (§121 scan-degradation
+// amendment). Hashing, embedding, and store errors stay fatal: they are
+// systemic failure signatures where continuing wastes spend per file.
 func (s *Service) indexSpecWalkFile(ctx context.Context, root, path, pathPrefix string, d fs.DirEntry, model string, maxTokens int, stats *SpecReindexStats, onDisk map[string]bool) error {
 	if specCorpusFileIsSecret(d.Name()) {
 		return nil
@@ -409,16 +511,9 @@ func (s *Service) indexSpecWalkFile(ctx context.Context, root, path, pathPrefix 
 		return nil
 	}
 
-	rel, err := filepath.Rel(root, path)
+	rel, err := specCorpusDisplayPath(root, pathPrefix, path)
 	if err != nil {
 		return err
-	}
-
-	// Canonical store form: forward slashes, no leading "./". Extra roots
-	// carry their base-name prefix so trees can never collide.
-	rel = filepath.ToSlash(rel)
-	if pathPrefix != "" {
-		rel = pathPrefix + "/" + rel
 	}
 
 	stats.FilesScanned++
@@ -426,7 +521,11 @@ func (s *Service) indexSpecWalkFile(ctx context.Context, root, path, pathPrefix 
 
 	fi, err := d.Info()
 	if err != nil {
-		return err
+		stats.FilesSkippedUnreadable++
+
+		slog.Warn("rag: spec corpus: skipping unstat-able file", "path", rel, "error", err)
+
+		return nil
 	}
 
 	if fi.Size() > specCorpusMaxFileBytes {
@@ -439,7 +538,11 @@ func (s *Service) indexSpecWalkFile(ctx context.Context, root, path, pathPrefix 
 
 	data, err := os.ReadFile(path) // #nosec G304 G122 -- path is confined to the corpus root by WalkDir
 	if err != nil {
-		return err
+		stats.FilesSkippedUnreadable++
+
+		slog.Warn("rag: spec corpus: skipping unreadable file", "path", rel, "error", err)
+
+		return nil
 	}
 
 	sum := sha256.Sum256(data)
@@ -467,8 +570,13 @@ func (s *Service) indexSpecWalkFile(ctx context.Context, root, path, pathPrefix 
 // reindexSpecRoot walks one corpus root and indexes matching files. Stored
 // paths are the root-relative path, prefixed with pathPrefix for non-primary
 // roots. onDisk accumulates stored paths across every root so the shared
-// sweep can run once per reindex.
-func (s *Service) reindexSpecRoot(ctx context.Context, root, pathPrefix, model string, maxTokens int, stats *SpecReindexStats, onDisk map[string]bool) error {
+// sweep can run once per reindex. Entries the walk cannot reach at all
+// (unreadable directories, failed Lstat — including files deleted mid-scan)
+// append their display path to protected: the sweep preserves rows at or
+// beneath those paths because "unscannable" is not "missing" — the same
+// failure posture as failed roots, at path granularity. An error reaching
+// the root itself remains fatal for the root.
+func (s *Service) reindexSpecRoot(ctx context.Context, root, pathPrefix, model string, maxTokens int, stats *SpecReindexStats, onDisk map[string]bool, protected *[]string) error {
 	if root == "" {
 		root = ".jeos"
 	}
@@ -484,7 +592,24 @@ func (s *Service) reindexSpecRoot(ctx context.Context, root, pathPrefix, model s
 
 	return filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
-			return err
+			if path == root {
+				return err
+			}
+
+			stats.FilesSkippedUnreadable++
+
+			display, relErr := specCorpusDisplayPath(root, pathPrefix, path)
+			if relErr != nil {
+				slog.Warn("rag: spec corpus: walk error on entry whose path fails translation — aborting root scan", "path", path, "error", err)
+
+				return err
+			}
+
+			*protected = append(*protected, display)
+
+			slog.Warn("rag: spec corpus: walk error — rows beneath this entry survive the sweep", "path", display, "error", err)
+
+			return nil
 		}
 
 		if d.IsDir() {
@@ -653,13 +778,12 @@ func (s *Service) RetrievePrivileged(ctx context.Context, query, language, pathP
 		return nil, err
 	}
 
-	if s.cache != nil && len(results) > 0 {
-		if data, err := json.Marshal(results); err == nil {
-			if err := s.cache.Set(ctx, cacheKey, data, ragQueryCacheTTL).Err(); err != nil {
-				slog.Warn("rag: retrieve privileged: cache set failed", "error", err)
-			}
-		}
-	}
+	// Negative results cache too — spec-grounded composition queries are
+	// predominantly off-corpus (relocation/visa topics), and without a
+	// negative entry every composition turn re-pays the embedding plus
+	// vector search. Successful reindexes invalidate the family, so fresh
+	// content is not hidden behind a negative entry for the TTL.
+	s.cacheRetrievalResults(ctx, cacheKey, results)
 
 	return results, nil
 }

@@ -679,8 +679,11 @@ func (s *Store) GetStats(ctx context.Context) (IndexStats, error) {
 }
 
 // ValkeyCache is the interface for the retrieval result cache.
-// The valkeycompat.Cmdable satisfies this.
+// The valkeycompat.Cmdable satisfies this. Scan/Del serve the post-reindex
+// invalidation of the jc:rag:query:* family (§121 scan/cache amendment).
 type ValkeyCache interface {
 	Get(ctx context.Context, key string) *valkeycompat.StringCmd
 	Set(ctx context.Context, key string, value any, ttl time.Duration) *valkeycompat.StatusCmd
+	Del(ctx context.Context, keys ...string) *valkeycompat.IntCmd
+	Scan(ctx context.Context, cursor uint64, match string, count int64) *valkeycompat.ScanCmd
 }

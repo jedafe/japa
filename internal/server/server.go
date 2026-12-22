@@ -662,7 +662,8 @@ func NewServer(database *db.DB, cfg *config.Config) *chi.Mux {
 	// - customfields service: upserts founded_year, student_population,
 	// official_website_url from Wikidata data
 	// - enqueuer: triggers university:fetch_logo when Wikidata returns a logo URL
-	// - system user ID: attributes downloaded logos to the super admin
+	// - system user ID: attributes downloaded logos to the platform system
+	//   bot (machine identity — the pipeline downloads them, not a staffer)
 	spaceAutoPopulateAdapter.SetCustomFieldsEnricher(cfService)
 	spaceAutoPopulateAdapter.SetUniversityLogoEnqueuer(taskEnqueuer)
 
@@ -2839,17 +2840,19 @@ func NewServer(database *db.DB, cfg *config.Config) *chi.Mux {
 			if userID, err := intelStores.GetPersonaUserID(context.Background(), personaID); err == nil && userID.Valid {
 				intelDefaultAuthorID = userID
 			} else {
-				slog.Warn("server: intel.default_persona_id resolve failed, falling back to super admin", "error", err)
+				slog.Warn("server: intel.default_persona_id resolve failed, falling back to platform system bot", "error", err)
 			}
 		}
 	}
 
 	if intelDefaultAuthorID == (pgtype.UUID{}) {
-		// Final fallback: use the super admin user (seeded by migration 000124).
+		// Final fallback: the platform system bot — a roleless machine
+		// identity, so auto-promote jobs can never borrow human privileges
+		// even in this misconfiguration posture (spec 2026-12-22 §2).
 		if sysUID, err := lookupSystemUserID(context.Background(), database); err == nil && sysUID.Valid {
 			intelDefaultAuthorID = sysUID
 		} else {
-			slog.Error("server: could not resolve super admin user for intel promoter fallback", "error", err)
+			slog.Error("server: could not resolve platform system bot for intel promoter fallback", "error", err)
 		}
 	}
 
@@ -11915,13 +11918,18 @@ func StartWorker(cfg *worker.Config) (shutdown func(), err error) {
 	}, nil
 }
 
-// lookupSystemUserID resolves the super admin user ID (seeded in migration
-// 000124 by email jedafeglobal@gmail.com) for media attribution when
-// auto-populating university logos. Returns the user's UUID.
+// lookupSystemUserID resolves the platform system bot user ID (seeded in
+// migration 001364 as system@bot.internal) — the canonical machine identity
+// for pipeline work that needs a valid users(id) row but no human
+// principal: media attribution for auto-populated university logos, intel
+// auto-promote fallback authorship, composition stock-image uploads. A
+// roleless bot passes no permission gates, so machine-stamped rows can
+// never borrow human privileges (spec 2026-12-22 §2). Returns the user's
+// UUID.
 func lookupSystemUserID(ctx context.Context, database *db.DB) (pgtype.UUID, error) {
-	id, err := gen.New(database.Reader).GetSystemUserIDByEmail(ctx, "jedafeglobal@gmail.com")
+	id, err := gen.New(database.Reader).GetSystemUserIDByEmail(ctx, "system@bot.internal")
 	if err != nil {
-		return pgtype.UUID{}, fmt.Errorf("looking up super admin user: %w", err)
+		return pgtype.UUID{}, fmt.Errorf("looking up platform system bot user: %w", err)
 	}
 
 	return id, nil
