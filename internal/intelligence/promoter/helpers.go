@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -49,6 +50,78 @@ func resolveAuthorID(ctx context.Context, resolver PersonaResolver, source gen.I
 	}
 
 	return userID
+}
+
+// applyComposePresentationCreate fills machine-generated SEO and feature-image
+// fields on a new contents row. These are presentation metadata, not editorial
+// truth: they come only from a successful composition result and remain empty
+// when image/SEO enrichment degraded.
+func applyComposePresentationCreate(params *gen.CreateContentParams, composed ComposeResult) {
+	if params == nil {
+		return
+	}
+
+	if strings.TrimSpace(composed.MetaTitle) != "" {
+		params.MetaTitle = ptr(strings.TrimSpace(composed.MetaTitle))
+	}
+
+	if strings.TrimSpace(composed.MetaDescription) != "" {
+		params.MetaDescription = ptr(strings.TrimSpace(composed.MetaDescription))
+	}
+
+	if composed.FeaturedImageID.Valid {
+		params.FeaturedImageID = composed.FeaturedImageID
+	}
+
+	if strings.TrimSpace(composed.Model) != "" {
+		params.AiModel = ptr(strings.TrimSpace(composed.Model))
+	}
+}
+
+// applyComposePresentationUpdate fills only empty SEO/image fields on an
+// existing contents row. Non-empty stored values are editorially significant
+// even when they originally came from an earlier machine draft, so refresh
+// never overwrites them. It returns review-log-shaped changes for callers that
+// already track content diffs.
+func applyComposePresentationUpdate(params *gen.UpdateContentParams, existing gen.GetContentByIDRow, composed ComposeResult) ([]fieldChange, []string) {
+	if params == nil {
+		return nil, nil
+	}
+
+	var (
+		changes []fieldChange
+		changed []string
+	)
+
+	if blankStringPtr(existing.MetaTitle) && strings.TrimSpace(composed.MetaTitle) != "" {
+		value := strings.TrimSpace(composed.MetaTitle)
+		params.MetaTitle = ptr(value)
+		changes = append(changes, fieldChange{Field: "meta_title", From: "", To: value})
+		changed = append(changed, "meta_title")
+	}
+
+	if blankStringPtr(existing.MetaDescription) && strings.TrimSpace(composed.MetaDescription) != "" {
+		value := strings.TrimSpace(composed.MetaDescription)
+		params.MetaDescription = ptr(value)
+		changes = append(changes, fieldChange{Field: "meta_description", From: "", To: value})
+		changed = append(changed, "meta_description")
+	}
+
+	if !existing.FeaturedImageID.Valid && composed.FeaturedImageID.Valid {
+		params.FeaturedImageID = composed.FeaturedImageID
+		changes = append(changes, fieldChange{Field: "featured_image_id", From: "", To: composed.FeaturedImageID.String()})
+		changed = append(changed, "featured_image_id")
+	}
+
+	if strings.TrimSpace(composed.Model) != "" {
+		params.AiModel = ptr(strings.TrimSpace(composed.Model))
+	}
+
+	return changes, changed
+}
+
+func blankStringPtr(value *string) bool {
+	return value == nil || strings.TrimSpace(*value) == ""
 }
 
 // parseExtractionShared decodes the raw extracted JSON blob into an
@@ -161,7 +234,8 @@ func enrichExtractionViaComposition(ctx context.Context, composer *GuideComposer
 		EntityType: record.EntityType,
 		Title:      title,
 		Extraction: ext,
-		SourceURL:  source.SourceUrl,
+		SourceID:   source.ID.String(),
+		SourceURL:  ComposeResearchURL(source.SourceUrl, ext),
 		SourceName: source.Name,
 		Schema:     schema,
 	})

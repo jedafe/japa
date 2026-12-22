@@ -55,6 +55,10 @@ import (
 	"github.com/jedafe/japa/internal/forum"
 	"github.com/jedafe/japa/internal/fx"
 	"github.com/jedafe/japa/internal/housingguide"
+	"github.com/jedafe/japa/internal/intelligence/extractor"
+	"github.com/jedafe/japa/internal/intelligence/extractor/schemas"
+	"github.com/jedafe/japa/internal/intelligence/extriple"
+	"github.com/jedafe/japa/internal/intelligence/promoter"
 	"github.com/jedafe/japa/internal/languagetesthub"
 	"github.com/jedafe/japa/internal/media"
 	"github.com/jedafe/japa/internal/menus"
@@ -1568,7 +1572,21 @@ func (a *agentUsersAdapter) UpdateProfile(ctx context.Context, userID pgtype.UUI
 // the bounded terminal publication transition on successful publish (§75).
 type intelRecordLoader interface {
 	GetIntelRecord(ctx context.Context, id pgtype.UUID) (gen.IntelRecord, error)
+	GetIntelSource(ctx context.Context, id pgtype.UUID) (gen.IntelSource, error)
 	PublishIntelRecord(ctx context.Context, id pgtype.UUID) (bool, error)
+}
+
+// studioIntelContext is the parsed source-grounding bundle for one Studio
+// generation. raw is retained for the legacy/tool-routing prompt path while
+// the structured fields feed the high-quality composer directly.
+type studioIntelContext struct {
+	raw        string
+	record     gen.IntelRecord
+	source     gen.IntelSource
+	extraction extractor.Extraction
+	schema     schemas.EntitySchema
+	hasRecord  bool
+	hasSource  bool
 }
 
 // studioContentService is the subset of *content.Service the studio
@@ -1590,6 +1608,7 @@ type studioDraftProcessorAdapter struct {
 	personaStore personaUserIDResolver
 	dispatcher   aiDispatcherPort
 	intelStore   intelRecordLoader
+	composer     *promoter.GuideComposer
 	// Tool table services for Approach B routing (ADR-076 Amendment 1).
 	// When a Studio job has a tool-table content type, GenerateJob routes
 	// to the corresponding service instead of creating a contents row.
@@ -1711,7 +1730,7 @@ type studioProcessorService interface {
 	DefaultPersonaID(ctx context.Context) (pgtype.UUID, error)
 	MarkJobGenerating(ctx context.Context, jobID pgtype.UUID, taskID string, attemptID pgtype.UUID) error
 	MarkJobGenerated(ctx context.Context, jobID, draftContentID pgtype.UUID, aiModel string, attemptID pgtype.UUID) error
-	MarkJobRoutedToReview(ctx context.Context, jobID, reviewID pgtype.UUID, attemptID pgtype.UUID) error
+	MarkJobRoutedToReview(ctx context.Context, jobID, reviewID, attemptID pgtype.UUID) error
 	MarkJobFailed(ctx context.Context, jobID pgtype.UUID, errMsg string, attemptID pgtype.UUID) error
 	MarkJobFailedIfActive(ctx context.Context, jobID pgtype.UUID, errMsg string, attemptID pgtype.UUID) (bool, error)
 	MarkJobPublished(ctx context.Context, jobID, draftContentID pgtype.UUID, aiModel string, attemptID pgtype.UUID) error
@@ -1918,27 +1937,41 @@ func (a *studioDraftProcessorAdapter) GenerateJob(ctx context.Context, jobID pgt
 	}
 
 	// Approach B: load intel_record extraction as factual grounding context.
-	var extractionContext string
+	intelCtx := a.loadStudioIntelContext(ctx, job.IntelRecordID)
+	extractionContext := intelCtx.raw
 
-	if job.IntelRecordID.Valid && a.intelStore != nil {
-		record, rerr := a.intelStore.GetIntelRecord(ctx, job.IntelRecordID)
-		if rerr == nil && len(record.Extracted) > 0 {
-			extractionContext = string(record.Extracted)
-		} else if rerr != nil {
-			slog.Warn("studio: generate: load intel_record failed, generating without extraction context", "job_id", jobID, "intel_record_id", job.IntelRecordID, "error", rerr)
-		}
-	}
-
-	// 3. Generate the draft body via the AI gateway.
+	// 3. Generate the draft body through the high-quality composer. Tool-table
+	// jobs defer this step: their dedicated services perform structured,
+	// domain-specific generation themselves and do not consume prose, so
+	// composing a full article first would be pure duplicate spend. If a tool
+	// route cannot accept the job and falls back to contents, generation runs
+	// there so the fallback still receives the complete composed article.
 	body := job.TopicPrompt
 	aiModel := ""
+	composed := promoter.ComposeResult{}
+	generationAttempted := false
+	generateBody := func() error {
+		if generationAttempted {
+			return nil
+		}
 
-	if a.dispatcher != nil {
-		generated, model, gerr := a.studioGenerateBody(ctx, job, persona, extractionContext)
+		generationAttempted = true
+
+		if a.dispatcher == nil && a.composer == nil {
+			return nil
+		}
+
+		generated, model, gerr := a.studioGenerateBody(ctx, job, persona, intelCtx, content.Slugify(job.TopicPrompt))
 		if gerr != nil {
 			msg := "AI generation failed: " + gerr.Error()
-			_ = a.studio.MarkJobFailed(ctx, jobID, msg, attemptID)
-			a.syncCampaignItem(ctx, jobID, "failed", pgtype.UUID{}, pgtype.UUID{}, &msg)
+			// Capacity pressure is retryable: closing the job as failed here
+			// would make the asynq retry a no-op because GenerateJob only
+			// accepts queued/generating rows. The final-attempt defer still
+			// closes genuinely abandoned work.
+			if !errors.Is(gerr, ai.ErrCliBusy) {
+				_ = a.studio.MarkJobFailed(ctx, jobID, msg, attemptID)
+				a.syncCampaignItem(ctx, jobID, "failed", pgtype.UUID{}, pgtype.UUID{}, &msg)
+			}
 
 			if errors.Is(gerr, ai.ErrNoProviders) {
 				// Permanent configuration gap — the job is already marked
@@ -1949,11 +1982,20 @@ func (a *studioDraftProcessorAdapter) GenerateJob(ctx context.Context, jobID pgt
 			return fmt.Errorf("studio: generate: body: %w", gerr)
 		}
 
-		if generated != "" {
-			body = generated
+		composed = generated
+		if generated.Body != "" {
+			body = generated.Body
 		}
 
 		aiModel = model
+
+		return nil
+	}
+
+	if !isToolTableType(job.ContentType) {
+		if err := generateBody(); err != nil {
+			return err
+		}
 	}
 
 	// 4. Build field_values with _ai_provenance (ADR-088 universal AI
@@ -1969,8 +2011,20 @@ func (a *studioDraftProcessorAdapter) GenerateJob(ctx context.Context, jobID pgt
 	}
 
 	fieldValues := map[string]any{"_ai_provenance": provenance}
+	mergeStudioExtractionFieldValues(fieldValues, intelCtx.extraction)
 
-	fvJSON, err := json.Marshal(fieldValues)
+	marshalStudioFieldValues := func() ([]byte, error) {
+		if strings.TrimSpace(composed.Outline) != "" {
+			provenance["composition_outline"] = strings.TrimSpace(composed.Outline)
+		}
+
+		mergeStudioExtractionFieldValues(fieldValues, composed.Supplement)
+		mergeStudioExtractionFieldValues(fieldValues, composed.Facts)
+
+		return json.Marshal(fieldValues)
+	}
+
+	fvJSON, err := marshalStudioFieldValues()
 	if err != nil {
 		msg := "encode field values: " + err.Error()
 		_ = a.studio.MarkJobFailed(ctx, jobID, msg, attemptID)
@@ -2049,17 +2103,39 @@ func (a *studioDraftProcessorAdapter) GenerateJob(ctx context.Context, jobID pgt
 		slog.Info("studio: generate: tool table routing fell back to contents", "job_id", jobID, "content_type", job.ContentType)
 	}
 
-	// 5b. Create the contents row with status='draft' (default path).
+	// 5b. The tool route did not accept the job: compose now so the contents
+	// fallback is a full article, then create the row with status='draft'.
+	if err := generateBody(); err != nil {
+		return err
+	}
+	// Deferred composition can add the outline and structured supplement after
+	// the first marshal; refresh the envelope before the contents write.
+	fvJSON, err = marshalStudioFieldValues()
+	if err != nil {
+		msg := "encode field values: " + err.Error()
+		_ = a.studio.MarkJobFailed(ctx, jobID, msg, attemptID)
+		a.syncCampaignItem(ctx, jobID, "failed", pgtype.UUID{}, pgtype.UUID{}, &msg)
+
+		return fmt.Errorf("studio: generate: encode field values: %w", err)
+	}
+
 	row, err := a.contentSvc.CreateContent(ctx, content.CreateContentInput{
-		AuthorID:      persona.UserID,
-		SpaceID:       job.TargetSpaceID,
-		ContentType:   job.ContentType,
-		Title:         job.TopicPrompt,
-		Body:          body,
-		FieldValues:   fvJSON,
-		Status:        "draft",
-		GuideCategory: job.GuideCategory,
-		StudioJobID:   jobID,
+		AuthorID:        persona.UserID,
+		SpaceID:         job.TargetSpaceID,
+		ContentType:     job.ContentType,
+		Title:           job.TopicPrompt,
+		Body:            body,
+		FieldValues:     fvJSON,
+		Status:          "draft",
+		GuideCategory:   job.GuideCategory,
+		MetaTitle:       optionalTrimmedStringPtr(composed.MetaTitle),
+		MetaDescription: optionalTrimmedStringPtr(composed.MetaDescription),
+		FeaturedImageID: composed.FeaturedImageID,
+		AIGenerated:     true,
+		AIModel:         optionalTrimmedStringPtr(aiModel),
+		IntelSourceID:   studioIntelSourceID(intelCtx),
+		IntelRecordID:   job.IntelRecordID,
+		StudioJobID:     jobID,
 	})
 	if err != nil {
 		msg := "create content: " + err.Error()
@@ -2147,7 +2223,6 @@ func (a *studioDraftProcessorAdapter) completeContentsDraft(ctx context.Context,
 	a.routeToHITL(ctx, jobID, draftID, "contents", job.ContentType, aiModel, fvJSON, attemptID)
 
 	return nil
-
 }
 
 // RegenerateFromSource rewrites an existing contents row from the latest
@@ -2164,8 +2239,7 @@ func (a *studioDraftProcessorAdapter) RegenerateFromSource(ctx context.Context, 
 		return fmt.Errorf("regenerate: get content: %w", err)
 	}
 
-	record, err := a.intelStore.GetIntelRecord(ctx, intelRecordID)
-	if err != nil {
+	if _, err := a.intelStore.GetIntelRecord(ctx, intelRecordID); err != nil {
 		return fmt.Errorf("regenerate: get intel_record: %w", err)
 	}
 
@@ -2174,24 +2248,27 @@ func (a *studioDraftProcessorAdapter) RegenerateFromSource(ctx context.Context, 
 		return fmt.Errorf("regenerate: resolve persona: %w", err)
 	}
 
-	extractionContext := string(record.Extracted)
+	intelCtx := a.loadStudioIntelContext(ctx, intelRecordID)
 	job := studio.Job{
 		ContentType:   existing.ContentType,
 		GuideCategory: existing.GuideCategory,
 		TopicPrompt:   existing.Title,
+		IntelRecordID: intelRecordID,
 	}
 
 	body := existing.Title
 	aiModel := ""
+	composed := promoter.ComposeResult{}
 
-	if a.dispatcher != nil {
-		generated, model, gerr := a.studioGenerateBody(ctx, job, persona, extractionContext)
+	if a.dispatcher != nil || a.composer != nil {
+		generated, model, gerr := a.studioGenerateBody(ctx, job, persona, intelCtx, existing.Slug)
 		if gerr != nil {
 			return fmt.Errorf("regenerate: generate body: %w", gerr)
 		}
 
-		if generated != "" {
-			body = generated
+		composed = generated
+		if generated.Body != "" {
+			body = generated.Body
 		}
 
 		aiModel = model
@@ -2206,7 +2283,16 @@ func (a *studioDraftProcessorAdapter) RegenerateFromSource(ctx context.Context, 
 		"intel_record_id":     intelRecordID.String(),
 		"previous_content_id": contentID.String(),
 	}
-	fieldValues := map[string]any{"_ai_provenance": provenance}
+	fieldValues := studioExistingFieldValues(existing.FieldValues)
+	fieldValues["_ai_provenance"] = provenance
+	mergeStudioExtractionFieldValues(fieldValues, intelCtx.extraction)
+
+	if strings.TrimSpace(composed.Outline) != "" {
+		provenance["composition_outline"] = strings.TrimSpace(composed.Outline)
+	}
+
+	mergeStudioExtractionFieldValues(fieldValues, composed.Supplement)
+	mergeStudioExtractionFieldValues(fieldValues, composed.Facts)
 
 	fvJSON, err := json.Marshal(fieldValues)
 	if err != nil {
@@ -2238,14 +2324,21 @@ func (a *studioDraftProcessorAdapter) RegenerateFromSource(ctx context.Context, 
 
 	if needsHITL {
 		draft, err := a.contentSvc.CreateContent(ctx, content.CreateContentInput{
-			AuthorID:      persona.UserID,
-			SpaceID:       existing.GeoSpaceID,
-			ContentType:   existing.ContentType,
-			Title:         existing.Title,
-			Body:          body,
-			FieldValues:   fvJSON,
-			Status:        content.StatusDraft,
-			GuideCategory: existing.GuideCategory,
+			AuthorID:        persona.UserID,
+			SpaceID:         existing.GeoSpaceID,
+			ContentType:     existing.ContentType,
+			Title:           existing.Title,
+			Body:            body,
+			FieldValues:     fvJSON,
+			Status:          content.StatusDraft,
+			GuideCategory:   existing.GuideCategory,
+			MetaTitle:       optionalTrimmedStringPtr(composed.MetaTitle),
+			MetaDescription: optionalTrimmedStringPtr(composed.MetaDescription),
+			FeaturedImageID: composed.FeaturedImageID,
+			AIGenerated:     true,
+			AIModel:         optionalTrimmedStringPtr(aiModel),
+			IntelSourceID:   studioIntelSourceID(intelCtx),
+			IntelRecordID:   intelRecordID,
 		})
 		if err != nil {
 			return fmt.Errorf("regenerate: create HITL draft: %w", err)
@@ -2261,7 +2354,7 @@ func (a *studioDraftProcessorAdapter) RegenerateFromSource(ctx context.Context, 
 	hash := content.ComputeContentHash(body)
 	now := pgtype.Timestamptz{Time: time.Now().UTC(), Valid: true}
 
-	updated, err := a.contentSvc.UpdateContent(ctx, contentID, persona.UserID, content.UpdateContentInput{
+	updateInput := content.UpdateContentInput{
 		Title:         existing.Title,
 		Slug:          existing.Slug,
 		Body:          body,
@@ -2274,8 +2367,25 @@ func (a *studioDraftProcessorAdapter) RegenerateFromSource(ctx context.Context, 
 		Visibility:    existing.Visibility,
 		GuideCategory: existing.GuideCategory,
 		AIGeneratedAt: now,
-		AIModel:       &aiModel,
-	}, true)
+		AIModel:       optionalTrimmedStringPtr(aiModel),
+		IntelSourceID: studioIntelSourceID(intelCtx),
+		IntelRecordID: intelRecordID,
+	}
+	// Refresh fills only empty presentation metadata. Existing values are
+	// editorially significant and survive source regeneration untouched.
+	if blankStringPtrServer(existing.MetaTitle) {
+		updateInput.MetaTitle = optionalTrimmedStringPtr(composed.MetaTitle)
+	}
+
+	if blankStringPtrServer(existing.MetaDescription) {
+		updateInput.MetaDescription = optionalTrimmedStringPtr(composed.MetaDescription)
+	}
+
+	if !existing.FeaturedImageID.Valid {
+		updateInput.FeaturedImageID = composed.FeaturedImageID
+	}
+
+	updated, err := a.contentSvc.UpdateContent(ctx, contentID, persona.UserID, updateInput, true)
 	if err != nil {
 		return fmt.Errorf("regenerate: update content: %w", err)
 	}
@@ -2707,35 +2817,149 @@ func (a *studioDraftProcessorAdapter) routeToHITL(
 	slog.Info("studio: generate: draft routed to review", "job_id", jobID, "draft_id", draftID, "target_table", targetTable, "review_id", review.ID)
 }
 
-// studioGenerateBody synthesizes a draft body via the AI gateway, weaving in
-// the persona voice prompt when present and honoring per-job model/voice
-// overrides (ADR-114). Returns the body text and the model name (for ADR-088
-// ai_model column on studio_jobs).
-func (a *studioDraftProcessorAdapter) studioGenerateBody(ctx context.Context, job studio.Job, persona gen.GetAIPersonaByIDRow, extractionContext string) (string, string, error) {
-	voicePrompt := persona.VoicePrompt
+// loadStudioIntelContext loads and parses the intel grounding bundle for a
+// Studio job/regeneration. Loading is fail-open exactly like the legacy
+// extraction-string path: a missing record degrades to a freeform brief rather
+// than blocking editorial generation, while a present record supplies strict
+// source grounding to the composer.
+func (a *studioDraftProcessorAdapter) loadStudioIntelContext(ctx context.Context, intelRecordID pgtype.UUID) studioIntelContext {
+	out := studioIntelContext{}
+	if !intelRecordID.Valid || a.intelStore == nil {
+		return out
+	}
 
-	if job.VoiceID.Valid {
-		voice, err := a.personaStore.GetPersonaVoiceByID(ctx, job.VoiceID)
-		if err == nil && voice.VoicePrompt != "" {
-			voicePrompt = voice.VoicePrompt
-		} else if err != nil {
-			slog.Warn("studio: generate: could not resolve job voice override, using persona voice", "job_id", job.ID, "voice_id", job.VoiceID, "error", err)
+	record, err := a.intelStore.GetIntelRecord(ctx, intelRecordID)
+	if err != nil {
+		slog.Warn("studio: load intel_record failed, generating without extraction context", "intel_record_id", intelRecordID, "error", err)
+		return out
+	}
+
+	out.record = record
+	out.hasRecord = true
+	out.raw = string(record.Extracted)
+
+	if len(record.Extracted) > 0 {
+		ext, parseErr := extractor.ParseExtraction(record.Extracted)
+		if parseErr != nil {
+			slog.Warn("studio: parse intel extraction failed, composing without structured fields", "intel_record_id", intelRecordID, "error", parseErr)
+		} else {
+			out.extraction = ext
 		}
 	}
 
-	prompt := fmt.Sprintf("Generate a %s draft about: %s", job.ContentType, job.TopicPrompt)
-	if voicePrompt != "" {
-		prompt = fmt.Sprintf("Voice: %s\n\n%s", voicePrompt, prompt)
+	if schema, ok := schemas.ForEntityType(record.EntityType); ok {
+		out.schema = schema
 	}
 
-	if job.GuideCategory != nil && *job.GuideCategory != "" {
-		prompt += "\nGuide category: " + *job.GuideCategory
+	if record.SourceID.Valid {
+		source, sourceErr := a.intelStore.GetIntelSource(ctx, record.SourceID)
+		if sourceErr != nil {
+			slog.Warn("studio: load intel source failed, composing without source corpus", "intel_record_id", intelRecordID, "source_id", record.SourceID, "error", sourceErr)
+		} else {
+			out.source = source
+			out.hasSource = true
+		}
 	}
 
-	if extractionContext != "" {
-		prompt += "\n\nStructured data from external source (use as factual grounding for the article):\n" + extractionContext
+	return out
+}
+
+// studioGenerateBody synthesizes a draft through the high-quality composition
+// engine when wired. The composer owns outline-first planning, persona system
+// context, humanization, internal/external link repair, licensed images, and
+// SEO derivation. The legacy one-shot dispatcher path remains only as the
+// composition-disabled fallback so tests and emergency operator rollback keep
+// their prior behavior.
+func (a *studioDraftProcessorAdapter) studioGenerateBody(ctx context.Context, job studio.Job, persona gen.GetAIPersonaByIDRow, intelCtx studioIntelContext, excludeSlug string) (promoter.ComposeResult, string, error) {
+	voicePrompt := a.resolveStudioVoicePrompt(ctx, job, persona.VoicePrompt)
+	if a.composer != nil {
+		input := studioComposeInput(job, intelCtx, voicePrompt, excludeSlug)
+
+		composed, err := a.composer.Compose(ctx, input)
+		if err != nil {
+			return promoter.ComposeResult{}, "", err
+		}
+
+		return composed, composed.Model, nil
 	}
 
+	return a.legacyStudioGenerateBody(ctx, job, voicePrompt, intelCtx.raw)
+}
+
+func (a *studioDraftProcessorAdapter) resolveStudioVoicePrompt(ctx context.Context, job studio.Job, personaVoice string) string {
+	if !job.VoiceID.Valid {
+		return personaVoice
+	}
+
+	voice, err := a.personaStore.GetPersonaVoiceByID(ctx, job.VoiceID)
+	if err == nil && voice.VoicePrompt != "" {
+		return voice.VoicePrompt
+	}
+
+	if err != nil {
+		slog.Warn("studio: generate: could not resolve job voice override, using persona voice", "job_id", job.ID, "voice_id", job.VoiceID, "error", err)
+	}
+
+	return personaVoice
+}
+
+func studioComposeInput(job studio.Job, intelCtx studioIntelContext, voicePrompt, excludeSlug string) promoter.ComposeInput {
+	entityType := job.ContentType
+	sourceID := ""
+	sourceURL := ""
+	sourceName := ""
+	schema := schemas.EntitySchema{}
+
+	if intelCtx.hasRecord {
+		if intelCtx.record.EntityType != "" {
+			entityType = intelCtx.record.EntityType
+		}
+
+		if intelCtx.record.SourceID.Valid {
+			sourceID = intelCtx.record.SourceID.String()
+		}
+
+		schema = intelCtx.schema
+	}
+
+	if intelCtx.hasSource {
+		if intelCtx.source.ID.Valid {
+			sourceID = intelCtx.source.ID.String()
+		}
+
+		sourceURL = intelCtx.source.SourceUrl
+		sourceName = intelCtx.source.Name
+	}
+
+	model := ""
+	if job.AIModel != nil {
+		model = strings.TrimSpace(*job.AIModel)
+	}
+
+	return promoter.ComposeInput{
+		EntityType:            entityType,
+		ContentType:           job.ContentType,
+		GuideCategory:         derefStr(job.GuideCategory),
+		Title:                 job.TopicPrompt,
+		TopicPrompt:           job.TopicPrompt,
+		Extraction:            intelCtx.extraction,
+		SourceID:              sourceID,
+		SourceURL:             promoter.ComposeResearchURL(sourceURL, intelCtx.extraction),
+		SourceName:            sourceName,
+		Schema:                schema,
+		PersonaVoice:          voicePrompt,
+		Model:                 model,
+		ExcludeSlug:           excludeSlug,
+		AllowGeneralKnowledge: !intelCtx.hasRecord,
+	}
+}
+
+func (a *studioDraftProcessorAdapter) legacyStudioGenerateBody(ctx context.Context, job studio.Job, voicePrompt, intelRaw string) (promoter.ComposeResult, string, error) {
+	if a.dispatcher == nil {
+		return promoter.ComposeResult{}, "", errors.New("neither composer nor AI dispatcher wired")
+	}
+
+	prompt := legacyStudioGenerationPrompt(job, voicePrompt, intelRaw)
 	payload := map[string]any{
 		"prompt": prompt,
 	}
@@ -2748,16 +2972,109 @@ func (a *studioDraftProcessorAdapter) studioGenerateBody(ctx context.Context, jo
 		Payload:  payload,
 	})
 	if err != nil {
-		return "", "", err
+		return promoter.ComposeResult{}, "", err
 	}
 
 	model := ai.ExtractModel(resp)
 	if text := ai.ExtractText(resp); text != "" {
-		return text, model, nil
+		return promoter.ComposeResult{Body: text}, model, nil
 	}
 	// Fallback: no recognized text field; return the topic prompt so the
 	// draft is still created with meaningful content.
-	return job.TopicPrompt, model, nil
+	return promoter.ComposeResult{Body: job.TopicPrompt}, model, nil
+}
+
+func legacyStudioGenerationPrompt(job studio.Job, voicePrompt, intelRaw string) string {
+	prompt := fmt.Sprintf("Generate a %s draft about: %s", job.ContentType, job.TopicPrompt)
+	if voicePrompt != "" {
+		prompt = fmt.Sprintf("Voice: %s\n\n%s", voicePrompt, prompt)
+	}
+
+	if job.GuideCategory != nil && *job.GuideCategory != "" {
+		prompt += "\nGuide category: " + *job.GuideCategory
+	}
+
+	if intelRaw != "" {
+		prompt += "\n\nStructured data from external source (use as factual grounding for the article):\n" + intelRaw
+	}
+
+	return prompt
+}
+
+// mergeStudioExtractionFieldValues carries evidenced extraction values into
+// a Studio contents row's field_values bag. Existing keys win: editorial and
+// tool-service fields are never overwritten by machine extraction. Machine
+// provenance keys remain confined to _ai_provenance.
+func mergeStudioExtractionFieldValues(dst map[string]any, ext extractor.Extraction) {
+	if dst == nil {
+		return
+	}
+
+	for name, field := range ext {
+		if strings.HasPrefix(name, "_") || field.Value == nil || !studioExtractionValueSafe(name, field.Value) {
+			continue
+		}
+
+		if existing, ok := dst[name]; ok && existing != nil {
+			continue
+		}
+
+		dst[name] = field.Value
+	}
+}
+
+// studioExtractionValueSafe prevents dangerous-scheme extraction URLs from
+// re-entering field_values through Studio. The canonical scheme guard lives
+// in extriple so direct promoters and Studio enforce one contract.
+func studioExtractionValueSafe(name string, value any) bool {
+	return extriple.URLLikeFieldValueSafe(name, value)
+}
+
+// studioExistingFieldValues preserves the object-shaped custom fields already
+// on a regenerated row. Regeneration refreshes provenance and may fill empty
+// extraction fields, but it must not erase unrelated editorial structured
+// data by replacing the bag wholesale.
+func studioExistingFieldValues(raw []byte) map[string]any {
+	out := map[string]any{}
+	if len(raw) == 0 {
+		return out
+	}
+
+	var existing map[string]any
+	if err := json.Unmarshal(raw, &existing); err != nil {
+		return out
+	}
+
+	for key, value := range existing {
+		out[key] = value
+	}
+
+	return out
+}
+
+func studioIntelSourceID(intelCtx studioIntelContext) pgtype.UUID {
+	if intelCtx.hasSource && intelCtx.source.ID.Valid {
+		return intelCtx.source.ID
+	}
+
+	if intelCtx.hasRecord {
+		return intelCtx.record.SourceID
+	}
+
+	return pgtype.UUID{}
+}
+
+func optionalTrimmedStringPtr(value string) *string {
+	value = strings.TrimSpace(value)
+	if value == "" {
+		return nil
+	}
+
+	return &value
+}
+
+func blankStringPtrServer(value *string) bool {
+	return value == nil || strings.TrimSpace(*value) == ""
 }
 
 // createStudioReview is a best-effort HITL review creation helper.

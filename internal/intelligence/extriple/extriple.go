@@ -17,6 +17,8 @@ package extriple
 import (
 	"encoding/json"
 	"fmt"
+	"net/url"
+	"sort"
 	"strings"
 	"time"
 
@@ -40,6 +42,168 @@ type Extraction map[string]Triple
 type ValidationError struct {
 	Field   string
 	Message string
+}
+
+// MaxAdditionalFacts bounds the non-schema exhaustiveness channel. Facts are
+// useful structured evidence, not an unbounded grab bag.
+const MaxAdditionalFacts = 30
+
+// ValidAdditionalFactKey reports whether a non-schema extraction key is a
+// machine-consumable additional-facts key. Machine provenance keys are
+// reserved: model and external-agent output may never mint leading-underscore
+// keys such as the composition marker.
+func ValidAdditionalFactKey(name string) bool {
+	if len(name) < 3 || len(name) > 48 || strings.HasPrefix(name, "_") {
+		return false
+	}
+
+	for i, r := range name {
+		switch {
+		case r >= 'a' && r <= 'z':
+		case r >= '0' && r <= '9' && i > 0:
+		case r == '_' && i > 0:
+		default:
+			return false
+		}
+	}
+
+	return true
+}
+
+// ValidAdditionalFactValue bounds additional facts to plain data downstream
+// readers can consume: non-empty scalars or arrays of non-empty strings.
+// Nested objects are rejected — a stable sub-shape belongs in the schema.
+func ValidAdditionalFactValue(v any) bool {
+	switch t := v.(type) {
+	case []any:
+		return validAdditionalAnyStringList(t)
+	case []string:
+		return validAdditionalStringList(t)
+	default:
+		return validAdditionalScalar(t)
+	}
+}
+
+func validAdditionalScalar(v any) bool {
+	switch t := v.(type) {
+	case string:
+		return len(strings.TrimSpace(t)) > 0 && len(t) < 2000
+	case bool:
+		return true
+	case float64, float32, int, int8, int16, int32, int64, uint, uint8, uint16, uint32, uint64, json.Number:
+		return true
+	default:
+		return false
+	}
+}
+
+func validAdditionalStringList(items []string) bool {
+	if len(items) == 0 || len(items) > 40 {
+		return false
+	}
+
+	for _, item := range items {
+		if strings.TrimSpace(item) == "" {
+			return false
+		}
+	}
+
+	return true
+}
+
+func validAdditionalAnyStringList(items []any) bool {
+	if len(items) == 0 || len(items) > 40 {
+		return false
+	}
+
+	for _, item := range items {
+		s, ok := item.(string)
+		if !ok || strings.TrimSpace(s) == "" {
+			return false
+		}
+	}
+
+	return true
+}
+
+// ValidateAdditionalFactShape enforces the additional-facts contract beyond
+// key/value shape: a fact must be non-null, evidenced, and carry in-range
+// confidence. The evidence requirement is the same hallucination guard as
+// schema fields — facts are extraction data, not free-form commentary.
+func ValidateAdditionalFactShape(name string, field Triple) error {
+	if !ValidAdditionalFactKey(name) {
+		return fmt.Errorf("additional fact key %q is not valid snake_case or is reserved", name)
+	}
+
+	if field.Value == nil {
+		return fmt.Errorf("additional fact %q must be non-null", name)
+	}
+
+	if !ValidAdditionalFactValue(field.Value) {
+		return fmt.Errorf("additional fact %q has an unsupported value shape", name)
+	}
+
+	if field.Evidence == nil || strings.TrimSpace(*field.Evidence) == "" {
+		return fmt.Errorf("additional fact %q requires non-empty evidence", name)
+	}
+
+	if field.Confidence < 0 || field.Confidence > 1 {
+		return fmt.Errorf("additional fact %q confidence %f out of [0,1]", name, field.Confidence)
+	}
+
+	return nil
+}
+
+// URLLikeFieldValueSafe reports whether a URL/link/website-shaped extraction
+// value is safe to persist into renderable field_values. Extraction type
+// validation proves shape, not scheme safety; hostile feeds must not smuggle
+// javascript:/data: URLs into downstream hrefs. Non-URL field names are
+// unconstrained here.
+func URLLikeFieldValueSafe(name string, value any) bool {
+	if !urlLikeExtractionField(name) {
+		return true
+	}
+
+	switch v := value.(type) {
+	case string:
+		return validHTTPURLString(v)
+	case []string:
+		return validHTTPURLStringList(v)
+	case []any:
+		return validHTTPURLAnyList(v)
+	default:
+		return false
+	}
+}
+
+func urlLikeExtractionField(name string) bool {
+	return strings.Contains(name, "url") || strings.Contains(name, "link") || strings.Contains(name, "website")
+}
+
+func validHTTPURLString(raw string) bool {
+	parsed, err := url.Parse(strings.TrimSpace(raw))
+	return err == nil && parsed.Host != "" && (parsed.Scheme == "http" || parsed.Scheme == "https")
+}
+
+func validHTTPURLStringList(items []string) bool {
+	for _, item := range items {
+		if !validHTTPURLString(item) {
+			return false
+		}
+	}
+
+	return true
+}
+
+func validHTTPURLAnyList(items []any) bool {
+	for _, item := range items {
+		raw, ok := item.(string)
+		if !ok || !validHTTPURLString(raw) {
+			return false
+		}
+	}
+
+	return true
 }
 
 // ---------------------------------------------------------------------------
@@ -217,10 +381,36 @@ func ValidateExternal(ext Extraction, schema schemas.EntitySchema) (Extraction, 
 
 	cleaned := make(Extraction, len(ext))
 
-	for name, field := range ext {
+	names := make([]string, 0, len(ext))
+	for name := range ext {
+		names = append(names, name)
+	}
+
+	sort.Strings(names)
+
+	factCount := 0
+
+	for _, name := range names {
+		field := ext[name]
 		spec, ok := known[name]
 		if !ok {
-			errs = append(errs, ValidationError{name, "field is not in the entity schema"})
+			// Non-schema keys are the additional-facts exhaustiveness
+			// channel. They are accepted only in the canonical evidenced,
+			// snake_case, scalar/string-array shape; schema typos remain
+			// indistinguishable from deliberate facts, so the strict contract
+			// is shape-based rather than intent-based.
+			if err := ValidateAdditionalFactShape(name, field); err != nil {
+				errs = append(errs, ValidationError{name, err.Error()})
+				continue
+			}
+
+			if factCount >= MaxAdditionalFacts {
+				errs = append(errs, ValidationError{name, fmt.Sprintf("additional fact exceeds the %d-fact cap", MaxAdditionalFacts)})
+				continue
+			}
+
+			cleaned[name] = field
+			factCount++
 			continue
 		}
 
@@ -400,6 +590,70 @@ func MeanConfidence(extractedJSON []byte) float32 {
 		}
 
 		sum += fe.Confidence
+		count++
+	}
+
+	if count == 0 {
+		return 0
+	}
+
+	return float32(sum / float64(count))
+}
+
+// MeanSchemaConfidence recomputes confidence over schema fields only.
+// Additional facts deliberately do not participate: they enrich the record,
+// but a pile of easy supporting facts must not inflate the auto-publish gate
+// when the schema's identity/eligibility/deadline fields are still empty.
+func MeanSchemaConfidence(extractedJSON []byte, schema schemas.EntitySchema) float32 {
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(extractedJSON, &fields); err != nil {
+		return 0
+	}
+
+	var sum float64
+
+	var count int
+
+	for _, spec := range schema.Fields {
+		rawField, ok := fields[spec.Name]
+		if !ok {
+			continue
+		}
+
+		var fe Triple
+		if err := json.Unmarshal(rawField, &fe); err != nil {
+			continue
+		}
+
+		if fe.Value == nil {
+			continue
+		}
+
+		sum += fe.Confidence
+		count++
+	}
+
+	if count == 0 {
+		return 0
+	}
+
+	return float32(sum / float64(count))
+}
+
+// MeanSchemaConfidenceExtraction is the in-memory counterpart of
+// MeanSchemaConfidence for freshly validated extraction maps.
+func MeanSchemaConfidenceExtraction(ext Extraction, schema schemas.EntitySchema) float32 {
+	var sum float64
+
+	var count int
+
+	for _, spec := range schema.Fields {
+		field, ok := ext[spec.Name]
+		if !ok || field.Value == nil {
+			continue
+		}
+
+		sum += field.Confidence
 		count++
 	}
 

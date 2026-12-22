@@ -13,6 +13,7 @@ import (
 
 	"github.com/jedafe/japa/internal/db/gen"
 	"github.com/jedafe/japa/internal/intelligence/extractor"
+	"github.com/jedafe/japa/internal/intelligence/reviewerctx"
 )
 
 // mockGuideStore is an in-memory GuideContentStore + GuideContentTxStore.
@@ -441,8 +442,8 @@ func TestArticleURLMustBeHTTP(t *testing.T) {
 	t.Parallel()
 
 	for _, raw := range []string{"javascript:alert(1)", "data:text/html,x", "notaurl", ""} {
-		ext := extractor.Extraction{"article_url": {Value: raw}}
-		if got := httpURLField(ext, "article_url"); got != "" {
+		ext := extractor.Extraction{testArticleURLField: {Value: raw}}
+		if got := httpURLField(ext, testArticleURLField); got != "" {
 			t.Errorf("httpURLField(%q) = %q, want empty", raw, got)
 		}
 		if got := string(extractedFieldValues(ext)); strings.Contains(got, "article_url") {
@@ -450,11 +451,155 @@ func TestArticleURLMustBeHTTP(t *testing.T) {
 		}
 	}
 
-	valid := extractor.Extraction{"article_url": {Value: "https://example.com/story"}}
+	valid := extractor.Extraction{testArticleURLField: {Value: "https://example.com/story"}}
 	if got := httpURLField(valid, "article_url"); got != "https://example.com/story" {
 		t.Errorf("httpURLField(valid) = %q", got)
 	}
 	if got := string(extractedFieldValues(valid)); !strings.Contains(got, "https://example.com/story") {
 		t.Errorf("extractedFieldValues dropped valid article_url: %s", got)
+	}
+
+	additional := extractor.Extraction{"application_portal_url": {Value: "javascript:alert(1)"}}
+	if got := string(extractedFieldValues(additional)); strings.Contains(got, "application_portal_url") {
+		t.Errorf("extractedFieldValues persisted dangerous additional-facts URL: %s", got)
+	}
+}
+
+func TestGuideContentPromoter_ComposesSyndicatedProjectionWithoutGuideCategory(t *testing.T) {
+	t.Parallel()
+
+	record := newGuideRecord(t, extractor.Extraction{
+		"title":             {Value: "Visa rules change"},
+		"summary":           {Value: "A destination country changed its post-study work rules."},
+		testArticleURLField: {Value: "https://example.org/story"},
+	}, pgtype.UUID{})
+	record.EntityType = "news"
+	store := &mockGuideStore{record: record, source: newGuideSource()}
+
+	gw := &fakeComposerGateway{response: outlineDelimiter + "\n- Lead with the rule change\n- Explain who is affected\n- Close with verification steps\n" + guideDelimiter + "\n" + comprehensiveBody() + "\n" + supplementDelimiter + "\n{}"}
+	composer := NewGuideComposer(gw, 0)
+	composer.contexts = nil
+	p := NewGuideContentPromoter(store, pgtype.UUID{Bytes: uuid.New(), Valid: true}, "news", "", WithGuideContentType("news"), WithGuideContentComposer(composer))
+
+	if _, err := p.Promote(context.Background(), record.ID.Bytes); err != nil {
+		t.Fatalf("news projection should compose without a guide category: %v", err)
+	}
+
+	if len(store.createContentCalls) != 1 {
+		t.Fatalf("CreateContent calls = %d, want 1", len(store.createContentCalls))
+	}
+
+	created := store.createContentCalls[0]
+	if !strings.Contains(created.Body, "# Chevening Scholarships") {
+		t.Fatalf("composed body did not reach the news projection:\n%s", created.Body)
+	}
+
+	if strings.Contains(created.Body, "- summary:") {
+		t.Fatalf("deterministic extraction serialization leaked into composed news body:\n%s", created.Body)
+	}
+
+	if !strings.Contains(gw.gotReq.Messages[len(gw.gotReq.Messages)-1].Content, "CONTENT TYPE: news") {
+		t.Fatal("composition prompt did not receive the news content type")
+	}
+}
+
+func TestGuideContentPromoter_CreateDoesNotPublishWhenCompositionFails(t *testing.T) {
+	t.Parallel()
+
+	record := newGuideRecord(t, extractor.Extraction{
+		"title":   {Value: "New Grant"},
+		"summary": {Value: "A grant summary"},
+	}, pgtype.UUID{})
+	store := &mockGuideStore{record: record, source: newGuideSource()}
+
+	gw := &fakeComposerGateway{err: errors.New("composition quality unavailable")}
+	composer := NewGuideComposer(gw, 0)
+	composer.contexts = nil
+	p := NewGuideContentPromoter(store, pgtype.UUID{Bytes: uuid.New(), Valid: true}, "grants", "grants", WithGuideContentComposer(composer))
+
+	_, err := p.Promote(context.Background(), record.ID.Bytes)
+	if err == nil || !strings.Contains(err.Error(), "composition unavailable") {
+		t.Fatalf("composition failure must block a born-public projection, got %v", err)
+	}
+
+	if len(store.createContentCalls) != 0 {
+		t.Fatalf("thin fallback content was created despite composition failure: %+v", store.createContentCalls[0])
+	}
+}
+
+func TestGuideContentPromoter_HumanReviewMayPublishWhenCompositionFails(t *testing.T) {
+	t.Parallel()
+
+	record := newGuideRecord(t, extractor.Extraction{
+		"title":   {Value: "Reviewed Grant"},
+		"summary": {Value: "A human-reviewed grant summary"},
+	}, pgtype.UUID{})
+	store := &mockGuideStore{record: record, source: newGuideSource()}
+
+	gw := &fakeComposerGateway{err: errors.New("composition quality unavailable")}
+	composer := NewGuideComposer(gw, 0)
+	composer.contexts = nil
+	p := NewGuideContentPromoter(store, pgtype.UUID{Bytes: uuid.New(), Valid: true}, "grants", "grants", WithGuideContentComposer(composer))
+
+	reviewerID := pgtype.UUID{Bytes: uuid.New(), Valid: true}
+
+	ctx := reviewerctx.WithReviewerID(context.Background(), reviewerID)
+	if _, err := p.Promote(ctx, record.ID.Bytes); err != nil {
+		t.Fatalf("explicit human approval is the quality gate when composition is unavailable: %v", err)
+	}
+
+	if len(store.createContentCalls) != 1 {
+		t.Fatalf("human-approved fallback content was not created: %+v", store.createContentCalls)
+	}
+
+	if store.createContentCalls[0].HitlReviewedBy != reviewerID {
+		t.Fatalf("reviewer provenance missing: %+v", store.createContentCalls[0].HitlReviewedBy)
+	}
+}
+
+func TestGuideContentPromoter_UpdatePreservesExistingBodyWhenCompositionFails(t *testing.T) {
+	t.Parallel()
+
+	contentID := pgtype.UUID{Bytes: uuid.New(), Valid: true}
+	record := newGuideRecord(t, extractor.Extraction{
+		"title":   {Value: "Updated Grant"},
+		"summary": {Value: "newly extracted structured fact"},
+	}, contentID)
+	existingBody := "# Carefully composed public guide\n\n" + strings.Repeat("Reader-useful composed prose. ", 30)
+	store := &mockGuideStore{
+		record: record,
+		source: newGuideSource(),
+		content: gen.GetContentByIDRow{
+			ID:            contentID,
+			Title:         "Original Grant",
+			Slug:          "original-grant",
+			Body:          existingBody,
+			FieldValues:   []byte(`{"summary":"old fact"}`),
+			Status:        "published",
+			Visibility:    "public",
+			GuideCategory: strPtr("grants"),
+		},
+		hasContent: true,
+	}
+
+	gw := &fakeComposerGateway{err: errors.New("composition quality unavailable")}
+	composer := NewGuideComposer(gw, 0)
+	composer.contexts = nil
+	p := NewGuideContentPromoter(store, pgtype.UUID{Bytes: uuid.New(), Valid: true}, "grants", "grants", WithGuideContentComposer(composer))
+
+	if _, err := p.Promote(context.Background(), record.ID.Bytes); err != nil {
+		t.Fatalf("existing-row update should survive composition failure and preserve prose: %v", err)
+	}
+
+	if len(store.updateContentCalls) != 1 {
+		t.Fatalf("UpdateContent calls = %d, want 1", len(store.updateContentCalls))
+	}
+
+	if store.updateContentCalls[0].Body != existingBody {
+		t.Fatalf("composition failure overwrote the public body:\n%s", store.updateContentCalls[0].Body)
+	}
+
+	if !strings.Contains(string(store.updateContentCalls[0].FieldValues), "newly extracted structured fact") {
+		t.Fatal("structured extraction refresh should still land while prose is preserved")
 	}
 }

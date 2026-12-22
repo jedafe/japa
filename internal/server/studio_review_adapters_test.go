@@ -80,13 +80,20 @@ func TestMergeRegenDraft_MergesOntoOriginal(t *testing.T) {
 	intelID := mustUUIDSrv(t, "00000000-0000-0000-0000-0000000000d3")
 	reviewerID := mustUUIDSrv(t, "00000000-0000-0000-0000-0000000000d4")
 
+	featuredImageID := mustUUIDSrv(t, "00000000-0000-0000-0000-0000000000d5")
+	sourceID := mustUUIDSrv(t, "00000000-0000-0000-0000-0000000000d6")
 	store := &stubRegenContentStore{rows: map[string]gen.GetContentByIDRow{
 		draftID.String(): {
-			ID:          draftID,
-			Title:       "Regenerated guide",
-			Body:        "new AI body",
-			Status:      "draft",
-			FieldValues: regenDraftFV(t, originalID.String(), intelID.String()),
+			ID:              draftID,
+			Title:           "Regenerated guide",
+			Body:            "new AI body",
+			Status:          content.StatusDraft,
+			FieldValues:     regenDraftFV(t, originalID.String(), intelID.String()),
+			MetaTitle:       strPtrOrNil("Machine SEO title"),
+			MetaDescription: strPtrOrNil("Machine SEO description"),
+			FeaturedImageID: featuredImageID,
+			IntelSourceID:   sourceID,
+			IntelRecordID:   intelID,
 		},
 		originalID.String(): {
 			ID:           originalID,
@@ -132,6 +139,22 @@ func TestMergeRegenDraft_MergesOntoOriginal(t *testing.T) {
 		t.Error("expected content_hash recomputed from the merged body")
 	}
 
+	if store.updInput.MetaTitle == nil || *store.updInput.MetaTitle != "Machine SEO title" {
+		t.Fatalf("empty original meta title did not inherit draft metadata: %+v", store.updInput.MetaTitle)
+	}
+
+	if store.updInput.MetaDescription == nil || *store.updInput.MetaDescription != "Machine SEO description" {
+		t.Fatalf("empty original meta description did not inherit draft metadata: %+v", store.updInput.MetaDescription)
+	}
+
+	if store.updInput.FeaturedImageID != featuredImageID {
+		t.Fatalf("empty original featured image did not inherit draft image: %v", store.updInput.FeaturedImageID)
+	}
+
+	if store.updInput.IntelSourceID != sourceID || store.updInput.IntelRecordID != intelID {
+		t.Fatalf("intel provenance not inherited: source=%v record=%v", store.updInput.IntelSourceID, store.updInput.IntelRecordID)
+	}
+
 	if store.deletedID != draftID {
 		t.Errorf("deleted draft = %v, want %v", store.deletedID, draftID)
 	}
@@ -145,7 +168,7 @@ func TestMergeRegenDraft_NoProvenance_NotMerged(t *testing.T) {
 	store := &stubRegenContentStore{rows: map[string]gen.GetContentByIDRow{
 		draftID.String(): {
 			ID:          draftID,
-			Status:      "draft",
+			Status:      content.StatusDraft,
 			FieldValues: []byte(`{"_ai_provenance": {"source": "studio"}}`),
 		},
 	}}
@@ -175,7 +198,7 @@ func TestMergeRegenDraft_MissingOriginal_FailsClosed(t *testing.T) {
 	store := &stubRegenContentStore{rows: map[string]gen.GetContentByIDRow{
 		draftID.String(): {
 			ID:          draftID,
-			Status:      "draft",
+			Status:      content.StatusDraft,
 			FieldValues: regenDraftFV(t, originalID.String(), ""),
 		},
 	}}
@@ -286,5 +309,58 @@ func TestPublishHITLTarget_InvalidID(t *testing.T) {
 
 	if err := p.PublishHITLTarget(t.Context(), mustUUIDSrv(t, "00000000-0000-0000-0000-0000000000e2"), "contents", pgtype.UUID{}); err == nil {
 		t.Fatal("expected error for invalid target id")
+	}
+}
+
+func TestMergeRegenDraft_PreservesOriginalEditorialPresentation(t *testing.T) {
+	t.Parallel()
+
+	draftID := mustUUIDSrv(t, "00000000-0000-0000-0000-000000000101")
+	originalID := mustUUIDSrv(t, "00000000-0000-0000-0000-000000000102")
+	intelID := mustUUIDSrv(t, "00000000-0000-0000-0000-000000000103")
+	reviewerID := mustUUIDSrv(t, "00000000-0000-0000-0000-000000000104")
+	draftImageID := mustUUIDSrv(t, "00000000-0000-0000-0000-000000000105")
+	originalImageID := mustUUIDSrv(t, "00000000-0000-0000-0000-000000000106")
+	originalSourceID := mustUUIDSrv(t, "00000000-0000-0000-0000-000000000107")
+
+	store := &stubRegenContentStore{rows: map[string]gen.GetContentByIDRow{
+		draftID.String(): {
+			ID:              draftID,
+			Title:           "Regenerated guide",
+			Body:            "new AI body",
+			Status:          content.StatusDraft,
+			FieldValues:     regenDraftFV(t, originalID.String(), intelID.String()),
+			MetaTitle:       strPtrOrNil("Machine replacement title"),
+			MetaDescription: strPtrOrNil("Machine replacement description"),
+			FeaturedImageID: draftImageID,
+		},
+		originalID.String(): {
+			ID:              originalID,
+			Slug:            "original-slug",
+			Status:          "published",
+			Visibility:      "public",
+			MetaTitle:       strPtrOrNil("Editorial title"),
+			MetaDescription: strPtrOrNil("Editorial description"),
+			FeaturedImageID: originalImageID,
+			IntelSourceID:   originalSourceID,
+			IntelRecordID:   intelID,
+		},
+	}}
+
+	m := &regenDraftMergerAdapter{contentSvc: store}
+	if _, merged, err := m.MergeRegenDraft(t.Context(), draftID, reviewerID); err != nil || !merged {
+		t.Fatalf("MergeRegenDraft merged=%v err=%v", merged, err)
+	}
+
+	if store.updInput.MetaTitle != nil || store.updInput.MetaDescription != nil {
+		t.Fatalf("editorial metadata must be preserved by omission, got title=%+v description=%+v", store.updInput.MetaTitle, store.updInput.MetaDescription)
+	}
+
+	if store.updInput.FeaturedImageID.Valid {
+		t.Fatalf("existing original image must not be replaced with draft image %v", store.updInput.FeaturedImageID)
+	}
+
+	if store.updInput.IntelSourceID != originalSourceID || store.updInput.IntelRecordID != intelID {
+		t.Fatalf("original intel provenance changed: source=%v record=%v", store.updInput.IntelSourceID, store.updInput.IntelRecordID)
 	}
 }

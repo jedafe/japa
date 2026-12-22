@@ -21,5 +21,5 @@ INSTRUCTIONS:
 7. For "date" fields, value is an ISO 8601 date string (YYYY-MM-DD).
 8. For "topics", use standard tags relevant to immigration/migration: e.g. "visa", "immigration_policy", "deportation", "education", "jobs", "remittance", "travel_advisory", "citizenship", "asylum", "diaspora".
 9. For "key_points", extract 1-5 concise factual takeaways from the article.
-10. Only include fields declared in the schema. Do not invent extra fields.
+10. Include every field declared in the schema. Additionally, capture reader-relevant facts the source states verbatim even when the schema has no field for them: amounts, deadlines, requirements, process steps, quotas, fees, documents, contact channels, selection criteria, restrictions, and other facts a reader comparing options would want structured. Additional facts use snake_case keys, the same extraction-triple shape, and scalar or string-array values; never use nested objects, never invent facts, and cap them at the 30 most important facts. When a schema field's real value cannot fit its strict type (for example a fuzzy deadline or fee range), emit it as the schema field name with a _text suffix instead of forcing false precision. Machine provenance keys beginning with an underscore are reserved and must never be emitted.
 11. Output ONLY the JSON object, no markdown fences, no commentary.

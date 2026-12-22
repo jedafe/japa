@@ -275,7 +275,7 @@ func (a *Assessor) Enabled(ctx context.Context) bool {
 // returns the unchanged baseline outcome together with the error so callers
 // can log the assist failure and continue the pre-existing extraction path.
 func (a *Assessor) Assess(ctx context.Context, schema schemas.EntitySchema, sourceURL, sourceText string, extraction extriple.Extraction) (Outcome, error) {
-	out := baselineOutcome(extraction)
+	out := baselineOutcome(extraction, schema)
 	cfg := a.config(ctx)
 
 	if cfg.backend != BackendSystemOne {
@@ -316,9 +316,9 @@ func (a *Assessor) Assess(ctx context.Context, schema schemas.EntitySchema, sour
 	return out, nil
 }
 
-func baselineOutcome(extraction extriple.Extraction) Outcome {
+func baselineOutcome(extraction extriple.Extraction, schema schemas.EntitySchema) Outcome {
 	copied := copyExtraction(extraction)
-	overall := meanConfidence(copied)
+	overall := extriple.MeanSchemaConfidenceExtraction(copied, schema)
 
 	return Outcome{
 		Extraction:        copied,
@@ -334,28 +334,6 @@ func copyExtraction(extraction extriple.Extraction) extriple.Extraction {
 	}
 
 	return out
-}
-
-func meanConfidence(extraction extriple.Extraction) float32 {
-	var (
-		sum   float64
-		count int
-	)
-
-	for _, triple := range extraction {
-		if triple.Value == nil {
-			continue
-		}
-
-		sum += triple.Confidence
-		count++
-	}
-
-	if count == 0 {
-		return 0
-	}
-
-	return float32(sum / float64(count))
 }
 
 type categoryCacheVersioner interface {
@@ -932,7 +910,7 @@ func applyDecision(out *Outcome, schema schemas.EntitySchema, selected []selecte
 		reviewReasons = append(reviewReasons, reasonRecordLowTrust)
 	}
 
-	out.ConfidenceOverall = meanConfidence(out.Extraction)
+	out.ConfidenceOverall = extriple.MeanSchemaConfidenceExtraction(out.Extraction, schema)
 
 	if out.OriginalOverall >= float32(cfg.reviewThreshold) && out.ConfidenceOverall < float32(cfg.reviewThreshold) {
 		reviewReasons = append(reviewReasons, reasonConfidenceCross)

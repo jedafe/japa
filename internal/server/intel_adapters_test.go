@@ -14,10 +14,13 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 
 	"github.com/jedafe/japa/internal/ai"
+	"github.com/jedafe/japa/internal/intelligence/curator"
 	"github.com/jedafe/japa/internal/intelligence/extractassist"
 	"github.com/jedafe/japa/internal/intelligence/extractor"
+	"github.com/jedafe/japa/internal/intelligence/extractor/schemas"
 	"github.com/jedafe/japa/internal/intelligence/promoter"
 	"github.com/jedafe/japa/internal/intelligence/relevance"
+	"github.com/jedafe/japa/internal/intelligence/sources"
 	"github.com/jedafe/japa/internal/worker"
 )
 
@@ -31,6 +34,7 @@ const (
 	relevanceTestClassification       = "classification"
 	relevanceTestSuccessStatus        = "success"
 	relevanceTestContentKey           = "content"
+	intelTestCountryKey               = "country"
 )
 
 // staticGateway is a test double for extractor.AIGateway that always returns
@@ -259,6 +263,51 @@ func TestIntelExtractorPortAdapter_Extract_MultiRecord(t *testing.T) {
 	}
 }
 
+// additionalFactsCurator is a test double emitting a curated record whose
+// extraction mixes low-confidence schema fields with a high-confidence
+// non-schema key — the shape that must not inflate gating confidence.
+type additionalFactsCurator struct{}
+
+func (additionalFactsCurator) Handles() string { return "additional_facts_test" }
+
+func (additionalFactsCurator) Curate(_ context.Context, _ []byte, _ string, _ sources.Channel) ([]curator.Record, error) {
+	return []curator.Record{{
+		Extraction: extractor.Extraction{
+			intelSystemOneTitleKey: {Value: "MEXT", Confidence: 0.4, Evidence: strPtr("e")},
+			intelTestCountryKey:    {Value: []any{"JP"}, Confidence: 0.4, Evidence: strPtr("e")},
+			"deadline_notes":       {Value: "early April annually", Confidence: 1.0, Evidence: strPtr("e")},
+		},
+		ExternalKey: "k1",
+		EntityType:  schemas.EntityTypeScholarship,
+	}}, nil
+}
+
+func TestIntelCuratorPortAdapter_SchemaOnlyConfidenceIgnoresAdditionalFacts(t *testing.T) {
+	t.Parallel()
+
+	adapter := &intelCuratorPortAdapter{reg: curator.NewRegistry(additionalFactsCurator{})}
+
+	out, err := adapter.Curate(context.Background(), []byte("ignored"), "text/plain", sources.Channel{
+		CrawlMethod: "additional_facts_test",
+		EntityTypes: []string{schemas.EntityTypeScholarship},
+		EntryUrl:    "https://example.org/feed",
+	})
+	if err != nil {
+		t.Fatalf("curate: %v", err)
+	}
+
+	if len(out) != 1 {
+		t.Fatalf("expected 1 curated record, got %d", len(out))
+	}
+
+	// Schema-only mean of title/country (0.4+0.4)/2 = 0.4. If the 1.0
+	// additional fact leaked into the mean the value would rise to 0.6.
+	want := float32(0.4)
+	if math.Abs(float64(out[0].ConfidenceOverall-want)) > 0.0001 {
+		t.Fatalf("curated confidence overall = %v, want schema-only %v", out[0].ConfidenceOverall, want)
+	}
+}
+
 func TestIntelRecordsToResults_DerivesExternalKeyAndConfidence(t *testing.T) {
 	adapter := &intelExtractorPortAdapter{}
 	records := []extractor.Extraction{
@@ -268,7 +317,7 @@ func TestIntelRecordsToResults_DerivesExternalKeyAndConfidence(t *testing.T) {
 		},
 	}
 
-	results, err := adapter.recordsToResults("https://example.org/mext", records)
+	results, err := adapter.recordsToResults(schemas.Scholarship, "https://example.org/mext", records)
 	if err != nil {
 		t.Fatalf("recordsToResults failed: %v", err)
 	}
@@ -284,6 +333,31 @@ func TestIntelRecordsToResults_DerivesExternalKeyAndConfidence(t *testing.T) {
 	want := float32((0.95 + 0.9) / 2)
 	if results[0].ConfidenceOverall != want {
 		t.Errorf("confidence overall = %v, want %v", results[0].ConfidenceOverall, want)
+	}
+}
+
+func TestIntelRecordsToResults_SchemaOnlyConfidenceIgnoresAdditionalFacts(t *testing.T) {
+	t.Parallel()
+
+	adapter := &intelExtractorPortAdapter{}
+	records := []extractor.Extraction{
+		{
+			intelSystemOneTitleKey: {Value: "MEXT", Confidence: 0.4, Evidence: strPtr("e")},
+			intelTestCountryKey:    {Value: []any{"JP"}, Confidence: 0.4, Evidence: strPtr("e")},
+			"deadline_notes":       {Value: "early April annually", Confidence: 1.0, Evidence: strPtr("e")},
+		},
+	}
+
+	results, err := adapter.recordsToResults(schemas.Scholarship, "https://example.org/mext", records)
+	if err != nil {
+		t.Fatalf("recordsToResults failed: %v", err)
+	}
+
+	// Schema-only mean is (0.4+0.4)/2 = 0.4. If the 1.0 additional fact
+	// leaked into the mean the value would rise to 0.6.
+	want := float32(0.4)
+	if math.Abs(float64(results[0].ConfidenceOverall-want)) > 0.0001 {
+		t.Errorf("confidence overall = %v, want schema-only %v", results[0].ConfidenceOverall, want)
 	}
 }
 
@@ -342,7 +416,7 @@ func TestIntelRecordsToResults_RawExtractionIsValidJSON(t *testing.T) {
 		},
 	}
 
-	results, err := adapter.recordsToResults("https://example.org", records)
+	results, err := adapter.recordsToResults(schemas.Scholarship, "https://example.org", records)
 	if err != nil {
 		t.Fatalf("recordsToResults failed: %v", err)
 	}

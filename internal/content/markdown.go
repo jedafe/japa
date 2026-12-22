@@ -11,17 +11,24 @@ import (
 
 	"github.com/yuin/goldmark"
 	"github.com/yuin/goldmark/extension"
+	gmhtml "github.com/yuin/goldmark/renderer/html"
 )
 
 // bodyMarkdown is the shared goldmark renderer for content bodies.
-// It enables GFM tables, linkify (auto-link bare URLs), and strikethrough,
-// but the final HTML is still run through SanitizeHTML so only whitelist tags
-// survive (e.g. <del> from strikethrough is dropped if not allowed).
+// It enables GFM tables, linkify (auto-link bare URLs), strikethrough, and
+// raw HTML passthrough. Raw passthrough is required for the §45 TipTap blocks
+// (especially the FAQ accordion) that are legitimately embedded in markdown
+// bodies. This is safe only because RenderBodyHTML always runs the output
+// through SanitizeHTML before returning it — the sanitizer, not goldmark, is
+// the HTML security boundary.
 var bodyMarkdown = goldmark.New(
 	goldmark.WithExtensions(
 		extension.Table,
 		extension.Strikethrough,
 		extension.Linkify,
+	),
+	goldmark.WithRendererOptions(
+		gmhtml.WithUnsafe(),
 	),
 )
 
@@ -39,10 +46,10 @@ func RenderBodyHTML(body string) string {
 		return "<p>" + SanitizeText(body) + "</p>"
 	}
 
-	html := buf.String()
-	if html == "" {
-		html = "<p>" + SanitizeText(body) + "</p>"
+	rendered := buf.String()
+	if rendered == "" {
+		rendered = "<p>" + SanitizeText(body) + "</p>"
 	}
 
-	return html
+	return SanitizeHTML(rendered)
 }

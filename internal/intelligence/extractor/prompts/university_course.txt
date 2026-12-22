@@ -20,7 +20,7 @@ INSTRUCTIONS:
 6. For "text_array" fields, value is an array of strings.
 7. For "numeric" fields, value is a number.
 8. For enum fields, value MUST be one of the allowed enum values, or null.
-9. Only include fields declared in the schema. Do not invent extra fields.
+9. Include every field declared in the schema. Additionally, capture reader-relevant facts the source states verbatim even when the schema has no field for them: amounts, deadlines, requirements, process steps, quotas, fees, documents, contact channels, selection criteria, restrictions, and other facts a reader comparing options would want structured. Additional facts use snake_case keys, the same extraction-triple shape, and scalar or string-array values; never use nested objects, never invent facts, and cap them at the 30 most important facts. When a schema field's real value cannot fit its strict type (for example a fuzzy deadline or fee range), emit it as the schema field name with a _text suffix instead of forcing false precision. Machine provenance keys beginning with an underscore are reserved and must never be emitted.
 10. Output ONLY the JSON object, no markdown fences, no commentary.
 11. Each record describes ONE course/program offering at ONE university. If the page lists multiple programs, return a JSON object with exactly one key: "records", whose value is an array of record objects matching the schema above.
 12. "course_title" is the program's full name as written (e.g. "MSc Computer Science", "Bachelor of Nursing"). "university_name" is the offering institution's name verbatim as on the page.

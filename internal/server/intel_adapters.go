@@ -25,6 +25,7 @@ import (
 	"github.com/jedafe/japa/internal/intelligence/extractassist"
 	"github.com/jedafe/japa/internal/intelligence/extractor"
 	"github.com/jedafe/japa/internal/intelligence/extractor/schemas"
+	"github.com/jedafe/japa/internal/intelligence/extriple"
 	"github.com/jedafe/japa/internal/intelligence/promoter"
 	"github.com/jedafe/japa/internal/intelligence/relevance"
 	"github.com/jedafe/japa/internal/intelligence/sources"
@@ -184,7 +185,7 @@ func (a *intelExtractorPortAdapter) Extract(ctx context.Context, entityType, sou
 	// Try rule-based extraction first (RSS news feeds). This avoids an
 	// LLM call for structured XML content that can be parsed directly.
 	if rbResult, rbOK := extractor.RuleBasedExtract(schema, sourceURL, sourceType, sourceText); rbOK {
-		return a.recordsToResults(sourceURL, rbResult.Records)
+		return a.recordsToResults(schema, sourceURL, rbResult.Records)
 	}
 
 	result, err := a.ext.Extract(ctx, schema, sourceURL, sourceType, sourceText)
@@ -284,7 +285,17 @@ func (a *intelCuratorPortAdapter) Curate(ctx context.Context, body []byte, conte
 			return nil, fmt.Errorf("intel: marshal curated record %d: %w", i, err)
 		}
 
+		// Schema-only mean per the high-quality-composition spec: non-schema
+		// keys must never contribute to the gating confidence, whichever
+		// pipeline surface produced them. Curators emit schema fields only
+		// today, so this is identical in practice — the constraint is
+		// structural, not behavioral. Unknown entity types fall back to the
+		// all-fields mean (they carry no schema to mean against).
 		conf := extractor.ConfidenceOverall(rec.Extraction)
+		if schema, ok := schemas.ForEntityType(rec.EntityType); ok {
+			conf = extriple.MeanSchemaConfidenceExtraction(rec.Extraction, schema)
+		}
+
 		if conf <= 0 {
 			conf = 1.0 // curated fields are deterministic — full confidence
 		}
@@ -756,7 +767,7 @@ func parseClassifierVerdict(text string) (bool, error) {
 // the extraction provider produced it. Rule-based and deterministic
 // extractions bypass this method because they are not LLM output.
 func (a *intelExtractorPortAdapter) recordsToResultsWithAssist(ctx context.Context, schema schemas.EntitySchema, sourceURL, sourceText string, records []extractor.Extraction) ([]worker.IntelExtractResult, error) {
-	results, err := a.recordsToResults(sourceURL, records)
+	results, err := a.recordsToResults(schema, sourceURL, records)
 	if err != nil || a.assist == nil || !a.assist.Enabled(ctx) {
 		return results, err
 	}
@@ -848,7 +859,7 @@ func (a *intelExtractorPortAdapter) applyExtractionAssistOutcome(ctx context.Con
 // some of its declared types on a given document — the worker only fails
 // the task when every type produced nothing. It returns an error if any
 // record cannot be marshalled to JSON.
-func (a *intelExtractorPortAdapter) recordsToResults(sourceURL string, records []extractor.Extraction) ([]worker.IntelExtractResult, error) {
+func (a *intelExtractorPortAdapter) recordsToResults(schema schemas.EntitySchema, sourceURL string, records []extractor.Extraction) ([]worker.IntelExtractResult, error) {
 	if len(records) == 0 {
 		return nil, nil
 	}
@@ -863,7 +874,7 @@ func (a *intelExtractorPortAdapter) recordsToResults(sourceURL string, records [
 
 		out = append(out, worker.IntelExtractResult{
 			RawExtraction:     raw,
-			ConfidenceOverall: extractor.ConfidenceOverall(rec),
+			ConfidenceOverall: extriple.MeanSchemaConfidenceExtraction(rec, schema),
 			ExternalKey:       deriveExternalKey(sourceURL, rec, i),
 		})
 	}

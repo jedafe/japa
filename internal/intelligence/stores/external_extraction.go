@@ -20,6 +20,7 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 
 	"github.com/jedafe/japa/internal/db/gen"
+	"github.com/jedafe/japa/internal/intelligence/extractor/schemas"
 	"github.com/jedafe/japa/internal/intelligence/extriple"
 	"github.com/jedafe/japa/internal/intelligence/pipeline"
 )
@@ -155,10 +156,15 @@ func (s *Store) ApplyExternalExtraction(ctx context.Context, recordID, actorUser
 
 		confidenceBlob, evidenceBlob := externalWriteDiagnostics(record, submitted, assist)
 
+		confidenceOverall := extriple.MeanConfidence(merged)
+		if schema, ok := schemas.ForEntityType(record.EntityType); ok {
+			confidenceOverall = extriple.MeanSchemaConfidence(merged, schema)
+		}
+
 		if err := tx.queries.UpdateIntelRecordExternalExtraction(ctx, gen.UpdateIntelRecordExternalExtractionParams{
 			ID:                recordID,
 			Extracted:         merged,
-			ConfidenceOverall: extriple.MeanConfidence(merged),
+			ConfidenceOverall: confidenceOverall,
 			Status:            status,
 			Confidence:        confidenceBlob,
 			Evidence:          evidenceBlob,

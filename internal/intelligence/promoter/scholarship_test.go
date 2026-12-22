@@ -20,7 +20,13 @@ import (
 // Shared fixture literals for the scholarship promoter tests.
 const (
 	testEntityScholarship        = "scholarship"
+	testEntityVisa               = "visa"
 	testSourceTypeOfficial       = "official"
+	testContentTypeGuide         = defaultComposeContentType
+	testHostExampleOrg           = "example.org"
+	testCountryCodeCAN           = "CAN"
+	testDestinationCountryField  = "destination_country"
+	testTitleOfficial            = "Official"
 	testSummaryFixture           = "A summary."
 	testDeadlineFixture          = "2027-06-15"
 	testDeadlineFixtureLate      = "2027-10-15"
@@ -28,6 +34,7 @@ const (
 	testDescriptionSummaryField  = "description_summary"
 	testDeadlineField            = "deadline"
 	testCountryField             = "country"
+	testArticleURLField          = "article_url"
 	testUniversityField          = "university"
 	testApplyURLFixture          = "https://example.org/apply"
 	testNewScholarshipTitle      = "New Scholarship"
@@ -1571,5 +1578,119 @@ func TestBodyExtractionFromPreservesCreationStubRendering(t *testing.T) {
 	}
 	if buildScholarshipBody(multi) != buildScholarshipBody(bodyExtractionFrom(gen.Scholarship{}, multi, map[string]struct{}{})) {
 		t.Fatal("multi-value country rendering drifted across the merge")
+	}
+}
+
+func TestScholarshipPromoter_CreateRoutesToReviewWhenCompositionFails(t *testing.T) {
+	t.Parallel()
+
+	recordID := pgtype.UUID{Bytes: uuid.New(), Valid: true}
+	sourceID := pgtype.UUID{Bytes: uuid.New(), Valid: true}
+	ext := extractor.Extraction{
+		fieldTitle:                  {Value: testNewScholarshipTitle},
+		testDescriptionSummaryField: {Value: testSummaryFixture},
+		testCountryField:            {Value: []any{"US"}},
+		testDeadlineField:           {Value: testDeadlineFixture},
+	}
+	store := &mockStore{
+		record: gen.IntelRecord{
+			ID:                recordID,
+			SourceID:          sourceID,
+			EntityType:        testEntityScholarship,
+			ConfidenceOverall: 0.92,
+			Extracted:         extractionJSON(t, ext),
+		},
+		source:      gen.IntelSource{ID: sourceID, SourceUrl: "https://example.org/new", SourceType: testSourceTypeOfficial, TrustLevel: 1},
+		hasExisting: false,
+	}
+
+	gw := &fakeComposerGateway{err: errors.New("composition quality unavailable")}
+	composer := NewGuideComposer(gw, 0)
+	composer.contexts = nil
+	p := newTestPromoter(store, WithComposer(composer))
+
+	if _, err := p.Promote(t.Context(), uuid.UUID(recordID.Bytes)); err != nil {
+		t.Fatalf("Promote should degrade the machine row to review, not fail the projection: %v", err)
+	}
+
+	if len(store.createContentCalls) != 1 {
+		t.Fatalf("CreateContent calls = %d, want one draft wrapper", len(store.createContentCalls))
+	}
+
+	if store.createContentCalls[0].Status != "draft" {
+		t.Fatalf("composition failure must not produce a public machine row; status = %q", store.createContentCalls[0].Status)
+	}
+
+	if len(store.createScholarshipCalls) != 1 {
+		t.Fatalf("CreateScholarship calls = %d, want 1", len(store.createScholarshipCalls))
+	}
+
+	if store.createScholarshipCalls[0].VerificationStatus != "needs_review" {
+		t.Fatalf("verification_status = %q, want needs_review", store.createScholarshipCalls[0].VerificationStatus)
+	}
+}
+
+func TestScholarshipPromoter_UpdatePreservesBodyWhenCompositionFails(t *testing.T) {
+	t.Parallel()
+
+	recordID := pgtype.UUID{Bytes: uuid.New(), Valid: true}
+	sourceID := pgtype.UUID{Bytes: uuid.New(), Valid: true}
+	scholarshipID := pgtype.UUID{Bytes: uuid.New(), Valid: true}
+	guideID := pgtype.UUID{Bytes: uuid.New(), Valid: true}
+	existingBody := "# Carefully composed public guide\n\n" + strings.Repeat("Reader-useful composed prose. ", 30)
+	newExt := extractor.Extraction{
+		fieldTitle:                  {Value: testMEXTUpdatedTitle},
+		testDescriptionSummaryField: {Value: "Updated summary."},
+		testCountryField:            {Value: []any{"JP"}},
+		testDeadlineField:           {Value: testDeadlineFixtureLate},
+	}
+	store := &mockStore{
+		record: gen.IntelRecord{
+			ID:                recordID,
+			SourceID:          sourceID,
+			EntityType:        testEntityScholarship,
+			ConfidenceOverall: 0.92,
+			Extracted:         extractionJSON(t, newExt),
+		},
+		source: gen.IntelSource{ID: sourceID, SourceUrl: "https://example.org/mext-2027", SourceType: testSourceTypeOfficial, TrustLevel: 1},
+		existing: gen.Scholarship{
+			ID:                 scholarshipID,
+			IntelRecordID:      recordID,
+			GuideID:            guideID,
+			Title:              "MEXT Scholarship 2027",
+			Country:            "JP",
+			VerificationStatus: ActionVerified,
+			FreshnessScore:     40,
+			OverrideSource:     "ingestion",
+		},
+		hasExisting: true,
+		contentReturn: &gen.GetContentByIDRow{
+			ID:          guideID,
+			Title:       "MEXT Scholarship 2027",
+			Body:        existingBody,
+			Status:      "published",
+			Visibility:  "public",
+			FieldValues: []byte(`{"deadline":"2027-06-15"}`),
+		},
+	}
+
+	gw := &fakeComposerGateway{err: errors.New("composition quality unavailable")}
+	composer := NewGuideComposer(gw, 0)
+	composer.contexts = nil
+	p := newTestPromoter(store,
+		WithComposer(composer),
+		WithClock(func() time.Time { return time.Date(2027, 1, 1, 0, 0, 0, 0, time.UTC) }),
+	)
+
+	if _, err := p.Promote(t.Context(), uuid.UUID(recordID.Bytes)); err != nil {
+		t.Fatalf("existing-row update should preserve prose despite composition failure: %v", err)
+	}
+
+	if len(store.updateContentCalls) != 1 {
+		t.Fatalf("UpdateContent calls = %d, want 1", len(store.updateContentCalls))
+	}
+
+	if store.updateContentCalls[0].Body != existingBody {
+		t.Fatalf("composition failure overwrote the public body:\n%s", store.updateContentCalls[0].Body)
 	}
 }

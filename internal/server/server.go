@@ -282,6 +282,11 @@ func (m *multiStudioReviewHook) OnStudioReviewRejected(ctx context.Context, revi
 }
 
 // NewServer creates a fully configured Chi router with middleware and routes.
+// composeFetchSearchTimeout bounds the external-search discovery call for
+// freeform Studio composition. Result-page fetches carry their own crawler
+// client timeouts inside the composer.
+const composeFetchSearchTimeout = 20 * time.Second
+
 func NewServer(database *db.DB, cfg *config.Config) *chi.Mux {
 	// Initialize error tracking (Section 27 — GlitchTip).
 	errtracking.InitGlitchTip(cfg.GlitchtipDSN, cfg.ReleaseSHA)
@@ -2804,6 +2809,88 @@ func NewServer(database *db.DB, cfg *config.Config) *chi.Mux {
 
 	aiStore := ai.NewStore(database.Reader, database.Writer)
 
+	// Read the AI extraction model from system_settings (Rule 3, INTEL-007).
+	// When empty, the provider's configured default model is used (so
+	// changing the model in the AI Providers UI takes effect without
+	// also updating this setting). This model is stamped on every
+	// AI-generated content row created by the promoters (ADR-088, INTEL-003).
+	intelExtractionModel := settingsService.GetStringOr(context.Background(), "intel.extraction_model", "")
+	// Meter worker-side AI calls (extraction, relevance classification) into
+	// ai_usage_log — they bypass the HTTP handlers where usage was
+	// previously recorded, leaving all pipeline spend unmetered.
+	intelAIUsage := &intelUsageRecorder{
+		store: aiStore,
+		costs: ai.NewCostEstimator(settingsService),
+	}
+
+	// Resolve the fallback author ID for intelligence promoters. The
+	// intel.default_persona_id system setting points to an AI persona whose
+	// backing bot user (is_bot=true) is stamped as contents.author_id when a
+	// source has no explicit persona_id. Falls back to the super admin user
+	// if the setting is missing or the persona lookup fails — the fallback
+	// must be a valid users(id) row to avoid the FK violation on
+	// contents.author_id (BUG: the prior code passed a default platform UUID, which
+	// is a platform UUID, not a user UUID).
+	var intelDefaultAuthorID pgtype.UUID
+
+	if personaIDStr := settingsService.GetStringOr(context.Background(), "intel.default_persona_id", ""); personaIDStr != "" {
+		var personaID pgtype.UUID
+		if err := personaID.Scan(personaIDStr); err == nil && personaID.Valid {
+			if userID, err := intelStores.GetPersonaUserID(context.Background(), personaID); err == nil && userID.Valid {
+				intelDefaultAuthorID = userID
+			} else {
+				slog.Warn("server: intel.default_persona_id resolve failed, falling back to super admin", "error", err)
+			}
+		}
+	}
+
+	if intelDefaultAuthorID == (pgtype.UUID{}) {
+		// Final fallback: use the super admin user (seeded by migration 000124).
+		if sysUID, err := lookupSystemUserID(context.Background(), database); err == nil && sysUID.Valid {
+			intelDefaultAuthorID = sysUID
+		} else {
+			slog.Error("server: could not resolve super admin user for intel promoter fallback", "error", err)
+		}
+	}
+
+	// Guide composition engine (operator directive 2026-12-20): at promotion
+	// time one content_generation turn writes the comprehensive reader-facing
+	// body — replacing the thin deterministic field-list stub — and surfaces
+	// supplementary structured fields the single captured landing page could
+	// not evidence. Metered through the same gateway wrapper as extraction so
+	// composition spend lands in ai_usage_log. intel.composition_enabled=false
+	// degrades every promoter to pre-composition stub behavior with zero spend.
+	studioGuideComposer := promoter.NewGuideComposer(
+		&intelMeteredAIGateway{inner: aiDispatcher, usage: intelAIUsage},
+		time.Duration(settingsService.GetIntOr(context.Background(), "intel.composition_timeout_seconds", 780))*time.Second,
+		promoter.WithComposerModel(settingsService.GetStringOr(context.Background(), "ai.model.default.content_generation", "")),
+		promoter.WithComposerInternalLinkProvider(&intelComposeInternalLinkProvider{queries: gen.New(database.Reader)}),
+		promoter.WithComposerImageProvider(&intelComposeStockImageProvider{stock: stockService, media: mediaService, uploaderID: intelDefaultAuthorID}),
+		promoter.WithComposerVoiceResolver((&intelComposeVoiceResolver{intel: intelStores, personas: personasStore, settings: settingsService}).ResolvePersonaVoice),
+		promoter.WithComposerHumanizeResolver(intelComposeHumanizeResolver(settingsService)),
+		promoter.WithComposerWebSearcher(func(ctx context.Context, query string, limit int) ([]ai.WebSearchResult, error) {
+			// The existing agent external-search settings are the admin-controlled
+			// reachability surface. Search is discovery only; the composer fetches
+			// result pages through its SSRF-safe context builder before use.
+			_, results, err := ai.SearchWeb(ctx, &http.Client{Timeout: composeFetchSearchTimeout}, settingsService, query, limit)
+			return results, err
+		}),
+		promoter.WithComposerMinWordsResolver(func(ctx context.Context, contentType string) int {
+			return content.SeoMinWordsForType(func(key string, def int) int {
+				return settingsService.GetIntOr(ctx, key, def)
+			}, contentType)
+		}),
+	)
+
+	// intel.composition_enabled controls autonomous promotion spend only. An
+	// explicit Studio generation request always uses the composition engine;
+	// disabling autonomous enrichment must not degrade deliberate editorial
+	// generation back to the legacy one-shot prompt.
+	var intelGuideComposer *promoter.GuideComposer
+	if settingsService.GetBoolOr(context.Background(), "intel.composition_enabled", true) {
+		intelGuideComposer = studioGuideComposer
+	}
+
 	// Register the full §75 generation pipeline adapter (persona voice →
 	// AI gateway → draft content → HITL review / auto-publish) as the
 	// StudioProcessor so content:generate_draft, studio:run_batch, and
@@ -2815,6 +2902,7 @@ func NewServer(database *db.DB, cfg *config.Config) *chi.Mux {
 		personaStore:    personasStore,
 		dispatcher:      aiDispatcher,
 		intelStore:      intelStores,
+		composer:        studioGuideComposer,
 		campaignSvc:     campaignService,
 		arrivalSvc:      arrivalChecklistService,
 		communityOrgSvc: communityLocatorService,
@@ -3390,22 +3478,8 @@ func NewServer(database *db.DB, cfg *config.Config) *chi.Mux {
 	// close the extractor → ai → auth → worker cycle). The adapter looks
 	// up the entity schema by entityType from the schemas registry; the
 	// worker derives entityType from the source's category.
-	// Read the AI extraction model from system_settings (Rule 3, INTEL-007).
-	// When empty, the provider's configured default model is used (so
-	// changing the model in the AI Providers UI takes effect without
-	// also updating this setting). This model is stamped on every
-	// AI-generated content row created by the promoters (ADR-088, INTEL-003).
-	intelExtractionModel := settingsService.GetStringOr(context.Background(), "intel.extraction_model", "")
 	// Read max retries from system_settings (Rule 3, INTEL-012 fix).
 	intelExtractionMaxRetries := settingsService.GetIntOr(context.Background(), "intel.extraction_max_retries", 3)
-
-	// Meter worker-side AI calls (extraction, relevance classification) into
-	// ai_usage_log — they bypass the HTTP handlers where usage was
-	// previously recorded, leaving all pipeline spend unmetered.
-	intelAIUsage := &intelUsageRecorder{
-		store: aiStore,
-		costs: ai.NewCostEstimator(settingsService),
-	}
 
 	intelExtractionTimeout := time.Duration(settingsService.GetIntOr(context.Background(), "intel.extraction_timeout_seconds", 60)) * time.Second
 
@@ -3422,22 +3496,6 @@ func NewServer(database *db.DB, cfg *config.Config) *chi.Mux {
 		// source content skips the LLM call (24hr TTL, cataloged key).
 		extractor.WithCache(vkClient.Redis()),
 	)
-	// Guide composition engine (operator directive 2026-12-20): at promotion
-	// time one content_generation turn writes the comprehensive reader-facing
-	// body — replacing the thin deterministic field-list stub — and surfaces
-	// supplementary structured fields the single captured landing page could
-	// not evidence. Metered through the same gateway wrapper as extraction so
-	// composition spend lands in ai_usage_log. intel.composition_enabled=false
-	// degrades every promoter to pre-composition stub behavior with zero spend.
-	var intelGuideComposer *promoter.GuideComposer
-	if settingsService.GetBoolOr(context.Background(), "intel.composition_enabled", true) {
-		intelGuideComposer = promoter.NewGuideComposer(
-			&intelMeteredAIGateway{inner: aiDispatcher, usage: intelAIUsage},
-			time.Duration(settingsService.GetIntOr(context.Background(), "intel.composition_timeout_seconds", 780))*time.Second,
-			promoter.WithComposerModel(settingsService.GetStringOr(context.Background(), "ai.model.default.content_generation", "")),
-		)
-	}
-
 	intelExtractionAssessor := extractassist.NewAssessor(aiDispatcher, settingsService, vkClient.Redis())
 	intelExtractorAdapter := &intelExtractorPortAdapter{ext: intelExtractor, assist: intelExtractionAssessor, usage: intelAIUsage}
 	// External-extraction assist (specs/2026-12-16-intel-systemone-extraction-assist.md
@@ -3452,36 +3510,6 @@ func NewServer(database *db.DB, cfg *config.Config) *chi.Mux {
 	// safety as the extraction-assessor wiring above.
 	groundingVerifier := grounding.NewVerifier(aiDispatcher, settingsService, vkClient.Redis())
 	agentDeps.ContentGroundingVerifier = &contentGroundingVerifier{verifier: groundingVerifier, records: gen.New(database.Reader), usage: intelAIUsage}
-
-	// Resolve the fallback author ID for intelligence promoters. The
-	// intel.default_persona_id system setting points to an AI persona whose
-	// backing bot user (is_bot=true) is stamped as contents.author_id when a
-	// source has no explicit persona_id. Falls back to the super admin user
-	// if the setting is missing or the persona lookup fails — the fallback
-	// must be a valid users(id) row to avoid the FK violation on
-	// contents.author_id (BUG: the prior code passed a default platform UUID, which
-	// is a platform UUID, not a user UUID).
-	var intelDefaultAuthorID pgtype.UUID
-
-	if personaIDStr := settingsService.GetStringOr(context.Background(), "intel.default_persona_id", ""); personaIDStr != "" {
-		var personaID pgtype.UUID
-		if err := personaID.Scan(personaIDStr); err == nil && personaID.Valid {
-			if userID, err := intelStores.GetPersonaUserID(context.Background(), personaID); err == nil && userID.Valid {
-				intelDefaultAuthorID = userID
-			} else {
-				slog.Warn("server: intel.default_persona_id resolve failed, falling back to super admin", "error", err)
-			}
-		}
-	}
-
-	if intelDefaultAuthorID == (pgtype.UUID{}) {
-		// Final fallback: use the super admin user (seeded by migration 000124).
-		if sysUID, err := lookupSystemUserID(context.Background(), database); err == nil && sysUID.Valid {
-			intelDefaultAuthorID = sysUID
-		} else {
-			slog.Error("server: could not resolve super admin user for intel promoter fallback", "error", err)
-		}
-	}
 
 	// Promoter registry: one adapter per domain, keyed by entity_type.
 	// The worker's HandleIntelPromote dispatches to the correct promoter
@@ -3587,21 +3615,23 @@ func NewServer(database *db.DB, cfg *config.Config) *chi.Mux {
 		// through the review queue before approval — the promoter only runs
 		// once the publish gate or a moderator approves them.
 		schemas.EntityTypeNews: &intelPromoterPortAdapter{
-			prom: promoter.NewGuideContentPromoter(&intelGuidePromoterStoreAdapter{Store: intelStores}, intelDefaultAuthorID, "news", "", promoter.WithGuideContentType(content.TypeNews), promoter.WithGuideContentAIModel(intelExtractionModel), guideSeoMinWordsOpt),
+			prom: promoter.NewGuideContentPromoter(&intelGuidePromoterStoreAdapter{Store: intelStores}, intelDefaultAuthorID, "news", "", promoter.WithGuideContentType(content.TypeNews), promoter.WithGuideContentComposer(intelGuideComposer), promoter.WithGuideContentAIModel(intelExtractionModel), guideSeoMinWordsOpt),
 		},
-		// intel-channels Phase 1 curate-only types (spec §6): deterministic
-		// curator output promotes to contents rows like every other
-		// content-projection domain — article → content_type='article',
-		// event → 'event' (spec §5's news|article|event set), dataset →
-		// 'guide' with guide_category='dataset' (the no-projection-table
-		// pattern shared with the guide domains). Without these the
+		// intel-channels Phase 1 curate-only types (spec §6): curator output
+		// promotes to contents rows like every other content-projection
+		// domain — article → content_type='article', event → 'event' (spec
+		// §5's news|article|event set), dataset → 'guide' with
+		// guide_category='dataset' (the no-projection-table pattern shared
+		// with the guide domains). The composer rewrites the deterministic
+		// extraction into reader-facing copy before publication. Without
+		// these the
 		// no-promoter branch would flip every curated record back to
 		// review_required after the trust gate already approved it.
 		schemas.EntityTypeArticle: &intelPromoterPortAdapter{
-			prom: promoter.NewGuideContentPromoter(&intelGuidePromoterStoreAdapter{Store: intelStores}, intelDefaultAuthorID, "article", "", promoter.WithGuideContentType(content.TypeArticle), promoter.WithGuideContentAIModel(intelExtractionModel), guideSeoMinWordsOpt),
+			prom: promoter.NewGuideContentPromoter(&intelGuidePromoterStoreAdapter{Store: intelStores}, intelDefaultAuthorID, "article", "", promoter.WithGuideContentType(content.TypeArticle), promoter.WithGuideContentComposer(intelGuideComposer), promoter.WithGuideContentAIModel(intelExtractionModel), guideSeoMinWordsOpt),
 		},
 		schemas.EntityTypeEvent: &intelPromoterPortAdapter{
-			prom: promoter.NewGuideContentPromoter(&intelGuidePromoterStoreAdapter{Store: intelStores}, intelDefaultAuthorID, "event", "", promoter.WithGuideContentType(content.TypeEvent), promoter.WithGuideContentAIModel(intelExtractionModel), guideSeoMinWordsOpt),
+			prom: promoter.NewGuideContentPromoter(&intelGuidePromoterStoreAdapter{Store: intelStores}, intelDefaultAuthorID, "event", "", promoter.WithGuideContentType(content.TypeEvent), promoter.WithGuideContentComposer(intelGuideComposer), promoter.WithGuideContentAIModel(intelExtractionModel), guideSeoMinWordsOpt),
 		},
 		schemas.EntityTypeDataset: &intelPromoterPortAdapter{
 			prom: promoter.NewGuideContentPromoter(&intelGuidePromoterStoreAdapter{Store: intelStores}, intelDefaultAuthorID, "dataset", "dataset", promoter.WithGuideContentComposer(intelGuideComposer), promoter.WithGuideContentAIModel(intelExtractionModel), guideSeoMinWordsOpt),

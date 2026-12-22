@@ -204,3 +204,51 @@ func TestParseExtraction_NullField(t *testing.T) {
 		t.Errorf("expected country value to be nil, got %v", ext["country"].Value)
 	}
 }
+
+func TestValidate_PreservesAdditionalFacts(t *testing.T) {
+	t.Parallel()
+
+	ext := Extraction{
+		"title":                {Value: "Test Scholarship", Confidence: 0.9, Evidence: strPtr("Test Scholarship")},
+		"country":              {Value: []any{"USA"}, Confidence: 0.9, Evidence: strPtr("United States")},
+		"application_fee_text": {Value: "USD 75", Confidence: 0.8, Evidence: strPtr("application fee is USD 75")},
+		"required_documents":   {Value: []any{"passport", "transcript"}, Confidence: 0.8, Evidence: strPtr("submit a passport and transcript")},
+	}
+
+	cleaned, errs := Validate(ext, schemas.Scholarship)
+	if len(errs) != 0 {
+		t.Fatalf("valid extraction with facts rejected: %v", errs)
+	}
+
+	if cleaned["application_fee_text"].Value != "USD 75" {
+		t.Fatalf("additional fact was dropped: %v", cleaned)
+	}
+
+	got, ok := cleaned["required_documents"].Value.([]string)
+	if !ok || len(got) != 2 {
+		t.Fatalf("array additional fact was not preserved: %v", got)
+	}
+}
+
+func TestValidate_DropsInvalidAdditionalFacts(t *testing.T) {
+	t.Parallel()
+
+	ext := Extraction{
+		"title":             {Value: "Test Scholarship", Confidence: 0.9, Evidence: strPtr("Test Scholarship")},
+		"country":           {Value: []any{"USA"}, Confidence: 0.9, Evidence: strPtr("United States")},
+		"selection_process": {Value: map[string]any{"rounds": 2}, Confidence: 0.8, Evidence: strPtr("two rounds")},
+		"_compose":          {Value: "machine marker", Confidence: 1, Evidence: strPtr("reserved")},
+		"no_evidence_fact":  {Value: "unsupported", Confidence: 0.8, Evidence: nil},
+	}
+
+	cleaned, errs := Validate(ext, schemas.Scholarship)
+	for _, key := range []string{"selection_process", "_compose", "no_evidence_fact"} {
+		if _, ok := cleaned[key]; ok {
+			t.Fatalf("invalid additional fact %q survived validation", key)
+		}
+	}
+
+	if len(errs) != 3 {
+		t.Fatalf("expected three invalid-fact errors, got %v", errs)
+	}
+}

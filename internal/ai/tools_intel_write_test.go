@@ -192,7 +192,30 @@ func TestIntelExtractExternal_HallucinationGuardEnforced(t *testing.T) {
 	}
 }
 
-func TestIntelExtractExternal_UnknownSchemaField(t *testing.T) {
+func TestIntelExtractExternal_AdditionalFactAccepted(t *testing.T) {
+	t.Parallel()
+
+	record := gen.IntelRecord{EntityType: "scholarship", Status: "review_required"}
+	writer := &stubExtractionWriter{returnRecord: record}
+	deps := intelWriteDeps(record, writer)
+
+	handler := IntelExtractExternalHandler(deps)
+
+	tr, _ := handler(t.Context(), json.RawMessage(`{"record_id":"11111111-1111-1111-1111-111111111111","extracted":{"dependents_policy":{"value":"Dependents are not covered","confidence":0.5,"evidence":"Dependents are not covered"}}}`), pgtype.UUID{})
+	if tr.Status != ToolCallStatusSuccess {
+		t.Fatalf("valid additional fact rejected: %s", tr.Content)
+	}
+
+	if !writer.called {
+		t.Fatal("writer was not called for a valid additional fact")
+	}
+
+	if writer.gotSubmitted["dependents_policy"].Value != "Dependents are not covered" {
+		t.Fatalf("additional fact lost in validation: %#v", writer.gotSubmitted)
+	}
+}
+
+func TestIntelExtractExternal_MalformedAdditionalFactRejected(t *testing.T) {
 	t.Parallel()
 
 	record := gen.IntelRecord{EntityType: "scholarship", Status: "review_required"}
@@ -201,9 +224,20 @@ func TestIntelExtractExternal_UnknownSchemaField(t *testing.T) {
 
 	handler := IntelExtractExternalHandler(deps)
 
-	tr, _ := handler(t.Context(), json.RawMessage(`{"record_id":"11111111-1111-1111-1111-111111111111","extracted":{"not_a_field":{"value":"x","confidence":0.5,"evidence":"ev"}}}`), pgtype.UUID{})
-	if !strings.Contains(tr.Content, "not in the entity schema") {
-		t.Fatalf("expected unknown-field error, got %s", tr.Content)
+	for _, extracted := range []string{
+		`{"Not-Snake-Case":{"value":"x","confidence":0.5,"evidence":"ev"}}`,
+		`{"_compose":{"value":"x","confidence":0.5,"evidence":"ev"}}`,
+		`{"nested_fact":{"value":{"bad":"shape"},"confidence":0.5,"evidence":"ev"}}`,
+		`{"unevidenced_fact":{"value":"x","confidence":0.5,"evidence":""}}`,
+	} {
+		tr, _ := handler(t.Context(), json.RawMessage(`{"record_id":"11111111-1111-1111-1111-111111111111","extracted":`+extracted+`}`), pgtype.UUID{})
+		if !strings.Contains(tr.Content, "extraction_validation_failed") {
+			t.Fatalf("malformed additional fact accepted: %s -> %s", extracted, tr.Content)
+		}
+	}
+
+	if writer.called {
+		t.Fatal("writer must not be called for malformed additional facts")
 	}
 }
 
@@ -325,6 +359,16 @@ func TestIntelExtractionSchemaGet_Scholarship(t *testing.T) {
 	// hardcode the submission shape.
 	if out.TripleContract["shape"] == nil {
 		t.Fatal("triple_contract missing")
+	}
+
+	var raw map[string]any
+	if err := json.Unmarshal([]byte(tr.Content), &raw); err != nil {
+		t.Fatalf("raw output unparseable: %v", err)
+	}
+
+	facts, ok := raw["additional_facts_contract"].(map[string]any)
+	if !ok || facts["max_facts"] != float64(30) {
+		t.Fatalf("additional facts contract missing/incorrect: %#v", raw["additional_facts_contract"])
 	}
 
 	// degree_level carries its enum constraint.

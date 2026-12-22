@@ -4397,6 +4397,73 @@ func (q *Queries) ListFeaturedContentsByType(ctx context.Context, arg ListFeatur
 	return items, nil
 }
 
+const listInternalLinkCandidates = `-- name: ListInternalLinkCandidates :many
+SELECT c.id,
+       c.title,
+       c.slug,
+       c.content_type,
+       c.guide_category,
+       COALESCE(c.meta_description, '') AS meta_description,
+       left(regexp_replace(COALESCE(c.body, ''), '\s+', ' ', 'g'), 500) AS excerpt,
+       COALESCE(c.published_at, c.created_at) AS published_at
+FROM contents c
+LEFT JOIN spaces s ON s.id = c.space_id
+WHERE c.status = 'published'
+  AND c.visibility = 'public'
+  AND c.deleted_at IS NULL
+  AND c.auto_hidden = false
+  AND c.seo_indexable = true
+  AND (s.id IS NULL OR (s.deleted_at IS NULL AND s.visibility = 'public'))
+ORDER BY COALESCE(c.published_at, c.created_at) DESC
+LIMIT $1
+`
+
+type ListInternalLinkCandidatesRow struct {
+	ID              pgtype.UUID        `json:"id"`
+	Title           string             `json:"title"`
+	Slug            string             `json:"slug"`
+	ContentType     string             `json:"content_type"`
+	GuideCategory   *string            `json:"guide_category"`
+	MetaDescription string             `json:"meta_description"`
+	Excerpt         string             `json:"excerpt"`
+	PublishedAt     pgtype.Timestamptz `json:"published_at"`
+}
+
+// Internal-link inventory for machine composition (spec
+// 2026-12-21-intel-high-quality-composition.md). Read-only, bounded corpus of
+// published public indexable content; relevance ranking happens in Go so the
+// query remains a simple index-friendly candidate scan. The parent space must
+// be absent (platform content) or public — never leak members-only targets
+// into public articles.
+func (q *Queries) ListInternalLinkCandidates(ctx context.Context, limitCount int32) ([]ListInternalLinkCandidatesRow, error) {
+	rows, err := q.db.Query(ctx, listInternalLinkCandidates, limitCount)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ListInternalLinkCandidatesRow
+	for rows.Next() {
+		var i ListInternalLinkCandidatesRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.Title,
+			&i.Slug,
+			&i.ContentType,
+			&i.GuideCategory,
+			&i.MetaDescription,
+			&i.Excerpt,
+			&i.PublishedAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listJSONLDTemplates = `-- name: ListJSONLDTemplates :many
 SELECT id, content_type, template, is_active, created_at, updated_at
 FROM content_type_jsonld_templates

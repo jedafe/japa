@@ -22,5 +22,5 @@ INSTRUCTIONS:
 8. For boolean-as-enum fields (is_paid, visa_sponsorship), use "true" or "false". "visa_sponsorship" is true when the program sponsors or supports the work visa/permit needed for the internship.
 9. For enum fields (internship_type, industry), use only the declared enum values.
 10. For "text_array" fields (required_documents), value is an array of strings.
-11. Only include fields declared in the schema. Do not invent extra fields.
+11. Include every field declared in the schema. Additionally, capture reader-relevant facts the source states verbatim even when the schema has no field for them: amounts, deadlines, requirements, process steps, quotas, fees, documents, contact channels, selection criteria, restrictions, and other facts a reader comparing options would want structured. Additional facts use snake_case keys, the same extraction-triple shape, and scalar or string-array values; never use nested objects, never invent facts, and cap them at the 30 most important facts. When a schema field's real value cannot fit its strict type (for example a fuzzy deadline or fee range), emit it as the schema field name with a _text suffix instead of forcing false precision. Machine provenance keys beginning with an underscore are reserved and must never be emitted.
 12. Output ONLY the JSON object, no markdown fences, no commentary.

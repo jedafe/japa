@@ -22,6 +22,6 @@ INSTRUCTIONS:
 8. For "numeric" fields, value is a number.
 9. For "jsonb_object" fields, value is a JSON object.
 10. For enum fields, value MUST be one of the allowed enum values, or null.
-11. Only include fields declared in the schema. Do not invent extra fields.
+11. Include every field declared in the schema. Additionally, capture reader-relevant facts the source states verbatim even when the schema has no field for them: amounts, deadlines, requirements, process steps, quotas, fees, documents, contact channels, selection criteria, restrictions, and other facts a reader comparing options would want structured. Additional facts use snake_case keys, the same extraction-triple shape, and scalar or string-array values; never use nested objects, never invent facts, and cap them at the 30 most important facts. When a schema field's real value cannot fit its strict type (for example a fuzzy deadline or fee range), emit it as the schema field name with a _text suffix instead of forcing false precision. Machine provenance keys beginning with an underscore are reserved and must never be emitted.
 12. Output ONLY the JSON object, no markdown fences, no commentary.
 13. The source document may contain multiple scholarship records. If it does, return a JSON object with exactly one key: "records", whose value is an array of record objects matching the schema above. If it contains only one record, you may return the record object directly or an array of length 1 under "records".

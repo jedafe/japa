@@ -1071,3 +1071,26 @@ func TestAssessCacheInvalidatesOnClassificationChainRevision(t *testing.T) {
 	assess("changed chain", 2, false)
 	assess("changed chain cached", 2, true)
 }
+
+func TestAssessAdditionalFactsDoNotInflateSchemaConfidence(t *testing.T) {
+	t.Parallel()
+
+	extraction := scholarshipExtraction()
+	extraction["dependents_policy"] = triple("Dependents are not covered", 1.0, "Dependents are not covered")
+
+	out, err := NewAssessor(nil, fakeSettings{}, nil).Assess(t.Context(), schemas.Scholarship, "https://example.com/scholarship", scholarshipSource, extraction)
+	if err != nil {
+		t.Fatalf("Assess: %v", err)
+	}
+
+	// The schema fields average (0.95 + 0.90) / 2 = 0.925. The perfect-score
+	// additional fact enriches the payload but must not lift the publication
+	// confidence gate above that schema-only mean.
+	if out.ConfidenceOverall != 0.925 {
+		t.Fatalf("schema-only confidence = %v, want 0.925", out.ConfidenceOverall)
+	}
+
+	if out.OriginalOverall != out.ConfidenceOverall {
+		t.Fatalf("baseline original confidence = %v, want %v", out.OriginalOverall, out.ConfidenceOverall)
+	}
+}

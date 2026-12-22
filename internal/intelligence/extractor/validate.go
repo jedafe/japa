@@ -9,6 +9,7 @@ package extractor
 import (
 	"encoding/json"
 	"fmt"
+	"sort"
 	"strings"
 
 	"github.com/jedafe/japa/internal/intelligence/extractor/schemas"
@@ -92,6 +93,43 @@ func Validate(ext Extraction, schema schemas.EntitySchema) (Extraction, []Valida
 		}
 
 		cleaned[spec.Name] = field
+	}
+
+	// Additional facts are the exhaustiveness channel: reader-relevant,
+	// evidenced non-schema keys survive validation instead of being silently
+	// dropped. Ordering is deterministic so the 30-fact cap cannot depend on
+	// Go map iteration. Invalid facts are dropped leniently, exactly like
+	// hallucinated schema fields — the model cannot correct itself mid-run.
+	schemaNames := make(map[string]struct{}, len(schema.Fields))
+	for _, spec := range schema.Fields {
+		schemaNames[spec.Name] = struct{}{}
+	}
+
+	extraNames := make([]string, 0)
+
+	for name := range ext {
+		if _, ok := schemaNames[name]; !ok {
+			extraNames = append(extraNames, name)
+		}
+	}
+
+	sort.Strings(extraNames)
+
+	factCount := 0
+	for _, name := range extraNames {
+		if factCount >= extriple.MaxAdditionalFacts {
+			errs = append(errs, ValidationError{Field: name, Message: fmt.Sprintf("additional fact exceeds the %d-fact cap — dropped", extriple.MaxAdditionalFacts)})
+			continue
+		}
+
+		field := ext[name]
+		if err := extriple.ValidateAdditionalFactShape(name, field); err != nil {
+			errs = append(errs, ValidationError{Field: name, Message: err.Error() + " — dropped"})
+			continue
+		}
+
+		cleaned[name] = field
+		factCount++
 	}
 
 	return cleaned, errs

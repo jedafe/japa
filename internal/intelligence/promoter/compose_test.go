@@ -4,11 +4,14 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"github.com/jackc/pgx/v5/pgtype"
-	"github.com/jedafe/japa/internal/db/gen"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/jackc/pgx/v5/pgtype"
+	"github.com/jedafe/japa/internal/db/gen"
 
 	"github.com/jedafe/japa/internal/ai"
 	"github.com/jedafe/japa/internal/intelligence/extractor"
@@ -36,7 +39,7 @@ func (f *fakeComposerGateway) ChatWithTools(_ context.Context, category string, 
 func strptr(s string) *string { return &s }
 
 func comprehensiveBody() string {
-	// >600 runes of realistic guide markdown.
+	// Enough realistic guide markdown to pass the production SEO floor.
 	return `# Chevening Scholarships
 
 ## Overview
@@ -63,6 +66,10 @@ Applicants must be citizens of a Chevening-eligible country, hold an undergradua
 
 Applications close on 5 November 2025 (as of 2026-01-01). Decisions follow between November 2026 and July 2027.
 
+## Detailed guidance
+
+` + strings.Repeat("Each section preserves a concrete fact and explains the practical decision it affects, including the documents required, the sequence the applicant must follow, the cost or funding implication, the deadline risk, and the verification step the reader should complete before acting. ", 9) + `
+
 ## Official links
 
 - [Apply on chevening.org](https://chevening.org/apply)
@@ -76,7 +83,7 @@ func TestComposeParsesBodyAndSupplement(t *testing.T) {
 	c := NewGuideComposer(gw, time.Minute)
 	c.contexts = nil // unit tests never fetch
 	result, err := c.Compose(context.Background(), ComposeInput{
-		EntityType: "scholarship",
+		EntityType: testEntityScholarship,
 		Title:      "Chevening Scholarships",
 		Extraction: extractor.Extraction{},
 		SourceURL:  "https://www.chevening.org/",
@@ -108,7 +115,15 @@ func TestComposeParsesBodyAndSupplement(t *testing.T) {
 	}
 
 	// The prompt must carry the research discipline — the core contract.
-	prompt := gw.gotReq.Messages[0].Content
+	// Message zero is system/persona context; the user message is the factual
+	// output contract.
+	prompt := ""
+
+	for _, msg := range gw.gotReq.Messages {
+		if msg.Role == "user" {
+			prompt = msg.Content
+		}
+	}
 	for _, must := range []string{"PASSAGE", "never fabricate", supplementDelimiter, "step by step", "do not research"} {
 		if !strings.Contains(strings.ToLower(prompt), strings.ToLower(must)) {
 			t.Errorf("prompt missing contract element %q", must)
@@ -128,7 +143,7 @@ func TestComposeDropsUnevidencedAndUnknownSupplementFields(t *testing.T) {
 	c := NewGuideComposer(gw, time.Minute)
 	c.contexts = nil // unit tests never fetch
 	result, err := c.Compose(context.Background(), ComposeInput{
-		EntityType: "scholarship", Title: "T", Extraction: extractor.Extraction{}, Schema: schemas.Scholarship,
+		EntityType: testEntityScholarship, Title: "T", Extraction: extractor.Extraction{}, Schema: schemas.Scholarship,
 	})
 	if err != nil {
 		t.Fatalf("compose: %v", err)
@@ -147,7 +162,7 @@ func TestComposeRejectsThinBody(t *testing.T) {
 	c := NewGuideComposer(gw, time.Minute)
 	c.contexts = nil // unit tests never fetch
 	_, err := c.Compose(context.Background(), ComposeInput{
-		EntityType: "scholarship", Title: "T", Extraction: extractor.Extraction{}, Schema: schemas.Scholarship,
+		EntityType: testEntityScholarship, Title: "T", Extraction: extractor.Extraction{}, Schema: schemas.Scholarship,
 	})
 	if err == nil {
 		t.Fatal("thin body must be refused — the deterministic stub is strictly better")
@@ -159,7 +174,7 @@ func TestComposeKeepsBodyWhenSupplementMalformed(t *testing.T) {
 	c := NewGuideComposer(gw, time.Minute)
 	c.contexts = nil // unit tests never fetch
 	result, err := c.Compose(context.Background(), ComposeInput{
-		EntityType: "scholarship", Title: "T", Extraction: extractor.Extraction{}, Schema: schemas.Scholarship,
+		EntityType: testEntityScholarship, Title: "T", Extraction: extractor.Extraction{}, Schema: schemas.Scholarship,
 	})
 	if err != nil {
 		t.Fatalf("malformed supplement must not sink the body: %v", err)
@@ -177,7 +192,7 @@ func TestComposeGatewayFailurePropagates(t *testing.T) {
 	c := NewGuideComposer(gw, time.Minute)
 	c.contexts = nil // unit tests never fetch
 	_, err := c.Compose(context.Background(), ComposeInput{
-		EntityType: "scholarship", Title: "T", Extraction: extractor.Extraction{}, Schema: schemas.Scholarship,
+		EntityType: testEntityScholarship, Title: "T", Extraction: extractor.Extraction{}, Schema: schemas.Scholarship,
 	})
 	if err == nil {
 		t.Fatal("gateway failure must propagate so the promoter can degrade")
@@ -230,7 +245,7 @@ func TestComposeRoutesNonSchemaKeysToFacts(t *testing.T) {
 	c := NewGuideComposer(gw, time.Minute)
 	c.contexts = nil
 
-	result, err := c.Compose(context.Background(), ComposeInput{EntityType: "scholarship", Title: "X", Schema: schemas.Scholarship})
+	result, err := c.Compose(context.Background(), ComposeInput{EntityType: testEntityScholarship, Title: "X", Schema: schemas.Scholarship})
 	if err != nil {
 		t.Fatalf("compose: %v", err)
 	}
@@ -263,7 +278,7 @@ func TestComposeEnrichParsesBareJSON(t *testing.T) {
 	c := NewGuideComposer(gw, time.Minute)
 	c.contexts = nil
 
-	result, err := c.ComposeEnrich(context.Background(), ComposeInput{EntityType: "visa", Title: "X", Schema: schemas.Scholarship})
+	result, err := c.ComposeEnrich(context.Background(), ComposeInput{EntityType: testEntityVisa, Title: "X", Schema: schemas.Scholarship})
 	if err != nil {
 		t.Fatalf("enrich: %v", err)
 	}
@@ -280,7 +295,7 @@ func TestComposeEnrichEmptyObjectIsSuccess(t *testing.T) {
 	c := NewGuideComposer(gw, time.Minute)
 	c.contexts = nil
 
-	if _, err := c.ComposeEnrich(context.Background(), ComposeInput{EntityType: "visa", Title: "X", Schema: schemas.Scholarship}); err != nil {
+	if _, err := c.ComposeEnrich(context.Background(), ComposeInput{EntityType: testEntityVisa, Title: "X", Schema: schemas.Scholarship}); err != nil {
 		t.Fatalf("honest-empty must succeed so the marker stamps: %v", err)
 	}
 }
@@ -290,7 +305,7 @@ func TestComposeEnrichInvalidJSONFails(t *testing.T) {
 	c := NewGuideComposer(gw, time.Minute)
 	c.contexts = nil
 
-	if _, err := c.ComposeEnrich(context.Background(), ComposeInput{EntityType: "visa", Title: "X", Schema: schemas.Scholarship}); err == nil {
+	if _, err := c.ComposeEnrich(context.Background(), ComposeInput{EntityType: testEntityVisa, Title: "X", Schema: schemas.Scholarship}); err == nil {
 		t.Fatal("contract-breaking output must fail so no provenance persists")
 	}
 }
@@ -350,7 +365,7 @@ func extractionRecordForTest(t *testing.T, ext extractor.Extraction) gen.IntelRe
 	}
 	return gen.IntelRecord{
 		ID:         pgtype.UUID{Bytes: [16]byte{1}, Valid: true},
-		EntityType: "scholarship",
+		EntityType: testEntityScholarship,
 		Extracted:  payload,
 	}
 }
@@ -359,5 +374,374 @@ func sourceForTest() gen.IntelSource {
 	return gen.IntelSource{
 		Name:      "Test Source",
 		SourceUrl: "https://example.org/program",
+	}
+}
+
+func outlineComposeOutput(body, supplement string) string {
+	return outlineDelimiter + `
+1. What the offer really provides
+   - funding figures and duration
+   - who administers it
+2. Eligibility and evidence
+   - citizenship, degree, and work-experience gates
+3. Application sequence
+   - account creation, course choices, essays, references, interview
+4. Dates, verification, and reader questions
+   - deadline, decision window, official links, FAQs
+` + guideDelimiter + `
+` + body + `
+` + supplementDelimiter + `
+` + supplement
+}
+
+func TestComposeParsesOutlineFirstContract(t *testing.T) {
+	t.Parallel()
+
+	supplementJSON := `{"deadline": {"value": "2025-11-05", "confidence": 0.93, "evidence": "Applications close on 5 November 2025"}}`
+	gw := &fakeComposerGateway{response: outlineComposeOutput(comprehensiveBody(), supplementJSON)}
+
+	c := NewGuideComposer(gw, time.Minute)
+	c.contexts = nil
+
+	result, err := c.Compose(context.Background(), ComposeInput{
+		EntityType: testEntityScholarship,
+		Title:      "Chevening Scholarships",
+		Extraction: extractor.Extraction{},
+		SourceURL:  "https://www.chevening.org/",
+		Schema:     schemas.Scholarship,
+	})
+	if err != nil {
+		t.Fatalf("compose: %v", err)
+	}
+
+	if !strings.Contains(result.Outline, "Application sequence") {
+		t.Fatalf("outline not preserved: %q", result.Outline)
+	}
+
+	if strings.Contains(result.Body, outlineDelimiter) || strings.Contains(result.Body, guideDelimiter) {
+		t.Fatalf("planning delimiters leaked into body: %q", result.Body[:200])
+	}
+
+	if strings.Contains(result.Body, "1. What the offer really provides") {
+		t.Fatal("outline text leaked into reader-facing body")
+	}
+
+	if result.MetaTitle == "" || result.MetaDescription == "" {
+		t.Fatalf("SEO metadata was not derived: %+v", result)
+	}
+
+	if len([]rune(result.MetaTitle)) > 60 || len([]rune(result.MetaDescription)) > 155 {
+		t.Fatalf("SEO metadata exceeds bounds: %q / %q", result.MetaTitle, result.MetaDescription)
+	}
+}
+
+func TestRepairComposeLinksAddsOnlyValidatedCandidates(t *testing.T) {
+	t.Parallel()
+
+	body := strings.Repeat("Useful grounded guidance for readers. ", 30)
+	internal := []InternalLink{
+		{Title: "UK student visa guide", URL: "/guide/uk-student-visa", ContentType: testContentTypeGuide},
+		{Title: "Scholarship deadlines", URL: "/guide/scholarship-deadlines", ContentType: testContentTypeGuide},
+	}
+	external := []externalLinkCandidate{
+		{Title: "Official programme", URL: "https://example.org/", Host: testHostExampleOrg},
+		{Title: "Application portal", URL: "https://apply.example.org/start", Host: "apply.example.org"},
+	}
+
+	out := repairComposeLinks(body, internal, external)
+	for _, want := range []string{
+		"## Related reading",
+		"](/guide/uk-student-visa)",
+		"](/guide/scholarship-deadlines)",
+		"## Official and external resources",
+		"](https://example.org/)",
+		"](https://apply.example.org/start)",
+	} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("repaired body missing %s:\n%s", want, out)
+		}
+	}
+
+	if strings.Contains(out, "invented.example") {
+		t.Fatal("unexpected target appeared")
+	}
+}
+
+func TestRepairComposeLinksDoesNotDuplicateExistingCoverage(t *testing.T) {
+	t.Parallel()
+
+	body := strings.Repeat("Useful grounded guidance for readers. ", 20) +
+		"\n\nSee [one](/guide/one), [two](/guide/two), [official](https://example.org/) and [portal](https://apply.example.org/start)."
+	internal := []InternalLink{{Title: "one", URL: "/guide/one"}, {Title: "two", URL: "/guide/two"}}
+	external := []externalLinkCandidate{{Title: testSourceTypeOfficial, URL: "https://example.org/"}, {Title: "portal", URL: "https://apply.example.org/start"}}
+
+	out := repairComposeLinks(body, internal, external)
+	if strings.Contains(out, "## Related reading") || strings.Contains(out, "## Official and external resources") {
+		t.Fatalf("repair duplicated already-covered links:\n%s", out)
+	}
+}
+
+type fakeComposeImageProvider struct {
+	assets []ComposeImage
+	err    error
+	req    ComposeImageRequest
+}
+
+func (f *fakeComposeImageProvider) ComposeImages(_ context.Context, req ComposeImageRequest) ([]ComposeImage, error) {
+	f.req = req
+	if f.err != nil {
+		return nil, f.err
+	}
+
+	return f.assets, nil
+}
+
+func TestComposeAttachesFeatureAndInlineImages(t *testing.T) {
+	t.Parallel()
+
+	longBody := "# Long guide\n\n" + strings.Repeat("Grounded useful words for the reader. ", 90) +
+		"\n\n## First detail\n\n" + strings.Repeat("More grounded detail. ", 40) +
+		"\n\n## Second detail\n\n" + strings.Repeat("Further grounded detail. ", 40) +
+		"\n\n## Third detail\n\n" + strings.Repeat("Final grounded detail. ", 40)
+
+	firstID := pgtype.UUID{Bytes: [16]byte{9}, Valid: true}
+	secondID := pgtype.UUID{Bytes: [16]byte{8}, Valid: true}
+	provider := &fakeComposeImageProvider{assets: []ComposeImage{
+		{MediaID: firstID, URL: "https://cdn.example/img-one.jpg", Alt: "Feature"},
+		{MediaID: secondID, URL: "https://cdn.example/img-two.jpg", Alt: "Inline", Photographer: "A Photographer", PhotographerURL: "https://photos.example/a", Provider: "Stock", ProviderURL: "https://stock.example"},
+	}}
+	gw := &fakeComposerGateway{response: outlineComposeOutput(longBody, "{}")}
+	c := NewGuideComposer(gw, time.Minute, WithComposerImageProvider(provider))
+	c.contexts = nil
+
+	result, err := c.Compose(context.Background(), ComposeInput{EntityType: testContentTypeGuide, Title: "Long guide", Schema: schemas.EntitySchema{}})
+	if err != nil {
+		t.Fatalf("compose: %v", err)
+	}
+
+	if result.FeaturedImageID != firstID {
+		t.Fatalf("feature image = %v, want %v", result.FeaturedImageID, firstID)
+	}
+
+	if provider.req.Count != 2 {
+		t.Fatalf("image count request = %d, want 2", provider.req.Count)
+	}
+
+	if !strings.Contains(result.Body, "![Inline](https://cdn.example/img-two.jpg)") {
+		t.Fatalf("inline image missing:\n%s", result.Body)
+	}
+
+	if !strings.Contains(result.Body, "Photo by [A Photographer]") {
+		t.Fatal("attribution missing")
+	}
+}
+
+func TestComposeImageFailureDoesNotFailComposition(t *testing.T) {
+	t.Parallel()
+
+	provider := &fakeComposeImageProvider{err: errors.New("stock unavailable")}
+	gw := &fakeComposerGateway{response: outlineComposeOutput(comprehensiveBody(), "{}")}
+	c := NewGuideComposer(gw, time.Minute, WithComposerImageProvider(provider))
+	c.contexts = nil
+
+	if _, err := c.Compose(context.Background(), ComposeInput{EntityType: testEntityScholarship, Title: "X", Schema: schemas.Scholarship}); err != nil {
+		t.Fatalf("image failure must degrade, got %v", err)
+	}
+}
+
+func TestComposeSystemCarriesVoiceAndHumanization(t *testing.T) {
+	t.Parallel()
+
+	gw := &fakeComposerGateway{response: outlineComposeOutput(comprehensiveBody(), "{}")}
+	c := NewGuideComposer(gw, time.Minute, WithComposerHumanizeResolver(func(context.Context) (bool, ai.HumanizeLevel) {
+		return true, ai.HumanizeMedium
+	}))
+	c.contexts = nil
+
+	_, err := c.Compose(context.Background(), ComposeInput{
+		EntityType:   testEntityScholarship,
+		Title:        "X",
+		Schema:       schemas.Scholarship,
+		PersonaVoice: "Write like a careful migration mentor.",
+	})
+	if err != nil {
+		t.Fatalf("compose: %v", err)
+	}
+
+	if len(gw.gotReq.Messages) < 2 || gw.gotReq.Messages[0].Role != "system" {
+		t.Fatalf("system voice message missing: %+v", gw.gotReq.Messages)
+	}
+
+	system := gw.gotReq.Messages[0].Content
+	if !strings.Contains(system, "careful migration mentor") {
+		t.Fatal("persona voice missing from system context")
+	}
+
+	if !strings.Contains(system, "Write as a real person would") {
+		t.Fatal("configured humanization missing from system context")
+	}
+}
+
+func TestComposeDropsUncoercibleSchemaSupplement(t *testing.T) {
+	t.Parallel()
+
+	gw := &fakeComposerGateway{response: outlineComposeOutput(comprehensiveBody(), `{
+		"deadline": {"value": "early October annually", "confidence": 0.9, "evidence": "applications open in early October"},
+		"deadline_text": {"value": "early October annually", "confidence": 0.9, "evidence": "applications open in early October"}
+	}`)}
+	c := NewGuideComposer(gw, time.Minute)
+	c.contexts = nil
+
+	result, err := c.Compose(context.Background(), ComposeInput{EntityType: testEntityScholarship, Title: "X", Schema: schemas.Scholarship})
+	if err != nil {
+		t.Fatalf("compose: %v", err)
+	}
+
+	if _, ok := result.Supplement["deadline"]; ok {
+		t.Fatal("uncoercible typed deadline must not enter the schema supplement")
+	}
+
+	if _, ok := result.Facts["deadline_text"]; !ok {
+		t.Fatal("the explicitly fuzzy deadline_text fact should survive instead")
+	}
+}
+
+func TestComposeDropsInvalidConfidenceAndWhitespaceEvidenceSupplements(t *testing.T) {
+	t.Parallel()
+
+	gw := &fakeComposerGateway{response: outlineComposeOutput(comprehensiveBody(), `{
+		"deadline": {"value": "2026-10-01", "confidence": 1.4, "evidence": "deadline is 1 October 2026"},
+		"deadline_text": {"value": "early October", "confidence": 0.9, "evidence": "   "}
+	}`)}
+	c := NewGuideComposer(gw, time.Minute)
+	c.contexts = nil
+
+	result, err := c.Compose(context.Background(), ComposeInput{EntityType: testEntityScholarship, Title: "X", Schema: schemas.Scholarship})
+	if err != nil {
+		t.Fatalf("compose: %v", err)
+	}
+
+	if len(result.Supplement) != 0 || len(result.Facts) != 0 {
+		t.Fatalf("invalid confidence/evidence supplements survived: supplement=%v facts=%v", result.Supplement, result.Facts)
+	}
+}
+
+func TestComposeRejectsBodyAtOrBelowSeoSubstanceFloor(t *testing.T) {
+	t.Parallel()
+
+	short := strings.Repeat("Grounded concise guidance. ", 30)
+	gw := &fakeComposerGateway{response: outlineComposeOutput(short, "{}")}
+	c := NewGuideComposer(gw, time.Minute)
+	c.contexts = nil
+
+	_, err := c.Compose(context.Background(), ComposeInput{EntityType: testContentTypeGuide, ContentType: testContentTypeGuide, Title: "Thin guide", Schema: schemas.EntitySchema{}})
+	if err == nil || !strings.Contains(err.Error(), "below seo substance floor") {
+		t.Fatalf("thin composition must fail the SEO floor, got %v", err)
+	}
+}
+
+func TestComposeHonorsLiveMinWordsResolver(t *testing.T) {
+	t.Parallel()
+
+	body := strings.Repeat("Useful grounded words. ", 30)
+	gw := &fakeComposerGateway{response: outlineComposeOutput(body, "{}")}
+	c := NewGuideComposer(gw, time.Minute, WithComposerMinWordsResolver(func(context.Context, string) int { return 20 }))
+	c.contexts = nil
+
+	if _, err := c.Compose(context.Background(), ComposeInput{EntityType: testContentTypeGuide, ContentType: testContentTypeGuide, Title: "Configured floor", Schema: schemas.EntitySchema{}}); err != nil {
+		t.Fatalf("resolver-configured floor should accept this body: %v", err)
+	}
+}
+
+func TestCompositionMarkerStoresGuideOutline(t *testing.T) {
+	t.Parallel()
+
+	marker := compositionMarker(testContentTypeGuide, 3, time.Date(2026, 12, 21, 12, 0, 0, 0, time.UTC), " 1. Evidence\n2. Application sequence ")
+
+	value, ok := marker.Value.(map[string]any)
+	if !ok {
+		t.Fatalf("marker value shape = %T, want map", marker.Value)
+	}
+
+	if value["outline"] != "1. Evidence\n2. Application sequence" {
+		t.Fatalf("outline provenance missing/incorrect: %#v", value["outline"])
+	}
+}
+
+func TestComposeFreeformTopicUsesPlatformFetchedExternalResearch(t *testing.T) {
+	t.Parallel()
+
+	longText := strings.Repeat("Official research passage explains the visa requirement, evidence, practical decision, caveat, deadline, and verification step. ", 14)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/html")
+		_, _ = w.Write([]byte(`<html><body><main><p>` + longText + `</p></main></body></html>`))
+	}))
+	defer srv.Close()
+
+	gw := &fakeComposerGateway{response: comprehensiveBody() + "\n" + supplementDelimiter + "\n{}"}
+	composer := NewGuideComposer(gw, time.Minute, WithComposerWebSearcher(func(_ context.Context, query string, _ int) ([]ai.WebSearchResult, error) {
+		if !strings.Contains(query, "Canada study permit") {
+			t.Fatalf("search query = %q", query)
+		}
+
+		return []ai.WebSearchResult{{Title: "Research page", URL: srv.URL + "/research"}}, nil
+	}))
+	composer.contexts = &composeContextBuilder{client: srv.Client()}
+
+	result, err := composer.Compose(context.Background(), ComposeInput{
+		EntityType:            testContentTypeGuide,
+		ContentType:           testContentTypeGuide,
+		Title:                 "Canada study permit funds",
+		TopicPrompt:           "Canada study permit funds",
+		AllowGeneralKnowledge: true,
+	})
+	if err != nil {
+		t.Fatalf("compose: %v", err)
+	}
+
+	if result.Passages != 1 {
+		t.Fatalf("passages = %d, want 1", result.Passages)
+	}
+
+	prompt := ""
+
+	for _, msg := range gw.gotReq.Messages {
+		if msg.Role == "user" {
+			prompt = msg.Content
+		}
+	}
+
+	for _, want := range []string{"EXTERNAL RESEARCH", srv.URL + "/research", "VERIFIED EXTERNAL LINK TARGETS"} {
+		if !strings.Contains(prompt, want) {
+			t.Fatalf("freeform research prompt missing %q", want)
+		}
+	}
+}
+
+func TestComposeSourceGroundedTopicDoesNotUseWebSearch(t *testing.T) {
+	t.Parallel()
+
+	called := false
+	gw := &fakeComposerGateway{response: comprehensiveBody() + "\n" + supplementDelimiter + "\n{}"}
+	composer := NewGuideComposer(gw, time.Minute, WithComposerWebSearcher(func(context.Context, string, int) ([]ai.WebSearchResult, error) {
+		called = true
+		return nil, nil
+	}))
+	composer.contexts = nil
+
+	_, err := composer.Compose(context.Background(), ComposeInput{
+		EntityType:  testEntityScholarship,
+		ContentType: testContentTypeGuide,
+		Title:       "Chevening Scholarships",
+		SourceURL:   "https://www.chevening.org/",
+		Schema:      schemas.Scholarship,
+	})
+	if err != nil {
+		t.Fatalf("compose: %v", err)
+	}
+
+	if called {
+		t.Fatal("source-grounded composition must not broaden into web search")
 	}
 }

@@ -21,6 +21,7 @@ import (
 	"github.com/jedafe/japa/internal/db/gen"
 	"github.com/jedafe/japa/internal/intelligence/extractor"
 	"github.com/jedafe/japa/internal/intelligence/extractor/schemas"
+	"github.com/jedafe/japa/internal/intelligence/extriple"
 	"github.com/jedafe/japa/internal/intelligence/reviewerctx"
 )
 
@@ -39,14 +40,12 @@ func extractedFieldValues(ext extractor.Extraction) []byte {
 			continue
 		}
 		if fe.Value != nil {
-			// article_url becomes both an external source link and the row's
-			// canonical_url. Never persist non-http(s) schemes — a hostile feed
-			// must not be able to smuggle javascript:/data: into a rendered href.
-			if name == "article_url" {
-				str, ok := fe.Value.(string)
-				if !ok || !isValidHTTPURL(str) {
-					continue
-				}
+			// URL-like fields can become rendered hrefs downstream. Never
+			// persist non-http(s) schemes — a hostile feed must not smuggle
+			// javascript:/data: into public content through either schema
+			// fields or additional facts.
+			if !extriple.URLLikeFieldValueSafe(name, fe.Value) {
+				continue
 			}
 			out[name] = fe.Value
 		}
@@ -176,7 +175,7 @@ func WithGuideContentComposer(c *GuideComposer) GuideContentPromoterOption {
 // the same, e.g. "travel_routes" → "travel_routes"). Pass an empty
 // guideCategory with WithGuideContentType for non-guide domains.
 func NewGuideContentPromoter(store GuideContentStore, authorID pgtype.UUID, entityType, guideCategory string, opts ...GuideContentPromoterOption) *GuideContentPromoter {
-	p := &GuideContentPromoter{store: store, authorID: authorID, entityType: entityType, guideCategory: guideCategory, contentType: "guide", aiModel: ptr("gpt-4o-mini"), now: time.Now}
+	p := &GuideContentPromoter{store: store, authorID: authorID, entityType: entityType, guideCategory: guideCategory, contentType: defaultComposeContentType, aiModel: ptr("gpt-4o-mini"), now: time.Now}
 	for _, opt := range opts {
 		opt(p)
 	}
@@ -214,29 +213,50 @@ func (p *GuideContentPromoter) Promote(ctx context.Context, recordID uuid.UUID) 
 		return PromoteResult{}, fmt.Errorf("promoter: load intel source: %w", err)
 	}
 
-	// Guide-mode composition (operator directive 2026-12-21): one synthesis
+	// High-quality composition (operator directive 2026-12-21): one synthesis
 	// turn over the multi-page source corpus produces the comprehensive
 	// reader-facing body plus the structured supplement/facts enrichment in
-	// the same turn. Offer-shaped guide types only — syndicated content
-	// (news, articles, events) is not an offer and keeps its deterministic
-	// shape. Marker semantics match the shared skeleton: present = already
-	// composed, re-crawl wipes = recompose. Capacity saturation propagates
-	// as retryable so a busy cli never silently pins the thin stub.
-	composedBody := ""
+	// the same turn. This applies to every contents-backed projection —
+	// guides, news briefs, syndicated articles, and events alike — because
+	// the deterministic extraction serialization is evidence for editors,
+	// not reader-facing copy. Marker semantics match the shared skeleton:
+	// present = already composed, re-crawl wipes = recompose. Capacity
+	// saturation propagates as retryable so a busy cli never silently pins
+	// the thin stub.
+	composed := ComposeResult{}
 	composeSucceeded := false
-	if p.composer != nil && p.guideCategory != "" && !hasCompositionMarker(ext) {
-		body, enriched, composeErr := p.composeGuide(ctx, source, record, ext)
+	composeAttempted := false
+
+	var composeFailure error
+
+	if p.composer != nil && !hasCompositionMarker(ext) {
+		composeAttempted = true
+
+		composedResult, enriched, composeErr := p.composeGuide(ctx, source, record, ext)
 		if composeErr != nil {
 			if errors.Is(composeErr, ai.ErrCliBusy) {
 				return PromoteResult{}, fmt.Errorf("promoter: composition capacity: %w", composeErr)
 			}
-			slog.Warn("promoter: guide composition failed — falling back to deterministic body",
+
+			composeFailure = composeErr
+			slog.Warn("promoter: guide composition failed — published bodies are preserved; new published projections wait for retry",
 				"entity_type", record.EntityType, "record", recordID, "error", composeErr)
 		} else {
-			composedBody = body
+			composed = composedResult
 			ext = enriched
 			composeSucceeded = true
 		}
+	}
+
+	// A new guide-content projection is born published by contract. If the
+	// composing turn was required but failed, there is no honest public body
+	// to publish; fail the promotion so Asynq retries instead of silently
+	// shipping the thin deterministic substitution body. Existing published
+	// rows take the update path below, where their prose is preserved while
+	// structured fields can still refresh.
+	_, humanApproved := reviewerctx.ReviewerFromContext(ctx)
+	if composeAttempted && composed.Body == "" && !record.PromotedRecordID.Valid && !humanApproved {
+		return PromoteResult{}, fmt.Errorf("promoter: guide composition unavailable for new published projection: %w", composeFailure)
 	}
 
 	// For guide content types, the promoted_record_id on the intel_record
@@ -244,9 +264,9 @@ func (p *GuideContentPromoter) Promote(ctx context.Context, recordID uuid.UUID) 
 	// update; otherwise it's a create.
 	var result PromoteResult
 	if record.PromotedRecordID.Valid {
-		result, err = p.guideUpdatePath(ctx, record, source, ext, composedBody)
+		result, err = p.guideUpdatePath(ctx, record, source, ext, composed)
 	} else {
-		result, err = p.guideCreatePath(ctx, record, source, ext, composedBody)
+		result, err = p.guideCreatePath(ctx, record, source, ext, composed)
 	}
 
 	// The write-back lands only after the projection commits. Prose-path
@@ -271,22 +291,25 @@ func (p *GuideContentPromoter) Promote(ctx context.Context, recordID uuid.UUID) 
 // composeGuide runs the guide-mode composition turn and merges the result
 // into a copy of the extraction — supplement and facts fill-empty, marker
 // stamped — returning the composed prose body alongside.
-func (p *GuideContentPromoter) composeGuide(ctx context.Context, source gen.IntelSource, record gen.IntelRecord, ext extractor.Extraction) (string, extractor.Extraction, error) {
+func (p *GuideContentPromoter) composeGuide(ctx context.Context, source gen.IntelSource, record gen.IntelRecord, ext extractor.Extraction) (ComposeResult, extractor.Extraction, error) {
 	schema, ok := schemas.ForEntityType(record.EntityType)
 	if !ok {
-		return "", nil, fmt.Errorf("composer: no schema registered for entity type %q", record.EntityType)
+		return ComposeResult{}, nil, fmt.Errorf("composer: no schema registered for entity type %q", record.EntityType)
 	}
 
 	composed, err := p.composer.Compose(ctx, ComposeInput{
-		EntityType: record.EntityType,
-		Title:      guideTitle(ext, source),
-		Extraction: ext,
-		SourceURL:  source.SourceUrl,
-		SourceName: source.Name,
-		Schema:     schema,
+		EntityType:    record.EntityType,
+		ContentType:   p.contentType,
+		GuideCategory: p.guideCategory,
+		Title:         guideTitle(ext, source),
+		Extraction:    ext,
+		SourceID:      source.ID.String(),
+		SourceURL:     ComposeResearchURL(source.SourceUrl, ext),
+		SourceName:    source.Name,
+		Schema:        schema,
 	})
 	if err != nil {
-		return "", nil, err
+		return ComposeResult{}, nil, err
 	}
 
 	merged := make(extractor.Extraction, len(ext)+len(composed.Supplement)+len(composed.Facts)+1)
@@ -295,14 +318,14 @@ func (p *GuideContentPromoter) composeGuide(ctx context.Context, source gen.Inte
 	}
 	merged = mergeSupplementFillEmpty(merged, composed.Supplement)
 	merged = mergeFactsFillEmpty(merged, composed.Facts)
-	merged[compositionMarkerKey] = compositionMarker("guide", composed.Passages, time.Now())
+	merged[compositionMarkerKey] = compositionMarker(defaultComposeContentType, composed.Passages, time.Now(), composed.Outline)
 
-	return composed.Body, merged, nil
+	return composed, merged, nil
 }
 
-func (p *GuideContentPromoter) guideCreatePath(ctx context.Context, record gen.IntelRecord, source gen.IntelSource, ext extractor.Extraction, composedBody string) (PromoteResult, error) {
+func (p *GuideContentPromoter) guideCreatePath(ctx context.Context, record gen.IntelRecord, source gen.IntelSource, ext extractor.Extraction, composed ComposeResult) (PromoteResult, error) {
 	title := guideTitle(ext, source)
-	contentParams := p.buildCreateContentParams(ctx, record, source, ext, title, composedBody)
+	contentParams := p.buildCreateContentParams(ctx, record, source, ext, title, composed)
 
 	var result PromoteResult
 
@@ -341,10 +364,10 @@ func guideTitle(ext extractor.Extraction, source gen.IntelSource) string {
 // buildCreateContentParams assembles the contents-row insert for a guide
 // promotion — shared by the create path and the update path's
 // recreate-when-missing branch.
-func (p *GuideContentPromoter) buildCreateContentParams(ctx context.Context, record gen.IntelRecord, source gen.IntelSource, ext extractor.Extraction, title, composedBody string) gen.CreateContentParams {
+func (p *GuideContentPromoter) buildCreateContentParams(ctx context.Context, record gen.IntelRecord, source gen.IntelSource, ext extractor.Extraction, title string, composed ComposeResult) gen.CreateContentParams {
 	body := p.bodyFromExtraction(ext, title)
-	if composedBody != "" {
-		body = composedBody
+	if composed.Body != "" {
+		body = composed.Body
 	}
 	hash := content.ComputeContentHash(body)
 	// Prefer the extraction's own article link (news schema carries
@@ -369,7 +392,7 @@ func (p *GuideContentPromoter) buildCreateContentParams(ctx context.Context, rec
 		Title:        title,
 		Slug:         content.Slugify(title),
 		Body:         body,
-		BodyHtml:     p.guideBodyHTML(ext, body, composedBody),
+		BodyHtml:     p.guideBodyHTML(ext, body, composed.Body),
 		ContentHash:  &hash,
 		CanonicalUrl: &canonicalURL,
 		Status:       "published",
@@ -387,6 +410,8 @@ func (p *GuideContentPromoter) buildCreateContentParams(ctx context.Context, rec
 		IntelSourceID:   source.ID,
 		IntelRecordID:   record.ID,
 	}
+	applyComposePresentationCreate(&params, composed)
+
 	// INTEL-026 fix: stamp hitl_reviewed_by when a human approved the record.
 	if reviewerID, ok := reviewerctx.ReviewerFromContext(ctx); ok {
 		params.HitlReviewedBy = reviewerID
@@ -396,11 +421,12 @@ func (p *GuideContentPromoter) buildCreateContentParams(ctx context.Context, rec
 	return params
 }
 
-func (p *GuideContentPromoter) guideUpdatePath(ctx context.Context, record gen.IntelRecord, source gen.IntelSource, ext extractor.Extraction, composedBody string) (PromoteResult, error) {
+//nolint:gocyclo,funlen // update orchestration keeps recreate/lock/preserve/diff transaction branches explicit.
+func (p *GuideContentPromoter) guideUpdatePath(ctx context.Context, record gen.IntelRecord, source gen.IntelSource, ext extractor.Extraction, composed ComposeResult) (PromoteResult, error) {
 	title := guideTitle(ext, source)
 	body := p.bodyFromExtraction(ext, title)
-	if composedBody != "" {
-		body = composedBody
+	if composed.Body != "" {
+		body = composed.Body
 	}
 	hash := content.ComputeContentHash(body)
 	fieldValues := extractedFieldValues(ext)
@@ -416,7 +442,7 @@ func (p *GuideContentPromoter) guideUpdatePath(ctx context.Context, record gen.I
 		if errors.Is(gerr, pgx.ErrNoRows) {
 			// The promoted contents row was deleted — recreate it so the
 			// record still resolves to a live contents row.
-			created, cerr := tx.CreateContent(ctx, p.buildCreateContentParams(ctx, record, source, ext, title, composedBody))
+			created, cerr := tx.CreateContent(ctx, p.buildCreateContentParams(ctx, record, source, ext, title, composed))
 			if cerr != nil {
 				return fmt.Errorf("promoter: recreate guide content: %w", cerr)
 			}
@@ -458,6 +484,16 @@ func (p *GuideContentPromoter) guideUpdatePath(ctx context.Context, record gen.I
 			return nil
 		}
 
+		if p.composer != nil && composed.Body == "" {
+			// The composer, when enabled, is the only machine license to
+			// rewrite prose. A failed recomposition must not overwrite an
+			// existing composed or human-edited public body with the thin
+			// deterministic field list; the missing marker keeps a later
+			// retry eligible while structured field_values still refresh.
+			body = existing.Body
+			hash = content.ComputeContentHash(body)
+		}
+
 		// A re-crawl that yields no evidence-backed fields must not wipe the
 		// existing projection — a sparse page would otherwise blank every
 		// previously-extracted field. Preserve the current projection and
@@ -468,20 +504,30 @@ func (p *GuideContentPromoter) guideUpdatePath(ctx context.Context, record gen.I
 		}
 
 		changes, changed := diffGuideContent(existing, title, body, updateFieldValues, canonicalURL)
+		params := buildContentUpdateParams(existing, title, existing.Slug, body, hash, p.seoMinWords())
+		presentationChanges, presentationChanged := applyComposePresentationUpdate(&params, existing, composed)
+		changes = append(changes, presentationChanges...)
+
+		changed = append(changed, presentationChanged...)
 		if len(changed) == 0 {
 			result = PromoteResult{DomainID: pgToUUID(existing.ID), ContentID: pgToUUID(existing.ID), Action: ActionVerified}
 
 			return nil
 		}
 
-		params := buildContentUpdateParams(existing, title, existing.Slug, body, hash, p.seoMinWords())
-		if p.contentType == content.TypeNews {
+		if p.contentType == content.TypeNews && composed.Body == "" {
+			// The deterministic news projection has its own structured HTML
+			// rendering. A composed body is markdown, though — replacing its
+			// goldmark/FAQ-aware rendering with the deterministic projection
+			// would make the stored body and the public body_html diverge.
 			params.BodyHtml = p.bodyHTMLFromExtraction(ext, body)
 		}
 		params.FieldValues = updateFieldValues
 		params.CanonicalUrl = &canonicalURL
 		params.AiGeneratedAt = pgtype.Timestamptz{Time: p.now(), Valid: true}
-		params.AiModel = p.aiModel
+		if strings.TrimSpace(composed.Model) == "" && blankStringPtr(existing.AiModel) {
+			params.AiModel = p.aiModel
+		}
 
 		updated, uerr := tx.UpdateContent(ctx, params)
 		if uerr != nil {
@@ -659,7 +705,7 @@ func httpURLField(ext extractor.Extraction, key string) string {
 
 func isValidHTTPURL(raw string) bool {
 	u, err := url.Parse(strings.TrimSpace(raw))
-	return err == nil && u.Host != "" && (u.Scheme == "http" || u.Scheme == "https")
+	return err == nil && u.Host != "" && (u.Scheme == schemeHTTP || u.Scheme == schemeHTTPS)
 }
 
 // extractionStrings returns a trimmed string slice for text_array /

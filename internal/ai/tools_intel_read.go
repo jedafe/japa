@@ -30,6 +30,7 @@ import (
 
 	"github.com/jedafe/japa/internal/db/gen"
 	"github.com/jedafe/japa/internal/intelligence/extractor/schemas"
+	"github.com/jedafe/japa/internal/intelligence/extriple"
 )
 
 // intelRecordListCap bounds a single intel.record.list page — the extraction
@@ -372,6 +373,14 @@ func IntelExtractionSchemaGetHandler(deps *ToolDeps) ToolHandler {
 				"shape":      "{field: {value, confidence, evidence}}",
 				"confidence": "number in [0,1]",
 				"evidence":   "non-empty supporting quote or source reference — required for every non-null value (the hallucination guard, enforced)",
+			},
+			"additional_facts_contract": map[string]any{
+				"purpose":      "preserve reader-relevant facts the source states verbatim when the schema has no field for them",
+				"keys":         "snake_case, 3-48 chars, no leading underscore (machine provenance keys are reserved)",
+				"values":       "non-empty scalar or array of non-empty strings; nested objects are rejected",
+				"evidence":     "non-empty verbatim supporting quote required for every fact",
+				"max_facts":    extriple.MaxAdditionalFacts,
+				"fuzzy_fields": "when a schema field's real value cannot fit its strict type, emit the field name with a _text suffix instead of false precision",
 			},
 		}), nil
 	}

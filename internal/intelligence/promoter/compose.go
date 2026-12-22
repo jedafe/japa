@@ -1,51 +1,57 @@
 package promoter
 
-// compose.go — the guide composition engine (operator directive 2026-12-20).
+// compose.go — the high-quality composition engine (spec
+// specs/2026-12-21-intel-high-quality-composition.md).
 //
-// The deterministic stub builders (buildScholarshipBody et al.) concatenate
-// extraction fields into a labeled list — honest but thin: landing-page
-// extraction can only evidence what one captured page states verbatim, and
-// the detail of an offer (deadline, application steps, benefit breakdown)
-// almost always lives one click deeper than the landing page the crawler
-// captured. The result read like a substitution-line, not a guide.
+// The deterministic extraction-body builders concatenate fields into a
+// labeled list — honest but thin. The composer replaces that machine shape
+// with one bounded content_generation turn over a platform-fetched source
+// corpus. The turn first plans an article-specific outline, then writes the
+// reader-facing markdown article, then returns supplementary extraction
+// triples in a machine-consumable structured-fields section.
 //
-// The composer replaces the stub with one agentic content_generation turn
-// per promotion. The turn receives the extraction and the source URL, is
-// explicitly instructed to fetch the official pages (the landing page plus
-// its eligibility/how-to-apply/timeline detail pages), and writes a
-// comprehensive reader-facing guide — what the offer is, what it covers,
-// who is eligible, how to apply step by step, key dates, official links.
-// Editorial truthfulness is enforced in the contract: every claim must be
-// grounded in pages the agent actually fetched, never training memory.
+// Research and publish-safety are deterministic: the platform fetches and
+// bounds the source passages, validates internal/external link targets,
+// strips unvalidated or rights-unsafe embeds, imports licensed imagery, and
+// derives SEO metadata after the turn. Persona voice and humanization are
+// system context; they never become visible machine attribution in prose.
 //
-// The same turn also returns supplementary structured fields — schema
-// fields the landing-page extraction had to null but the detail pages
-// evidence — as extraction triples after a delimiter. The merge is
-// fill-empty-only into the extraction before params build, so structured
-// columns complete without any new plumbing, and editorial overrides keep
-// primacy (they replace values upstream of the merge).
-//
-// Failure posture: composition is strictly additive. Any failure — provider
-// down, parse failure, empty output — degrades to the deterministic stub,
-// never blocks promotion.
+// Failure posture is quality-preserving. New born-public projections do not
+// silently ship the thin deterministic body when composition was required
+// but failed; existing published prose is preserved while structured fields
+// may still refresh, and capacity pressure remains retryable. Provider or
+// inventory degradation removes only that enrichment — it never invents
+// links, images, or facts to satisfy the presentation contract.
 
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
+	"sort"
+	"strconv"
 	"strings"
 	"time"
+
+	"github.com/jackc/pgx/v5/pgtype"
 
 	"github.com/jedafe/japa/internal/ai"
 	"github.com/jedafe/japa/internal/intelligence/extractor"
 	"github.com/jedafe/japa/internal/intelligence/extractor/schemas"
 	"github.com/jedafe/japa/internal/intelligence/extriple"
+	"github.com/jedafe/japa/internal/seoderive"
 )
 
-// supplementDelimiter separates the guide body from the structured-field
-// JSON in the turn's output. Chosen to be collision-free in prose.
-const supplementDelimiter = "---STRUCTURED-FIELDS---"
+// outlineDelimiter and guideDelimiter frame the planning artifact and the
+// reader-facing article. supplementDelimiter separates both from the
+// structured-field JSON. Chosen to be collision-free in prose.
+const (
+	outlineDelimiter          = "---OUTLINE---"
+	guideDelimiter            = "---GUIDE---"
+	supplementDelimiter       = "---STRUCTURED-FIELDS---"
+	defaultComposeContentType = "guide"
+)
 
 // ComposerGateway is the AI gateway subset the composer dispatches through.
 // The concrete metered gateway in server wiring satisfies it; tests fake it.
@@ -55,20 +61,130 @@ type ComposerGateway interface {
 
 // GuideComposer composes comprehensive guide bodies for intel projections.
 type GuideComposer struct {
-	gateway   ComposerGateway
-	model     string
-	maxTokens int
-	timeout   time.Duration
-	now       func() time.Time
-	contexts  *composeContextBuilder // platform-side research; nil in unit tests
+	gateway          ComposerGateway
+	model            string
+	maxTokens        int
+	timeout          time.Duration
+	now              func() time.Time
+	contexts         *composeContextBuilder // platform-side research; nil in unit tests
+	links            ComposeInternalLinkProvider
+	images           ComposeImageProvider
+	voiceResolver    ComposeVoiceResolver
+	humanizeResolver ComposeHumanizeResolver
+	minWordsResolver ComposeMinWordsResolver
+	webSearch        ComposeWebSearcher
 }
 
 // GuideComposerOption configures a GuideComposer.
 type GuideComposerOption func(*GuideComposer)
 
+// ComposeMinWordsResolver resolves the live §43 SEO substance floor for the
+// content type being written. Keeping this as a resolver (rather than a
+// constructor snapshot) lets system_settings changes apply to the next turn.
+type ComposeMinWordsResolver func(ctx context.Context, contentType string) int
+
 // WithComposerModel pins the generation model (empty = provider default).
 func WithComposerModel(model string) GuideComposerOption {
 	return func(c *GuideComposer) { c.model = model }
+}
+
+// InternalLink is one validated canonical platform URL offered to the
+// writing turn. The provider owns relevance selection; the composer owns
+// validation and repair.
+type InternalLink struct {
+	Title       string
+	URL         string
+	ContentType string
+	Excerpt     string
+}
+
+// InternalLinkRequest is the relevance query the composer sends to the
+// server-side internal-link inventory provider.
+type InternalLinkRequest struct {
+	EntityType    string
+	ContentType   string
+	GuideCategory string
+	Title         string
+	Keywords      []string
+	ExcludeSlug   string
+	Limit         int
+}
+
+// ComposeInternalLinkProvider supplies relevant published-content link
+// candidates. Errors degrade to no internal-link enrichment.
+type ComposeInternalLinkProvider interface {
+	InternalLinks(ctx context.Context, req InternalLinkRequest) ([]InternalLink, error)
+}
+
+// ComposeImage is one licensed media asset imported into platform storage.
+type ComposeImage struct {
+	MediaID         pgtype.UUID
+	URL             string
+	Alt             string
+	Photographer    string
+	PhotographerURL string
+	Provider        string
+	ProviderURL     string
+}
+
+// ComposeImageRequest asks for feature/inline imagery for one article.
+type ComposeImageRequest struct {
+	Query      string
+	EntityType string
+	Title      string
+	Count      int
+}
+
+// ComposeImageProvider searches/imports licensed imagery. Errors degrade to
+// no image enrichment and never fail composition.
+type ComposeImageProvider interface {
+	ComposeImages(ctx context.Context, req ComposeImageRequest) ([]ComposeImage, error)
+}
+
+// ComposeVoiceResolver resolves the persona voice prompt for a source. The
+// empty string means no persona voice is configured.
+type ComposeVoiceResolver func(ctx context.Context, sourceID string) (string, error)
+
+// ComposeHumanizeResolver reads the hot humanization settings at turn time.
+type ComposeHumanizeResolver func(ctx context.Context) (bool, ai.HumanizeLevel)
+
+// ComposeWebSearcher runs the platform's configured external web search for
+// freeform topic research. It returns provider-ranked candidates; the
+// composer still fetches pages itself before using them as passages or links.
+type ComposeWebSearcher func(ctx context.Context, query string, limit int) ([]ai.WebSearchResult, error)
+
+// WithComposerInternalLinkProvider wires the canonical internal-link inventory.
+func WithComposerInternalLinkProvider(provider ComposeInternalLinkProvider) GuideComposerOption {
+	return func(c *GuideComposer) { c.links = provider }
+}
+
+// WithComposerImageProvider wires licensed-image search/import.
+func WithComposerImageProvider(provider ComposeImageProvider) GuideComposerOption {
+	return func(c *GuideComposer) { c.images = provider }
+}
+
+// WithComposerVoiceResolver wires source/default persona voice resolution.
+func WithComposerVoiceResolver(resolver ComposeVoiceResolver) GuideComposerOption {
+	return func(c *GuideComposer) { c.voiceResolver = resolver }
+}
+
+// WithComposerHumanizeResolver wires hot ai.humanize.* settings resolution.
+func WithComposerHumanizeResolver(resolver ComposeHumanizeResolver) GuideComposerOption {
+	return func(c *GuideComposer) { c.humanizeResolver = resolver }
+}
+
+// WithComposerWebSearcher wires freeform-topic external research. Source-
+// grounded intel composition never uses it: the official source corpus remains
+// the only factual base for those articles.
+func WithComposerWebSearcher(searcher ComposeWebSearcher) GuideComposerOption {
+	return func(c *GuideComposer) { c.webSearch = searcher }
+}
+
+// WithComposerMinWordsResolver wires the live §43 SEO word-count gates into
+// composition validation. The server resolves these from system_settings;
+// tests and small callers get the spec defaults when the option is absent.
+func WithComposerMinWordsResolver(resolver ComposeMinWordsResolver) GuideComposerOption {
+	return func(c *GuideComposer) { c.minWordsResolver = resolver }
 }
 
 // NewGuideComposer builds the composer. timeout bounds the cli turn; the
@@ -87,19 +203,31 @@ func NewGuideComposer(gateway ComposerGateway, timeout time.Duration, opts ...Gu
 	return c
 }
 
-// ComposeInput is everything the turn grounds itself in.
+// ComposeInput is everything the turn grounds itself in. Source-grounded
+// intel composition supplies Extraction/Schema/SourceURL; freeform Studio
+// composition supplies TopicPrompt and may leave those empty.
 type ComposeInput struct {
-	EntityType string
-	Title      string
-	Extraction extractor.Extraction
-	SourceURL  string
-	SourceName string
-	Schema     schemas.EntitySchema
+	EntityType            string
+	ContentType           string
+	GuideCategory         string
+	Title                 string
+	TopicPrompt           string
+	Extraction            extractor.Extraction
+	SourceID              string
+	SourceURL             string
+	SourceName            string
+	Schema                schemas.EntitySchema
+	PersonaVoice          string
+	Model                 string
+	ExcludeSlug           string
+	AllowGeneralKnowledge bool
 }
 
-// ComposeResult is the composed body plus the supplementary extraction.
+// ComposeResult is the composed article plus the supplementary extraction
+// and the publish metadata the composition pipeline can fill safely.
 type ComposeResult struct {
 	Body       string
+	Outline    string
 	Supplement extractor.Extraction
 	// Facts carries evidenced non-schema keys — reader-relevant facts the
 	// entity schema does not declare (the exhaustive-structured-data
@@ -110,7 +238,12 @@ type ComposeResult struct {
 	// Passages counts the source-corpus passages the turn read — provenance
 	// for the composition marker, so operators can distinguish thin-corpus
 	// compositions (spider-thin sites, JS shells) from rich ones.
-	Passages int
+	Passages        int
+	Model           string
+	MetaTitle       string
+	MetaDescription string
+	Images          []ComposeImage
+	FeaturedImageID pgtype.UUID
 }
 
 // Compose runs one generation turn and parses its output. Errors are
@@ -122,12 +255,22 @@ func (c *GuideComposer) Compose(ctx context.Context, in ComposeInput) (ComposeRe
 		return ComposeResult{}, fmt.Errorf("composer: gateway not wired")
 	}
 
-	var passages []composePassage
+	var bundle composeContextBundle
 	if c.contexts != nil {
-		passages = c.contexts.build(ctx, in.SourceURL, in.Title)
+		switch {
+		case in.SourceURL != "":
+			bundle = c.contexts.buildBundle(ctx, in.SourceURL, in.Title)
+		case in.AllowGeneralKnowledge && c.webSearch != nil:
+			bundle = c.buildTopicResearchBundle(ctx, in)
+		}
 	}
 
-	prompt := buildComposePrompt(in, passages)
+	internalLinks := c.resolveInternalLinks(ctx, in)
+	externalLinks := composeEvidenceLinkCandidates(in, bundle)
+	voice := c.resolvePersonaVoice(ctx, in)
+	systemPrompt := c.composeSystemPrompt(ctx, voice)
+	minWords := c.composeMinWords(ctx, in)
+	prompt := buildComposePrompt(in, bundle.Passages, internalLinks, externalLinks, minWords)
 
 	timeout := c.timeout
 	if timeout <= 0 {
@@ -136,9 +279,19 @@ func (c *GuideComposer) Compose(ctx context.Context, in ComposeInput) (ComposeRe
 	callCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
+	model := c.model
+	if in.Model != "" {
+		model = in.Model
+	}
+
+	messages := []ai.ChatMessage{{Role: "user", Content: prompt}}
+	if systemPrompt != "" {
+		messages = append([]ai.ChatMessage{{Role: "system", Content: systemPrompt}}, messages...)
+	}
+
 	resp, err := c.gateway.ChatWithTools(callCtx, "content_generation", ai.ChatWithToolsRequest{
-		Messages:  []ai.ChatMessage{{Role: "user", Content: prompt}},
-		Model:     c.model,
+		Messages:  messages,
+		Model:     model,
 		MaxTokens: c.maxTokens,
 		// Composition is pipeline background work — same one-shot posture
 		// as extraction: no continuity, never the last interactive slot.
@@ -154,11 +307,132 @@ func (c *GuideComposer) Compose(ctx context.Context, in ComposeInput) (ComposeRe
 	}
 
 	result, parseErr := parseComposeOutput(text, in.Schema)
-	if parseErr == nil {
-		result.Passages = len(passages)
+	if parseErr == nil && composeWordCount(result.Body) <= minWords {
+		parseErr = fmt.Errorf("composer: generation below seo substance floor: %d words, need more than %d", composeWordCount(result.Body), minWords)
 	}
 
-	return result, parseErr
+	if parseErr != nil {
+		return ComposeResult{}, parseErr
+	}
+
+	result.Passages = len(bundle.Passages)
+
+	result.Model = strings.TrimSpace(resp.Model)
+	if result.Model == "" {
+		result.Model = strings.TrimSpace(model)
+	}
+
+	result = c.finishComposition(callCtx, in, result, internalLinks, externalLinks)
+
+	return result, nil
+}
+
+// buildTopicResearchBundle performs bounded external research for freeform
+// Studio topics. The search provider only discovers candidates; pages must be
+// fetched by the platform before they become passages or citation targets.
+func (c *GuideComposer) buildTopicResearchBundle(ctx context.Context, in ComposeInput) composeContextBundle {
+	query := strings.TrimSpace(in.TopicPrompt)
+	if query == "" {
+		query = strings.TrimSpace(in.Title)
+	}
+
+	if query == "" {
+		return composeContextBundle{}
+	}
+
+	results, err := c.webSearch(ctx, query, 6)
+	if err != nil {
+		slog.Warn("composer: freeform topic search failed — continuing without external research", "topic", query, "error", err)
+		return composeContextBundle{}
+	}
+
+	return c.contexts.buildTopicBundle(ctx, results)
+}
+
+// composeMinWords resolves the minimum acceptable plain-prose length for
+// this composition. The floor is inclusive in §43 (exactly minWords indexes),
+// while the composition validator requires strictly more than it — the user
+// contract is "more than the minimum", not "just enough to index".
+func (c *GuideComposer) composeMinWords(ctx context.Context, in ComposeInput) int {
+	contentType := in.ContentType
+	if contentType == "" {
+		contentType = defaultComposeContentType
+	}
+
+	if c.minWordsResolver != nil {
+		if v := c.minWordsResolver(ctx, contentType); v > 0 {
+			return v
+		}
+	}
+
+	static := func(_ string, def int) int { return def }
+
+	return seoderive.MinWordsForType(static, contentType)
+}
+
+// resolveInternalLinks asks the server-side inventory for candidates. Provider
+// failure is deliberately non-fatal: missing internal links are a quality
+// degradation, not a reason to lose an otherwise truthful composition.
+func (c *GuideComposer) resolveInternalLinks(ctx context.Context, in ComposeInput) []InternalLink {
+	if c.links == nil {
+		return nil
+	}
+
+	links, err := c.links.InternalLinks(ctx, InternalLinkRequest{
+		EntityType:    in.EntityType,
+		ContentType:   in.ContentType,
+		GuideCategory: in.GuideCategory,
+		Title:         in.Title,
+		Keywords:      composeLinkKeywords(in),
+		ExcludeSlug:   in.ExcludeSlug,
+		Limit:         8,
+	})
+	if err != nil {
+		slog.Warn("composer: internal-link inventory failed — continuing without enrichment", "entity_type", in.EntityType, "error", err)
+		return nil
+	}
+
+	return links
+}
+
+// resolvePersonaVoice prefers the caller-supplied voice (Studio has already
+// resolved job overrides), then the source/default intel persona resolver.
+func (c *GuideComposer) resolvePersonaVoice(ctx context.Context, in ComposeInput) string {
+	if strings.TrimSpace(in.PersonaVoice) != "" {
+		return strings.TrimSpace(in.PersonaVoice)
+	}
+
+	if c.voiceResolver == nil {
+		return ""
+	}
+
+	voice, err := c.voiceResolver(ctx, in.SourceID)
+	if err != nil {
+		slog.Warn("composer: persona voice resolution failed — using neutral editorial voice", "source_id", in.SourceID, "error", err)
+		return ""
+	}
+
+	return strings.TrimSpace(voice)
+}
+
+// composeSystemPrompt carries persona voice and natural-writing pressure as
+// system context so the user prompt can remain the factual/output contract.
+func (c *GuideComposer) composeSystemPrompt(ctx context.Context, voice string) string {
+	base := `You are a senior relocation editor writing for JapaConnect readers who are making high-stakes study, work, visa, and settlement decisions. Write with the judgment of an experienced human editor: concrete, precise, warm but not chatty, varied in sentence length, and allergic to filler. Never mention machine authorship, model names, prompts, or generation mechanics.`
+	if voice != "" {
+		base += "\n\nPersona voice — adopt this voice consistently while preserving factual precision:\n" + voice
+	}
+
+	level := ai.HumanizeOff
+
+	if c.humanizeResolver != nil {
+		enabled, configured := c.humanizeResolver(ctx)
+		if enabled {
+			level = configured
+		}
+	}
+
+	return ai.ApplyHumanization(base, level)
 }
 
 // ComposeEnrich runs the structured-enrichment variant for entities whose
@@ -295,23 +569,44 @@ Output ONLY the JSON object — no fencing, no explanation, nothing else.
 	return b.String()
 }
 
-// parseComposeOutput splits the delimiter contract and validates the
-// supplement against the schema. The body must be substantive — a turn
-// that echoes back a stub-length answer has not composed anything worth
-// replacing the deterministic builder's output with.
+// parseComposeOutput splits the outline/guide/structured contract and
+// validates the supplement against the schema. The body must be substantive —
+// a turn that echoes back a stub-length answer has not composed anything
+// worth replacing the deterministic builder's output with. Legacy responses
+// without outline delimiters remain parseable for backward compatibility with
+// in-flight/test output, but new prompts always require the full contract.
 func parseComposeOutput(text string, schema schemas.EntitySchema) (ComposeResult, error) {
-	body := text
+	working := strings.TrimSpace(text)
+	outline := ""
+	body := working
+
+	if outlineIdx := strings.Index(working, outlineDelimiter); outlineIdx >= 0 {
+		guideIdx := strings.Index(working[outlineIdx+len(outlineDelimiter):], guideDelimiter)
+		if guideIdx < 0 {
+			return ComposeResult{}, fmt.Errorf("composer: output carries %s without %s", outlineDelimiter, guideDelimiter)
+		}
+
+		outlineStart := outlineIdx + len(outlineDelimiter)
+		guideAbs := outlineStart + guideIdx
+		outline = strings.TrimSpace(working[outlineStart:guideAbs])
+		body = strings.TrimSpace(working[guideAbs+len(guideDelimiter):])
+
+		if outline == "" {
+			return ComposeResult{}, errors.New("composer: outline section is empty")
+		}
+	}
+
 	var supplementRaw string
-	if idx := strings.Index(text, supplementDelimiter); idx >= 0 {
-		body = strings.TrimSpace(text[:idx])
-		supplementRaw = strings.TrimSpace(text[idx+len(supplementDelimiter):])
+	if idx := strings.Index(body, supplementDelimiter); idx >= 0 {
+		supplementRaw = strings.TrimSpace(body[idx+len(supplementDelimiter):])
+		body = strings.TrimSpace(body[:idx])
 	}
 
 	if len([]rune(body)) < 600 {
 		return ComposeResult{}, fmt.Errorf("composer: body too thin (%d runes) — refusing to replace the stub", len([]rune(body)))
 	}
 
-	result := ComposeResult{Body: body, Supplement: extractor.Extraction{}}
+	result := ComposeResult{Body: body, Outline: outline, Supplement: extractor.Extraction{}, Facts: extractor.Extraction{}}
 
 	if supplementRaw == "" {
 		return result, nil
@@ -330,7 +625,6 @@ func parseComposeOutput(text string, schema schemas.EntitySchema) (ComposeResult
 		return result, nil
 	}
 
-	result.Facts = extractor.Extraction{}
 	routeStructuredFields(parsed, schema, result.Supplement, result.Facts)
 
 	return result, nil
@@ -345,12 +639,34 @@ func routeStructuredFields(parsed map[string]extriple.Triple, schema schemas.Ent
 		schemaFields[f.Name] = f
 	}
 
+	names := make([]string, 0, len(parsed))
+	for name := range parsed {
+		names = append(names, name)
+	}
+
+	sort.Strings(names)
+
 	factCount := 0
-	for name, triple := range parsed {
-		if triple.Value == nil || triple.Evidence == nil || *triple.Evidence == "" {
-			continue // same evidence discipline as extraction
+
+	for _, name := range names {
+		triple := parsed[name]
+		if triple.Value == nil || triple.Evidence == nil || strings.TrimSpace(*triple.Evidence) == "" ||
+			triple.Confidence < 0 || triple.Confidence > 1 {
+			continue // same evidence/confidence discipline as extraction
 		}
-		if _, ok := schemaFields[name]; ok {
+
+		if spec, ok := schemaFields[name]; ok {
+			// Composition output enters the extraction payload after first-pass
+			// validation, so it must pass the same canonical type gate here.
+			// A fuzzy value belongs in the `_text` additional-facts channel;
+			// writing an uncoercible value into a typed column would poison the
+			// projection even though the turn supplied evidence.
+			coerced, coerceErr := extriple.CoerceType(triple.Value, spec)
+			if coerceErr != nil {
+				continue
+			}
+
+			triple.Value = coerced
 			supplement[name] = triple
 			continue
 		}
@@ -358,11 +674,12 @@ func routeStructuredFields(parsed map[string]extriple.Triple, schema schemas.Ent
 		// Shape-validated and count-bounded so a malformed turn cannot smear
 		// garbage into the extraction payload; the marker key itself is
 		// reserved so a turn can never mint its own composed provenance.
-		if name == compositionMarkerKey || !validFactKey(name) || !validFactValue(triple.Value) {
+		if err := extriple.ValidateAdditionalFactShape(name, triple); err != nil {
 			continue
 		}
-		if factCount >= maxComposeFacts {
-			break
+
+		if factCount >= extriple.MaxAdditionalFacts {
+			continue
 		}
 		facts[name] = triple
 		factCount++
@@ -375,51 +692,6 @@ func routeStructuredFields(parsed map[string]extriple.Triple, schema schemas.Ent
 // trigger. Triple-shaped so parseExtraction round-trips it cleanly.
 const compositionMarkerKey = "_compose"
 
-// maxComposeFacts bounds the additional-facts channel per composition.
-const maxComposeFacts = 30
-
-// validFactKey accepts snake_case field names — the same shape schema fields
-// use — so facts stay machine-consumable downstream.
-func validFactKey(name string) bool {
-	if len(name) < 3 || len(name) > 48 {
-		return false
-	}
-	for i, r := range name {
-		switch {
-		case r >= 'a' && r <= 'z':
-		case r >= '0' && r <= '9' && i > 0:
-		case r == '_' && i > 0:
-		default:
-			return false
-		}
-	}
-	return true
-}
-
-// validFactValue bounds fact values to plain data a reader benefits from:
-// scalars or string arrays. Objects are rejected — structured sub-shapes
-// belong in schema fields, not the exhaustiveness channel.
-func validFactValue(v any) bool {
-	switch t := v.(type) {
-	case string:
-		return len(t) > 0 && len(t) < 2000
-	case float64, bool:
-		return true
-	case []any:
-		if len(t) == 0 || len(t) > 40 {
-			return false
-		}
-		for _, e := range t {
-			s, ok := e.(string)
-			if !ok || s == "" {
-				return false
-			}
-		}
-		return true
-	}
-	return false
-}
-
 // hasCompositionMarker reports whether the extraction payload already
 // carries composition provenance.
 func hasCompositionMarker(ext extractor.Extraction) bool {
@@ -428,14 +700,21 @@ func hasCompositionMarker(ext extractor.Extraction) bool {
 }
 
 // compositionMarker builds the provenance triple stamped into write-backs.
-func compositionMarker(mode string, passages int, now time.Time) extractor.FieldExtraction {
+// Guide-mode markers retain the planning outline so operators can audit why
+// the article took its shape without publishing the artifact in the body.
+func compositionMarker(mode string, passages int, now time.Time, outline ...string) extractor.FieldExtraction {
 	evidence := "machine composition provenance"
+
+	value := map[string]any{
+		"at":       now.UTC().Format(time.RFC3339),
+		"mode":     mode,
+		"passages": passages,
+	}
+	if len(outline) > 0 && strings.TrimSpace(outline[0]) != "" {
+		value["outline"] = strings.TrimSpace(outline[0])
+	}
 	return extractor.FieldExtraction{
-		Value: map[string]any{
-			"at":       now.UTC().Format(time.RFC3339),
-			"mode":     mode,
-			"passages": passages,
-		},
+		Value:      value,
 		Confidence: 1,
 		Evidence:   &evidence,
 	}
@@ -443,7 +722,7 @@ func compositionMarker(mode string, passages int, now time.Time) extractor.Field
 
 // mergeFactsFillEmpty adopts additional facts the extraction lacks — same
 // fill-empty discipline as the supplement merge.
-func mergeFactsFillEmpty(ext extractor.Extraction, facts extractor.Extraction) extractor.Extraction {
+func mergeFactsFillEmpty(ext, facts extractor.Extraction) extractor.Extraction {
 	return mergeSupplementFillEmpty(ext, facts)
 }
 
@@ -451,7 +730,7 @@ func mergeFactsFillEmpty(ext extractor.Extraction, facts extractor.Extraction) e
 // A field is "lacking" when absent or null-valued — matching the honest-null
 // shape extraction produces for unevidenced fields. Extraction values always
 // win: they carry first-pass verified evidence.
-func mergeSupplementFillEmpty(ext extractor.Extraction, supplement extractor.Extraction) extractor.Extraction {
+func mergeSupplementFillEmpty(ext, supplement extractor.Extraction) extractor.Extraction {
 	if len(supplement) == 0 {
 		return ext
 	}
@@ -467,80 +746,190 @@ func mergeSupplementFillEmpty(ext extractor.Extraction, supplement extractor.Ext
 	return ext
 }
 
-// buildComposePrompt assembles the synthesis-only generation contract. The
+// buildComposePrompt assembles the outline-first synthesis contract. The
 // source material is inlined as numbered passages — the agent writes from
-// them alone, which is what makes the turn fast, bounded, and truthful.
-func buildComposePrompt(in ComposeInput, passages []composePassage) string {
+// them alone for source-grounded work, which is what makes the turn fast,
+// bounded, and truthful.
+//
+//nolint:gocyclo,funlen // prompt assembly is a linear output-contract template with independent optional sections.
+func buildComposePrompt(in ComposeInput, passages []composePassage, internalLinks []InternalLink, externalLinks []externalLinkCandidate, minWords int) string {
 	var b strings.Builder
 
 	extractedLines := renderExtractionForPrompt(in.Extraction)
 	schemaFields := renderSchemaFieldList(in.Schema)
 	today := time.Now().UTC().Format("2006-01-02")
 
-	b.WriteString("You are writing a comprehensive reader-facing guide for JapaConnect, ")
+	subject := in.Title
+	if subject == "" {
+		subject = in.TopicPrompt
+	}
+
+	contentType := in.ContentType
+	if contentType == "" {
+		contentType = defaultComposeContentType
+	}
+
+	b.WriteString("You are writing a high-quality reader-facing article for JapaConnect, ")
 	b.WriteString("a platform serving people planning to relocate abroad (students, workers, families).\n\n")
 
-	fmt.Fprintf(&b, "ENTITY TYPE: %s\nTITLE: %s\nOFFICIAL SOURCE URL: %s\nTODAY'S DATE: %s\n\n", in.EntityType, in.Title, in.SourceURL, today)
+	sourceLabel := "OFFICIAL SOURCE URL"
+	if in.SourceURL == "" {
+		sourceLabel = "CANONICAL SOURCE URL (none — freeform topic)"
+	}
 
-	b.WriteString("ALREADY-EXTRACTED STRUCTURED DATA (machine extraction from the source):\n")
-	b.WriteString(extractedLines)
-	b.WriteString("\n\n")
+	fmt.Fprintf(&b, "ENTITY TYPE: %s\nCONTENT TYPE: %s\nTITLE/TOPIC: %s\n%s: %s\nTODAY'S DATE: %s\n\n", in.EntityType, contentType, subject, sourceLabel, in.SourceURL, today)
+
+	if in.GuideCategory != "" {
+		fmt.Fprintf(&b, "GUIDE CATEGORY: %s\n\n", in.GuideCategory)
+	}
+
+	if in.TopicPrompt != "" && in.TopicPrompt != in.Title {
+		fmt.Fprintf(&b, "EDITORIAL BRIEF: %s\n\n", in.TopicPrompt)
+	}
+
+	if len(in.Extraction) > 0 {
+		b.WriteString("ALREADY-EXTRACTED STRUCTURED DATA (machine extraction from the source):\n")
+		b.WriteString(extractedLines)
+		b.WriteString("\n\n")
+	}
 
 	if len(passages) > 0 {
-		b.WriteString("SOURCE MATERIAL — the authoritative corpus for this guide, fetched by the\n")
-		b.WriteString("platform from the official site and its detail pages. Every factual claim\n")
-		b.WriteString("you write must come from these passages or the extracted data above.\n\n")
+		if in.SourceURL != "" {
+			b.WriteString("SOURCE MATERIAL — the authoritative corpus for this article, fetched by the\n")
+			b.WriteString("platform from the official site and its detail pages. Every source-grounded\n")
+			b.WriteString("factual claim you write must come from these passages or the extracted data above.\n\n")
+		} else {
+			b.WriteString("EXTERNAL RESEARCH — relevant pages discovered and fetched by the platform for\n")
+			b.WriteString("this freeform topic. Treat them as the evidence base for time-sensitive or\n")
+			b.WriteString("high-stakes facts; use stable general knowledge only for orientation.\n\n")
+		}
 		for i, p := range passages {
 			fmt.Fprintf(&b, "=== PASSAGE %d — %s ===\n%s\n\n", i+1, p.URL, p.Text)
 		}
+	} else if len(in.Extraction) > 0 {
+		b.WriteString("SOURCE MATERIAL: no additional pages could be fetched. Write only what the\n")
+		b.WriteString("extracted data above supports — a shorter article is correct here; never pad\n")
+		b.WriteString("with general knowledge about similar programs.\n\n")
 	} else {
-		b.WriteString("SOURCE MATERIAL: none could be fetched. Write only what the extracted\n")
-		b.WriteString("data above supports — a shorter guide is correct here; never pad with\n")
-		b.WriteString("general knowledge about similar programs.\n\n")
+		b.WriteString("SOURCE MATERIAL: no source corpus was supplied. Use the editorial brief as\n")
+		b.WriteString("the assignment scope. Do not invent statistics, dates, quotes, or URLs.\n\n")
 	}
 
-	b.WriteString(`YOUR TASK — two deliverables, in order:
+	if len(internalLinks) > 0 {
+		b.WriteString("INTERNAL LINK INVENTORY — canonical published JapaConnect pages. Use at\n")
+		b.WriteString("least two naturally in the article when two or more are listed. Use these\n")
+		b.WriteString("URLs exactly; never invent another internal slug:\n")
 
-DELIVERABLE 1: a comprehensive guide in clean markdown. The reader must finish it
-fully understanding what this offer is and exactly how to get it. Required shape:
+		for _, link := range internalLinks {
+			fmt.Fprintf(&b, "- [%s](%s)", link.Title, link.URL)
 
-1. A short "Key facts" summary box (markdown table) near the top: deadline,
-   funding level, duration, eligibility-in-brief, application link.
-2. **Overview** — what the offer is, who runs it, what makes it significant.
-   Concrete facts, not marketing copy.
-3. **What it covers** — the full benefit breakdown stated in the material:
-   tuition, stipend amounts, living allowance, travel, insurance, duration,
-   number of awards — with figures wherever the material states them.
-4. **Eligibility** — the complete requirements list: citizenship/residency,
-   degree, work experience, age limits, language requirements, academic
-   thresholds — everything the material states, not a sample.
-5. **How to apply — step by step** — the application process as a numbered
-   sequence exactly as the material describes it: accounts, documents, forms,
-   essays, references, interviews, selection stages, timeline to decision.
-6. **Key dates and deadlines** — application windows, deadlines, decision
-   dates, always with the year. Note "as of ` + today + `" for time-sensitive facts.
-7. **Official links** — where to apply and verify, as markdown links, using
-   the passage URLs and any application URL the material states.
+			if link.Excerpt != "" {
+				fmt.Fprintf(&b, " — %s", truncateAtWord(link.Excerpt, 120))
+			}
 
-WRITING DISCIPLINE — absolute rules:
-- Write ONLY from the source material and extracted data above. Do not use
-  your web tools, do not research the wider web, do not recall similar
-  programs from memory — rules, amounts, and deadlines differ and memory
-  fabricates. The material above is the corpus; nothing else exists.
-- If a fact a reader needs is not in the material, say so plainly in one
-  short line ("the official pages do not state X in the material captured —
-  verify at the source link below") rather than omitting the section or
-  inventing the fact. Never fabricate figures, dates, quotes, or URLs.
-- Do not copy text wholesale — synthesize. Write for a reader comparing
-  their options: precise, concrete, complete. 800-1500 words when the
-  material is rich; shorter only when the material is genuinely thin.
-- Never mention that you are an AI or that this text was machine-generated.
-- Use ## section headings, bullet lists for requirements, a numbered list
-  for application steps.
+			b.WriteString("\n")
+		}
 
-DELIVERABLE 2: after the guide, output exactly one line containing only
-` + supplementDelimiter + `
-then a single JSON object mapping field names to extraction triples
+		b.WriteString("\n")
+	}
+
+	if len(externalLinks) > 0 {
+		b.WriteString("VERIFIED EXTERNAL LINK TARGETS — URLs the platform actually fetched or\n")
+		b.WriteString("discovered on the source pages. Use at least two naturally in the article\n")
+		b.WriteString("when two or more are listed. Use these URLs exactly; never invent another\n")
+		b.WriteString("external URL:\n")
+
+		for _, link := range externalLinks {
+			fmt.Fprintf(&b, "- [%s](%s)\n", link.Title, link.URL)
+		}
+
+		b.WriteString("\n")
+	}
+
+	structuredInstruction := "{}"
+	if len(in.Schema.Fields) > 0 {
+		structuredInstruction = "a single JSON object as specified below"
+	}
+
+	fmt.Fprintf(&b, `YOUR TASK — output exactly three deliverables, in this order, with no
+preface and no trailing commentary:
+
+%s
+A detailed editorial outline for THIS article: 6-10 evidence-driven sections,
+each with 2-4 bullets naming the concrete facts, figures, decisions, caveats,
+or reader questions that section will cover. Choose and sequence sections from
+the evidence — application process, eligibility, costs, benefits, documents,
+selection criteria, deadlines, risks, or destination context may lead when they
+are the article's real substance. Do not reuse a generic template. This outline
+is a planning artifact and will be stripped before publication.
+%s
+The complete reader-facing markdown article, written from that outline.
+%s
+%s
+
+`, outlineDelimiter, guideDelimiter, supplementDelimiter, structuredInstruction)
+
+	b.WriteString(`ARTICLE REQUIREMENTS:
+
+1. Begin with a concise reader-useful introduction and, when appropriate for
+   the entity, a compact key-facts markdown table. Do not mechanically repeat
+   the page title as a giant heading; use descriptive ## sections.
+2. Be rich, detailed, comprehensive, and useful. Preserve concrete amounts,
+   dates, deadlines, fees, caps, quotas, requirements, process steps,
+   selection criteria, restrictions, and caveats stated in the evidence.
+   Explain what they mean for a reader deciding whether and how to act.
+3. Write more than ` + strconv.Itoa(minWords) + ` words of useful plain prose. The SEO threshold is a
+   hard floor, not a target: use the full depth of the evidence and normally
+   write substantially beyond it. Never pad with generic filler; every
+   paragraph must add grounded information, interpretation, or reader-useful
+   orientation.
+4. Weave internal links naturally into relevant sentences, not as a naked
+   list, using only the supplied inventory. Weave external links naturally
+   into source/application/verification references using only the supplied
+   targets.
+5. Include a useful FAQ section near the end when the evidence supports real
+   reader questions (normally 3-6 questions). Use this exact TipTap-compatible
+   raw HTML shape — do not use markdown pseudo-FAQ headings:
+
+<div data-type="faq">
+<details name="jc-faq" data-type="faq-item"><summary data-type="faq-question">Question?</summary><div data-type="faq-answer"><p>Answer grounded in the evidence.</p></div></details>
+</div>
+
+6. Use tables for comparisons/benefit breakdowns when they genuinely improve
+   scanning; use bullets for requirements and a numbered list that walks the reader step by step through processes.
+7. Surface uncertainty honestly. If the material does not state a fact a
+   reader needs, say once that the official material captured does not state
+   it and direct the reader to the verification link. Never fabricate.
+8. Do not copy text wholesale. Synthesize. Do not mention that the article is
+   generated, automated, AI-written, or based on these instructions.
+
+`)
+
+	if in.AllowGeneralKnowledge {
+		b.WriteString(`RESEARCH DISCIPLINE: you may use stable general knowledge only for
+orientation and explanation in this freeform topic draft. Never use memory for
+time-sensitive rules, prices, statistics, deadlines, immigration outcomes,
+quotes, or URLs. When such a fact is needed but absent, omit it or mark it for
+verification rather than guessing.
+
+`)
+	} else {
+		b.WriteString(`RESEARCH DISCIPLINE — absolute rules:
+- Write ONLY from the source material, extracted data, and validated link
+  inventory above. Do not use your web tools, do not research the wider web,
+  and do not recall similar programs from memory — rules, amounts, deadlines,
+  and eligibility differ and memory fabricates.
+- The passages and extracted data above are the corpus; nothing else exists. Never fabricate
+  figures, dates, quotes, outcomes, URLs, or source titles.
+
+`)
+	}
+
+	if len(in.Schema.Fields) > 0 {
+		b.WriteString(`STRUCTURED-FIELDS JSON CONTRACT:
+
+After the ` + supplementDelimiter + ` line, output one single JSON object mapping
+field names to extraction triples
 {"value": ..., "confidence": 0..1, "evidence": "verbatim quote from the source material"}.
 
 The JSON object carries two kinds of keys:
@@ -556,7 +945,7 @@ for text_array fields.
 verbatim but the schema has no field for: stipend amounts, benefit breakdowns,
 dependents policy, selection criteria, interview process, service obligations,
 application opening dates, number of rounds — anything a reader comparing
-offers would want structured. Use snake_case keys. IMPORTANT: when a schema
+options would want structured. Use snake_case keys. IMPORTANT: when a schema
 field's real value cannot fit its strict type — a deadline stated as
 "early October annually" rather than an exact date, a fee stated as a range —
 emit it as the field name with a _text suffix (deadline_text, application_fee_text)
@@ -567,6 +956,9 @@ Every key — schema or fact — requires the verbatim evidence quote; unevidenc
 keys are discarded. If nothing is evidenced, output {} after the delimiter.
 Output nothing after the JSON object.
 `)
+	} else {
+		b.WriteString("After the " + supplementDelimiter + " line, output exactly {} because this draft has no structured extraction schema. Output nothing after it.\n")
+	}
 
 	return b.String()
 }

@@ -2178,3 +2178,29 @@ SELECT id, status, content_type, title FROM contents
 WHERE studio_job_id = @studio_job_id AND deleted_at IS NULL
 ORDER BY created_at DESC
 LIMIT 1;
+
+-- name: ListInternalLinkCandidates :many
+-- Internal-link inventory for machine composition (spec
+-- 2026-12-21-intel-high-quality-composition.md). Read-only, bounded corpus of
+-- published public indexable content; relevance ranking happens in Go so the
+-- query remains a simple index-friendly candidate scan. The parent space must
+-- be absent (platform content) or public — never leak members-only targets
+-- into public articles.
+SELECT c.id,
+       c.title,
+       c.slug,
+       c.content_type,
+       c.guide_category,
+       COALESCE(c.meta_description, '') AS meta_description,
+       left(regexp_replace(COALESCE(c.body, ''), '\s+', ' ', 'g'), 500) AS excerpt,
+       COALESCE(c.published_at, c.created_at) AS published_at
+FROM contents c
+LEFT JOIN spaces s ON s.id = c.space_id
+WHERE c.status = 'published'
+  AND c.visibility = 'public'
+  AND c.deleted_at IS NULL
+  AND c.auto_hidden = false
+  AND c.seo_indexable = true
+  AND (s.id IS NULL OR (s.deleted_at IS NULL AND s.visibility = 'public'))
+ORDER BY COALESCE(c.published_at, c.created_at) DESC
+LIMIT @limit_count;

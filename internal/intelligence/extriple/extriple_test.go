@@ -34,20 +34,45 @@ func TestValidateExternal_Valid(t *testing.T) {
 	}
 }
 
-func TestValidateExternal_RejectsUnknownField(t *testing.T) {
+func TestValidateExternal_AcceptsAdditionalFacts(t *testing.T) {
 	t.Parallel()
 
 	ext := Extraction{
-		"not_a_schema_field": {Value: "x", Confidence: 0.5, Evidence: strptr("ev")},
+		"application_fee_text": {Value: "GBP 75", Confidence: 0.8, Evidence: strptr("The application fee is GBP 75")},
+		"interview_required":   {Value: true, Confidence: 0.9, Evidence: strptr("Shortlisted applicants are interviewed")},
+		"required_documents":   {Value: []any{"passport", "degree transcript"}, Confidence: 0.9, Evidence: strptr("Submit a passport and degree transcript")},
 	}
 
-	_, errs := ValidateExternal(ext, schemas.Scholarship)
-	if len(errs) != 1 {
-		t.Fatalf("expected 1 error, got %v", errs)
+	cleaned, errs := ValidateExternal(ext, schemas.Scholarship)
+	if len(errs) != 0 {
+		t.Fatalf("valid additional facts rejected: %v", errs)
 	}
 
-	if !strings.Contains(errs[0].Message, "not in the entity schema") {
-		t.Fatalf("unexpected error: %v", errs[0].Message)
+	if cleaned["application_fee_text"].Value != "GBP 75" {
+		t.Fatalf("additional fact not preserved: %v", cleaned)
+	}
+}
+
+func TestValidateExternal_RejectsMalformedAdditionalFacts(t *testing.T) {
+	t.Parallel()
+
+	cases := map[string]Extraction{
+		"nested object": {"selection_process": {Value: map[string]any{"rounds": 2}, Confidence: 0.8, Evidence: strptr("two rounds")}},
+		"null fact":     {"application_fee_text": {Value: nil, Confidence: 0.8, Evidence: nil}},
+		"missing evidence": {
+			"interview_required": {Value: true, Confidence: 0.8, Evidence: nil},
+		},
+		"machine key": {"_compose": {Value: "x", Confidence: 0.8, Evidence: strptr("ev")}},
+	}
+
+	for name, ext := range cases {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			if _, errs := ValidateExternal(ext, schemas.Scholarship); len(errs) == 0 {
+				t.Fatalf("expected malformed additional fact rejection")
+			}
+		})
 	}
 }
 
@@ -275,5 +300,47 @@ func TestMeanConfidence(t *testing.T) {
 
 	if MeanConfidence([]byte(`{corrupt`)) != 0 {
 		t.Fatal("corrupt payload must yield 0")
+	}
+}
+
+func TestMeanSchemaConfidence_IgnoresAdditionalFacts(t *testing.T) {
+	t.Parallel()
+
+	payload := json.RawMessage(`{
+		"title":{"value":"Test Scholarship","confidence":0.6,"evidence":"Test Scholarship"},
+		"application_fee_text":{"value":"USD 75","confidence":1,"evidence":"fee is USD 75"},
+		"interview_required":{"value":true,"confidence":1,"evidence":"interviews are required"}
+	}`)
+
+	got := MeanSchemaConfidence(payload, schemas.Scholarship)
+	if got != 0.6 {
+		t.Fatalf("MeanSchemaConfidence = %v, want 0.6 (facts excluded)", got)
+	}
+
+	all := MeanConfidence(payload)
+	if all <= got {
+		t.Fatalf("generic mean should include facts and exceed schema-only mean: all=%v schema=%v", all, got)
+	}
+}
+
+func TestURLLikeFieldValueSafe(t *testing.T) {
+	t.Parallel()
+
+	for _, bad := range []any{"javascript:alert(1)", "data:text/html,x", "notaurl", []any{"https://example.org", "javascript:alert(1)"}} {
+		if URLLikeFieldValueSafe("application_url", bad) {
+			t.Fatalf("unsafe URL-like value accepted: %#v", bad)
+		}
+	}
+
+	if !URLLikeFieldValueSafe("application_url", "https://example.org/apply") {
+		t.Fatal("safe https URL rejected")
+	}
+
+	if !URLLikeFieldValueSafe("summary", "not a url field") {
+		t.Fatal("non-url field incorrectly constrained")
+	}
+
+	if URLLikeFieldValueSafe("application_url", 42) {
+		t.Fatal("wrongly typed URL-like value accepted")
 	}
 }

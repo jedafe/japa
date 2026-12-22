@@ -263,7 +263,7 @@ func (a *regenDraftMergerAdapter) MergeRegenDraft(ctx context.Context, draftID, 
 	hash := content.ComputeContentHash(draft.Body)
 	now := pgtype.Timestamptz{Time: time.Now().UTC(), Valid: true}
 
-	_, err = a.contentSvc.UpdateContent(ctx, prevID, reviewerID, content.UpdateContentInput{
+	updateInput := content.UpdateContentInput{
 		Title:         draft.Title,
 		Slug:          original.Slug,
 		Body:          draft.Body,
@@ -277,7 +277,33 @@ func (a *regenDraftMergerAdapter) MergeRegenDraft(ctx context.Context, draftID, 
 		GuideCategory: original.GuideCategory,
 		AIGeneratedAt: now,
 		AIModel:       &aiModel,
-	}, true) // bypassEditWindow: reviewer-driven merge
+		IntelSourceID: original.IntelSourceID,
+		IntelRecordID: original.IntelRecordID,
+	}
+	// Composition metadata rides the review draft, but the merge must obey the
+	// same fill-empty-only rule as direct regeneration: editorial metadata and
+	// imagery already present on the original are never overwritten.
+	if blankStringPtrServer(original.MetaTitle) {
+		updateInput.MetaTitle = draft.MetaTitle
+	}
+
+	if blankStringPtrServer(original.MetaDescription) {
+		updateInput.MetaDescription = draft.MetaDescription
+	}
+
+	if !original.FeaturedImageID.Valid {
+		updateInput.FeaturedImageID = draft.FeaturedImageID
+	}
+
+	if !original.IntelSourceID.Valid {
+		updateInput.IntelSourceID = draft.IntelSourceID
+	}
+
+	if !original.IntelRecordID.Valid {
+		updateInput.IntelRecordID = draft.IntelRecordID
+	}
+
+	_, err = a.contentSvc.UpdateContent(ctx, prevID, reviewerID, updateInput, true) // bypassEditWindow: reviewer-driven merge
 	if err != nil {
 		return pgtype.UUID{}, false, fmt.Errorf("regen merge: update original: %w", err)
 	}
