@@ -113,6 +113,14 @@ type SpecReindexStats struct {
 	FilesSkippedUnreadable int `json:"files_skipped_unreadable"`
 	ChunksWritten          int `json:"chunks_written"`
 	SourcesSwept           int `json:"sources_swept"`
+	// RootsFailed counts extra roots whose scan failed mid-run — the run
+	// completed but did not cover the full configured corpus, and the
+	// failed roots' rows survived the sweep. A primary-root failure aborts
+	// the run outright, so the returned error is the signal there.
+	// Collision-skipped roots are excluded: they are a stable configuration
+	// error already surfaced by a startup warning on every run, not a
+	// transient scan outcome (§121 degraded-root stats amendment).
+	RootsFailed int `json:"roots_failed"`
 }
 
 // ReindexSpecCorpus walks dir as a single-root corpus — the legacy caller
@@ -274,6 +282,8 @@ func (s *Service) ReindexSpecCorpusRoots(ctx context.Context, roots []string) (*
 				return stats, err
 			}
 
+			stats.RootsFailed++
+
 			slog.Warn("rag: spec corpus: extra root failed — its existing rows survive this run's sweep", "root", root, "error", err)
 
 			continue
@@ -302,7 +312,8 @@ func (s *Service) ReindexSpecCorpusRoots(ctx context.Context, roots []string) (*
 		"skipped_too_big", stats.FilesSkippedTooBig,
 		"skipped_unreadable", stats.FilesSkippedUnreadable,
 		"chunks", stats.ChunksWritten,
-		"swept", stats.SourcesSwept)
+		"swept", stats.SourcesSwept,
+		"roots_failed", stats.RootsFailed)
 
 	return stats, nil
 }

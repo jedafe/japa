@@ -97,6 +97,7 @@ func run() error {
 		"skipped_unchanged", stats.FilesSkipped,
 		"skipped_too_big", stats.FilesSkippedTooBig,
 		"skipped_unreadable", stats.FilesSkippedUnreadable,
+		"roots_failed", stats.RootsFailed,
 		"chunks_written", stats.ChunksWritten,
 		"sources_swept", stats.SourcesSwept)
 

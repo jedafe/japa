@@ -2030,7 +2030,7 @@ func (a *studioDraftProcessorAdapter) GenerateJob(ctx context.Context, jobID pgt
 
 		if len(composed.SpecPaths) > 0 {
 			provenance["spec_chunks"] = map[string]any{
-				"count": len(composed.SpecPaths),
+				"count": composed.SpecChunkCount,
 				"paths": composed.SpecPaths,
 			}
 		}
@@ -2315,7 +2315,7 @@ func (a *studioDraftProcessorAdapter) RegenerateFromSource(ctx context.Context, 
 
 	if len(composed.SpecPaths) > 0 {
 		provenance["spec_chunks"] = map[string]any{
-			"count": len(composed.SpecPaths),
+			"count": composed.SpecChunkCount,
 			"paths": composed.SpecPaths,
 		}
 	}

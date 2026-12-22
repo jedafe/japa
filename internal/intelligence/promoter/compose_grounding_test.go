@@ -130,6 +130,39 @@ func TestComposeSpecGroundingInjectsCorpusSection(t *testing.T) {
 	}
 }
 
+func TestComposeSpecGroundingProvenanceDeduplicatesPaths(t *testing.T) {
+	t.Parallel()
+
+	gw := &fakeComposerGateway{response: comprehensiveBody()}
+	retriever := &fakeSpecRetriever{chunks: []SpecChunk{
+		{Path: testStudioSpecPath, Text: "First chunk from the studio section.", Similarity: 0.66},
+		{Path: "sections/75-studio.md", Text: "A chunk from a different file.", Similarity: 0.55},
+		{Path: testStudioSpecPath, Text: "Second chunk from the same studio section.", Similarity: 0.44},
+	}}
+
+	c := groundedComposer(gw, retriever, enabledGroundingConfig())
+
+	result, err := c.Compose(context.Background(), groundingTestInput())
+	if err != nil {
+		t.Fatalf("compose: %v", err)
+	}
+
+	// All three chunks inject (all clear the floor), so the count records
+	// chunks — but the paths list deduplicates to distinct files in
+	// similarity order. The pair reads "3 chunks from 2 files".
+	if result.SpecChunkCount != 3 {
+		t.Errorf("SpecChunkCount = %d, want 3", result.SpecChunkCount)
+	}
+
+	if len(result.SpecPaths) != 2 {
+		t.Fatalf("SpecPaths len = %d, want 2 distinct files", len(result.SpecPaths))
+	}
+
+	if result.SpecPaths[0] != testStudioSpecPath || result.SpecPaths[1] != "sections/75-studio.md" {
+		t.Errorf("SpecPaths = %v, want similarity-ordered distinct paths", result.SpecPaths)
+	}
+}
+
 func TestComposeSpecGroundingRelevanceFloorFiltersAll(t *testing.T) {
 	t.Parallel()
 

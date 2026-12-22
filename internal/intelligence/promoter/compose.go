@@ -260,10 +260,14 @@ type ComposeResult struct {
 	// for the composition marker, so operators can distinguish thin-corpus
 	// compositions (spider-thin sites, JS shells) from rich ones.
 	Passages int
-	// SpecPaths lists the corpus paths injected into the turn — provenance
-	// for the generation record so operators can audit which platform
-	// knowledge shaped the draft. Empty for ungrounded turns.
+	// SpecPaths lists the distinct corpus paths injected into the turn in
+	// similarity order — provenance for the generation record so operators
+	// can audit which platform knowledge shaped the draft. Several chunks
+	// may come from one file, so SpecChunkCount can exceed len(SpecPaths);
+	// the pair reads "5 chunks from 3 files". Empty/zero for ungrounded
+	// turns.
 	SpecPaths       []string
+	SpecChunkCount  int
 	Model           string
 	MetaTitle       string
 	MetaDescription string
@@ -343,7 +347,15 @@ func (c *GuideComposer) Compose(ctx context.Context, in ComposeInput) (ComposeRe
 
 	result.Passages = len(bundle.Passages)
 
+	result.SpecChunkCount = len(specChunks)
+
+	seenSpecPaths := map[string]bool{}
 	for _, chunk := range specChunks {
+		if seenSpecPaths[chunk.Path] {
+			continue
+		}
+
+		seenSpecPaths[chunk.Path] = true
 		result.SpecPaths = append(result.SpecPaths, chunk.Path)
 	}
 
