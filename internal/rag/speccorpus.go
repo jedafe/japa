@@ -43,10 +43,24 @@ import (
 var ErrSpecCorpusDisabled = errors.New("rag: spec corpus disabled (feature flag rag.spec_corpus)")
 
 // specCorpusFileExts is the set of indexed extensions under the corpus root.
+// Markdown/yaml are the corpus backbone — the specs are the curated truth
+// about the implementation. .go joins the set so operators may point extra
+// roots at implementation source for identifier verification (spec
+// 2026-12-22-spec-grounded-generation.md); frontend source stays out — UI
+// copy does not ground backend contracts.
 var specCorpusFileExts = map[string]bool{
 	".md":   true,
 	".yaml": true,
 	".yml":  true,
+	".go":   true,
+}
+
+// specCorpusFileIsSecret reports filenames that must never be indexed
+// regardless of which roots the operator configures — the same exclusion
+// the CLI knowledge corpus applies (per-app .env files live inside repo
+// trees, and indexing is a one-way trip into embedding rows).
+func specCorpusFileIsSecret(name string) bool {
+	return name == ".env" || strings.HasPrefix(name, ".env.")
 }
 
 // specCorpusMaxFileBytes skips oversized files (generated dumps, vendored
@@ -88,11 +102,96 @@ type SpecReindexStats struct {
 	SourcesSwept       int `json:"sources_swept"`
 }
 
-// ReindexSpecCorpus walks dir (the corpus root — JC_SPEC_CORPUS_DIR or
-// ".jeos"), indexes every *.md/*.yaml file as spec_doc chunks, and sweeps
-// registry rows for paths that no longer exist. Content-hash skip makes
-// re-runs cheap: unchanged files never re-embed.
+// ReindexSpecCorpus walks dir as a single-root corpus — the legacy caller
+// shape. Equivalent to ReindexSpecCorpusRoots with a one-element list.
 func (s *Service) ReindexSpecCorpus(ctx context.Context, dir string) (*SpecReindexStats, error) {
+	return s.ReindexSpecCorpusRoots(ctx, []string{dir})
+}
+
+// specRootSkipped marks a root dropped for a base-name collision.
+const specRootSkipped = "\x00skipped"
+
+// cleanSpecCorpusRoots trims blank entries and falls back to the default
+// primary root when nothing valid remains — an empty root list must index
+// the default corpus, never nothing.
+func cleanSpecCorpusRoots(roots []string) []string {
+	clean := make([]string, 0, len(roots))
+
+	for _, root := range roots {
+		if trimmed := strings.TrimSpace(root); trimmed != "" {
+			clean = append(clean, trimmed)
+		}
+	}
+
+	if len(clean) == 0 {
+		clean = []string{".jeos"}
+	}
+
+	return clean
+}
+
+// specCorpusChunkBudget clamps the chunk token budget to the indexer range.
+func specCorpusChunkBudget(maxTokens int) int {
+	if maxTokens < 1 {
+		return 1
+	}
+
+	if maxTokens > 8000 {
+		return 8000
+	}
+
+	return maxTokens
+}
+
+// specRootPrefixes resolves the stored-path prefix per root: the primary
+// root indexes bare paths (empty prefix), extra roots carry their base
+// directory name, and extra roots whose base name collides with an earlier
+// root are marked specRootSkipped. Pure decision logic — the walk consumes
+// the result verbatim.
+func specRootPrefixes(roots []string) (prefixes, skipped []string) {
+	prefixes = make([]string, len(roots))
+	used := map[string]bool{}
+
+	for i, root := range roots {
+		if i == 0 {
+			continue // primary: bare paths
+		}
+
+		base := filepath.Base(filepath.Clean(root))
+		if base == "" || base == "." || base == "/" || used[base] {
+			prefixes[i] = specRootSkipped
+
+			skipped = append(skipped, root)
+
+			continue
+		}
+
+		used[base] = true
+		prefixes[i] = base
+	}
+
+	return prefixes, skipped
+}
+
+// ReindexSpecCorpusRoots walks every corpus root (JC_SPEC_CORPUS_DIRS, or
+// ".jeos" when empty), indexes matching files as spec_doc chunks, and
+// sweeps registry rows for paths that no longer exist. Content-hash skip
+// makes re-runs cheap: unchanged files never re-embed.
+//
+// Multi-root path contract (spec 2026-12-22-spec-grounded-generation.md):
+// the first root is primary — its stored paths stay bare
+// ("sections/75-….md") so existing rows and the path_prefix convention
+// are untouched. Extra roots store paths prefixed with the root's base
+// directory name ("docs/runbook.md"), which keeps roots collision-free and
+// the prefix filter coherent per tree. Two extra roots sharing a base name
+// would collide, so the later one is skipped with a warning — root layout
+// is operator configuration, not user input.
+//
+// One run must cover the full effective root set: the sweep treats rows
+// missing across every root as deletions. Callers resolve the complete
+// configured list — never reindex a subset unless the corpus is genuinely
+// being re-scoped.
+func (s *Service) ReindexSpecCorpusRoots(ctx context.Context, roots []string) (*SpecReindexStats, error) {
 	if !s.specCorpusEnabled(ctx) {
 		return nil, ErrSpecCorpusDisabled
 	}
@@ -101,103 +200,56 @@ func (s *Service) ReindexSpecCorpus(ctx context.Context, dir string) (*SpecReind
 		return nil, errors.New("rag: spec corpus: no embedder configured")
 	}
 
-	if dir == "" {
-		dir = ".jeos"
-	}
-
-	info, err := os.Stat(dir)
-	if err != nil {
-		return nil, fmt.Errorf("rag: spec corpus: stat %s: %w", dir, err)
-	}
-
-	if !info.IsDir() {
-		return nil, fmt.Errorf("rag: spec corpus: %s is not a directory", dir)
-	}
-
-	maxTokens := s.settings.GetIntOr(ctx, "rag.chunk_max_tokens", 400)
-	if maxTokens < 1 {
-		maxTokens = 1
-	} else if maxTokens > 8000 {
-		maxTokens = 8000
-	}
-
+	clean := cleanSpecCorpusRoots(roots)
+	maxTokens := specCorpusChunkBudget(s.settings.GetIntOr(ctx, "rag.chunk_max_tokens", 400))
 	model := s.settings.GetStringOr(ctx, "rag.embedding_model", "text-embedding-3-small")
 
 	stats := &SpecReindexStats{}
 	onDisk := make(map[string]bool)
 
-	walkErr := filepath.WalkDir(dir, func(path string, d fs.DirEntry, err error) error {
-		if err != nil {
-			return err
+	prefixes, skipped := specRootPrefixes(clean)
+	for _, skippedRoot := range skipped {
+		slog.Warn("rag: spec corpus: skipping root with colliding base name", "root", skippedRoot)
+	}
+
+	for i, root := range clean {
+		if prefixes[i] == specRootSkipped {
+			continue
 		}
 
-		if d.IsDir() {
-			// Never descend into VCS internals.
-			if d.Name() == ".git" {
-				return fs.SkipDir
+		if err := s.reindexSpecRoot(ctx, root, prefixes[i], model, maxTokens, stats, onDisk); err != nil {
+			if i == 0 {
+				return stats, err
 			}
 
-			return nil
+			slog.Warn("rag: spec corpus: extra root failed — continuing", "root", root, "error", err)
 		}
-
-		if !specCorpusFileExts[strings.ToLower(filepath.Ext(path))] {
-			return nil
-		}
-
-		rel, err := filepath.Rel(dir, path)
-		if err != nil {
-			return err
-		}
-
-		// Canonical store form: forward slashes, no leading "./".
-		rel = filepath.ToSlash(rel)
-		stats.FilesScanned++
-		onDisk[rel] = true
-
-		fi, err := d.Info()
-		if err != nil {
-			return err
-		}
-
-		if fi.Size() > specCorpusMaxFileBytes {
-			stats.FilesSkippedTooBig++
-			slog.Warn("rag: spec corpus: skipping oversized file", "path", rel, "bytes", fi.Size())
-			return nil
-		}
-
-		data, err := os.ReadFile(path) // #nosec G304 G122 -- path is confined to the corpus dir by WalkDir
-		if err != nil {
-			return err
-		}
-
-		sum := sha256.Sum256(data)
-		hash := hex.EncodeToString(sum[:])
-
-		existing, err := s.store.SpecSourceByPath(ctx, rel)
-		if err == nil && existing.FileSha256 == hash {
-			stats.FilesSkipped++
-			return nil
-		}
-
-		n, err := s.indexSpecFile(ctx, rel, specDocTitle(rel, string(data)), hash, string(data), model, maxTokens)
-		if err != nil {
-			return fmt.Errorf("rag: spec corpus: index %s: %w", rel, err)
-		}
-
-		if n > 0 {
-			stats.FilesIndexed++
-			stats.ChunksWritten += n
-		}
-		return nil
-	})
-	if walkErr != nil {
-		return stats, walkErr
 	}
 
 	// Sweep: registry rows whose path is gone on disk lose their chunks too.
+	if err := s.sweepSpecSources(ctx, onDisk, stats); err != nil {
+		return stats, err
+	}
+
+	slog.Info("rag: spec corpus: reindex complete",
+		"scanned", stats.FilesScanned,
+		"indexed", stats.FilesIndexed,
+		"skipped_unchanged", stats.FilesSkipped,
+		"skipped_too_big", stats.FilesSkippedTooBig,
+		"chunks", stats.ChunksWritten,
+		"swept", stats.SourcesSwept)
+
+	return stats, nil
+}
+
+// sweepSpecSources removes registry rows (and their chunks) whose paths no
+// longer exist on disk across every indexed root. Sweep failures degrade to
+// warnings per row — a partial sweep never blocks the index run; a listing
+// failure aborts because the sweep cannot know what exists.
+func (s *Service) sweepSpecSources(ctx context.Context, onDisk map[string]bool, stats *SpecReindexStats) error {
 	registered, err := s.store.ListSpecSources(ctx)
 	if err != nil {
-		return stats, fmt.Errorf("rag: spec corpus: list sources for sweep: %w", err)
+		return fmt.Errorf("rag: spec corpus: list sources for sweep: %w", err)
 	}
 
 	for _, src := range registered {
@@ -217,15 +269,123 @@ func (s *Service) ReindexSpecCorpus(ctx context.Context, dir string) (*SpecReind
 		stats.SourcesSwept++
 	}
 
-	slog.Info("rag: spec corpus: reindex complete",
-		"scanned", stats.FilesScanned,
-		"indexed", stats.FilesIndexed,
-		"skipped_unchanged", stats.FilesSkipped,
-		"skipped_too_big", stats.FilesSkippedTooBig,
-		"chunks", stats.ChunksWritten,
-		"swept", stats.SourcesSwept)
+	return nil
+}
 
-	return stats, nil
+// specCorpusPrunedDir reports directory names the walk never descends into —
+// VCS internals and dependency/build trees. The same noise pruning the CLI
+// knowledge corpus applies, load-bearing now that operators may point roots
+// at source trees.
+func specCorpusPrunedDir(name string) bool {
+	switch name {
+	case ".git", "node_modules", ".svelte-kit", "dist", "build":
+		return true
+	}
+
+	return false
+}
+
+// indexSpecWalkFile processes one non-directory walk entry: extension and
+// secret filtering, stored-path computation, size guard, content-hash skip,
+// and indexing. A nil-returning entry is a skip, not a failure — indexing
+// errors are the only walk-fatal file outcome.
+func (s *Service) indexSpecWalkFile(ctx context.Context, root, path, pathPrefix string, d fs.DirEntry, model string, maxTokens int, stats *SpecReindexStats, onDisk map[string]bool) error {
+	if specCorpusFileIsSecret(d.Name()) {
+		return nil
+	}
+
+	if !specCorpusFileExts[strings.ToLower(filepath.Ext(path))] {
+		return nil
+	}
+
+	rel, err := filepath.Rel(root, path)
+	if err != nil {
+		return err
+	}
+
+	// Canonical store form: forward slashes, no leading "./". Extra roots
+	// carry their base-name prefix so trees can never collide.
+	rel = filepath.ToSlash(rel)
+	if pathPrefix != "" {
+		rel = pathPrefix + "/" + rel
+	}
+
+	stats.FilesScanned++
+	onDisk[rel] = true
+
+	fi, err := d.Info()
+	if err != nil {
+		return err
+	}
+
+	if fi.Size() > specCorpusMaxFileBytes {
+		stats.FilesSkippedTooBig++
+
+		slog.Warn("rag: spec corpus: skipping oversized file", "path", rel, "bytes", fi.Size())
+
+		return nil
+	}
+
+	data, err := os.ReadFile(path) // #nosec G304 G122 -- path is confined to the corpus root by WalkDir
+	if err != nil {
+		return err
+	}
+
+	sum := sha256.Sum256(data)
+	hash := hex.EncodeToString(sum[:])
+
+	existing, err := s.store.SpecSourceByPath(ctx, rel)
+	if err == nil && existing.FileSha256 == hash {
+		stats.FilesSkipped++
+		return nil
+	}
+
+	n, err := s.indexSpecFile(ctx, rel, specDocTitle(rel, string(data)), hash, string(data), model, maxTokens)
+	if err != nil {
+		return fmt.Errorf("rag: spec corpus: index %s: %w", rel, err)
+	}
+
+	if n > 0 {
+		stats.FilesIndexed++
+		stats.ChunksWritten += n
+	}
+
+	return nil
+}
+
+// reindexSpecRoot walks one corpus root and indexes matching files. Stored
+// paths are the root-relative path, prefixed with pathPrefix for non-primary
+// roots. onDisk accumulates stored paths across every root so the shared
+// sweep can run once per reindex.
+func (s *Service) reindexSpecRoot(ctx context.Context, root, pathPrefix, model string, maxTokens int, stats *SpecReindexStats, onDisk map[string]bool) error {
+	if root == "" {
+		root = ".jeos"
+	}
+
+	info, err := os.Stat(root)
+	if err != nil {
+		return fmt.Errorf("rag: spec corpus: stat %s: %w", root, err)
+	}
+
+	if !info.IsDir() {
+		return fmt.Errorf("rag: spec corpus: %s is not a directory", root)
+	}
+
+	return filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+
+		if d.IsDir() {
+			if specCorpusPrunedDir(d.Name()) {
+				return fs.SkipDir
+			}
+
+			return nil
+		}
+
+		return s.indexSpecWalkFile(ctx, root, path, pathPrefix, d, model, maxTokens, stats, onDisk)
+	})
 }
 
 // QueueSpecReindex enqueues the rag:reindex_specs Asynq task (§11 catalog).

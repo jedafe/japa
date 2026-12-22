@@ -61,18 +61,20 @@ type ComposerGateway interface {
 
 // GuideComposer composes comprehensive guide bodies for intel projections.
 type GuideComposer struct {
-	gateway          ComposerGateway
-	model            string
-	maxTokens        int
-	timeout          time.Duration
-	now              func() time.Time
-	contexts         *composeContextBuilder // platform-side research; nil in unit tests
-	links            ComposeInternalLinkProvider
-	images           ComposeImageProvider
-	voiceResolver    ComposeVoiceResolver
-	humanizeResolver ComposeHumanizeResolver
-	minWordsResolver ComposeMinWordsResolver
-	webSearch        ComposeWebSearcher
+	gateway               ComposerGateway
+	model                 string
+	maxTokens             int
+	timeout               time.Duration
+	now                   func() time.Time
+	contexts              *composeContextBuilder // platform-side research; nil in unit tests
+	links                 ComposeInternalLinkProvider
+	images                ComposeImageProvider
+	voiceResolver         ComposeVoiceResolver
+	humanizeResolver      ComposeHumanizeResolver
+	minWordsResolver      ComposeMinWordsResolver
+	webSearch             ComposeWebSearcher
+	specs                 SpecRetriever
+	specGroundingResolver SpecGroundingResolver
 }
 
 // GuideComposerOption configures a GuideComposer.
@@ -180,6 +182,19 @@ func WithComposerWebSearcher(searcher ComposeWebSearcher) GuideComposerOption {
 	return func(c *GuideComposer) { c.webSearch = searcher }
 }
 
+// WithComposerSpecRetriever wires privileged spec-corpus retrieval for
+// grounded generation (spec 2026-12-22). Nil means every turn composes
+// ungrounded regardless of the input flag.
+func WithComposerSpecRetriever(retriever SpecRetriever) GuideComposerOption {
+	return func(c *GuideComposer) { c.specs = retriever }
+}
+
+// WithComposerSpecGroundingResolver wires hot resolution of the grounding
+// knobs (generation.spec_grounding.* + feature flags) at composition time.
+func WithComposerSpecGroundingResolver(resolver SpecGroundingResolver) GuideComposerOption {
+	return func(c *GuideComposer) { c.specGroundingResolver = resolver }
+}
+
 // WithComposerMinWordsResolver wires the live §43 SEO word-count gates into
 // composition validation. The server resolves these from system_settings;
 // tests and small callers get the spec defaults when the option is absent.
@@ -221,6 +236,12 @@ type ComposeInput struct {
 	Model                 string
 	ExcludeSlug           string
 	AllowGeneralKnowledge bool
+	// SpecGrounding is the caller's elevation decision: the studio adapter
+	// sets it only when the user on whose behalf the generation runs holds
+	// the agent.spec_search node. The composer still requires the capability
+	// resolver and the relevance floor before anything injects — this flag
+	// is necessary but never sufficient (spec 2026-12-22).
+	SpecGrounding bool
 }
 
 // ComposeResult is the composed article plus the supplementary extraction
@@ -238,7 +259,11 @@ type ComposeResult struct {
 	// Passages counts the source-corpus passages the turn read — provenance
 	// for the composition marker, so operators can distinguish thin-corpus
 	// compositions (spider-thin sites, JS shells) from rich ones.
-	Passages        int
+	Passages int
+	// SpecPaths lists the corpus paths injected into the turn — provenance
+	// for the generation record so operators can audit which platform
+	// knowledge shaped the draft. Empty for ungrounded turns.
+	SpecPaths       []string
 	Model           string
 	MetaTitle       string
 	MetaDescription string
@@ -267,10 +292,11 @@ func (c *GuideComposer) Compose(ctx context.Context, in ComposeInput) (ComposeRe
 
 	internalLinks := c.resolveInternalLinks(ctx, in)
 	externalLinks := composeEvidenceLinkCandidates(in, bundle)
+	specChunks := c.resolveSpecGrounding(ctx, in)
 	voice := c.resolvePersonaVoice(ctx, in)
 	systemPrompt := c.composeSystemPrompt(ctx, voice)
 	minWords := c.composeMinWords(ctx, in)
-	prompt := buildComposePrompt(in, bundle.Passages, internalLinks, externalLinks, minWords)
+	prompt := buildComposePrompt(in, bundle.Passages, internalLinks, externalLinks, minWords, specChunks)
 
 	timeout := c.timeout
 	if timeout <= 0 {
@@ -316,6 +342,10 @@ func (c *GuideComposer) Compose(ctx context.Context, in ComposeInput) (ComposeRe
 	}
 
 	result.Passages = len(bundle.Passages)
+
+	for _, chunk := range specChunks {
+		result.SpecPaths = append(result.SpecPaths, chunk.Path)
+	}
 
 	result.Model = strings.TrimSpace(resp.Model)
 	if result.Model == "" {
@@ -752,7 +782,7 @@ func mergeSupplementFillEmpty(ext, supplement extractor.Extraction) extractor.Ex
 // bounded, and truthful.
 //
 //nolint:gocyclo,funlen // prompt assembly is a linear output-contract template with independent optional sections.
-func buildComposePrompt(in ComposeInput, passages []composePassage, internalLinks []InternalLink, externalLinks []externalLinkCandidate, minWords int) string {
+func buildComposePrompt(in ComposeInput, passages []composePassage, internalLinks []InternalLink, externalLinks []externalLinkCandidate, minWords int, specChunks []SpecChunk) string {
 	var b strings.Builder
 
 	extractedLines := renderExtractionForPrompt(in.Extraction)
@@ -813,6 +843,10 @@ func buildComposePrompt(in ComposeInput, passages []composePassage, internalLink
 	} else {
 		b.WriteString("SOURCE MATERIAL: no source corpus was supplied. Use the editorial brief as\n")
 		b.WriteString("the assignment scope. Do not invent statistics, dates, quotes, or URLs.\n\n")
+	}
+
+	if len(specChunks) > 0 {
+		b.WriteString(renderSpecGroundingSection(specChunks))
 	}
 
 	if len(internalLinks) > 0 {
@@ -904,6 +938,22 @@ The complete reader-facing markdown article, written from that outline.
    generated, automated, AI-written, or based on these instructions.
 
 `)
+
+	// Grounding discipline rides the output contract for grounded turns (spec
+	// 2026-12-22 §4.6): the knowledge section carries the detailed boundary,
+	// and the contract reinforces it where the writer assembles requirements.
+	if len(specChunks) > 0 {
+		b.WriteString(`9. PLATFORM KNOWLEDGE discipline: every claim about how JapaConnect itself
+   works — routes, tables, permission nodes, settings keys, Valkey keys,
+   Asynq task names, feature behavior — must come from the PLATFORM
+   KNOWLEDGE passages above. Where they do not cover a platform detail,
+   omit it or hedge explicitly; never invent identifiers from memory.
+   Write accurate, security-conscious documentation: no secrets, no
+   infrastructure topology beyond what public documentation legitimately
+   needs.
+
+`)
+	}
 
 	if in.AllowGeneralKnowledge {
 		b.WriteString(`RESEARCH DISCIPLINE: you may use stable general knowledge only for

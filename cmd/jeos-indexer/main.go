@@ -44,9 +44,12 @@ func run() error {
 		return fmt.Errorf("loading config: %w", err)
 	}
 
-	dir := cfg.SpecCorpusDir
+	// A positional argument is a deliberate single-root re-scoping; without
+	// one the full configured root list indexes so the sweep stays correct
+	// across every tree (spec 2026-12-22-spec-grounded-generation.md).
+	roots := cfg.SpecCorpusRootList()
 	if len(os.Args) > 1 {
-		dir = os.Args[1]
+		roots = []string{os.Args[1]}
 	}
 
 	database, err := db.New(ctx, cfg.DatabaseURL)
@@ -82,13 +85,13 @@ func run() error {
 	svc.SetFeatureChecker(checker)
 	svc.SetCache(vkClient.Redis())
 
-	stats, err := svc.ReindexSpecCorpus(ctx, dir)
+	stats, err := svc.ReindexSpecCorpusRoots(ctx, roots)
 	if err != nil {
 		return err
 	}
 
 	slog.Info("jeos-indexer complete",
-		"dir", dir,
+		"roots", roots,
 		"files_scanned", stats.FilesScanned,
 		"files_indexed", stats.FilesIndexed,
 		"skipped_unchanged", stats.FilesSkipped,

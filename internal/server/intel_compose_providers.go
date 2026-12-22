@@ -572,3 +572,71 @@ func intelComposeHumanizeResolver(settings *config.Settings) promoter.ComposeHum
 		return enabled, level
 	}
 }
+
+// ---------------------------------------------------------------------------
+// Spec-grounded generation (spec 2026-12-22-spec-grounded-generation.md)
+// ---------------------------------------------------------------------------
+
+// specGroundingFeatureChecker is the narrow flag surface the grounding
+// resolver needs — satisfied by features.Checker in server wiring.
+type specGroundingFeatureChecker interface {
+	IsEnabled(ctx context.Context, key string) bool
+}
+
+// specGroundingRetriever adapts §121 privileged spec-corpus retrieval to the
+// composer's narrow SpecRetriever contract. Injection is a second caller of
+// the same hardened retrieval path the spec.search tool uses — never a new
+// retrieval surface.
+type specGroundingRetriever struct {
+	svc *rag.Service
+}
+
+// RetrieveSpecs maps privileged spec_doc chunks onto composer SpecChunks;
+// the corpus path rides in Slug per the §121 indexing contract.
+func (r *specGroundingRetriever) RetrieveSpecs(ctx context.Context, query string, topK int32) ([]promoter.SpecChunk, error) {
+	if r == nil || r.svc == nil {
+		return nil, nil
+	}
+
+	chunks, err := r.svc.RetrievePrivileged(ctx, query, "", "", topK)
+	if err != nil {
+		return nil, err
+	}
+
+	out := make([]promoter.SpecChunk, 0, len(chunks))
+	for _, chunk := range chunks {
+		out = append(out, promoter.SpecChunk{
+			Path:       chunk.Slug,
+			Text:       chunk.ChunkText,
+			Similarity: chunk.Similarity,
+		})
+	}
+
+	return out, nil
+}
+
+// specGroundingResolver resolves the capability gate and knobs at turn time:
+// both feature flags must be on (master reachability + corpus reachability),
+// and the three numeric knobs hot-reload from system_settings with the spec
+// defaults as fallback. The composer applies the clamps; the elevation and
+// relevance gates live outside this resolver.
+func specGroundingResolver(fc specGroundingFeatureChecker, settings *config.Settings) promoter.SpecGroundingResolver {
+	return func(ctx context.Context) promoter.SpecGroundingConfig {
+		cfg := promoter.SpecGroundingConfig{
+			TopK:          6,
+			MinSimilarity: 0.35,
+			MaxTokens:     2400,
+		}
+
+		if fc == nil || settings == nil {
+			return cfg
+		}
+
+		cfg.Enabled = fc.IsEnabled(ctx, "generation.spec_grounding") && fc.IsEnabled(ctx, "rag.spec_corpus")
+		cfg.TopK = settings.GetIntOr(ctx, "generation.spec_grounding.topk", cfg.TopK)
+		cfg.MinSimilarity = settings.GetFloatOr(ctx, "generation.spec_grounding.min_similarity", cfg.MinSimilarity)
+		cfg.MaxTokens = settings.GetIntOr(ctx, "generation.spec_grounding.max_tokens", cfg.MaxTokens)
+
+		return cfg
+	}
+}

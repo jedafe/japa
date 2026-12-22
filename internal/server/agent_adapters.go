@@ -2018,6 +2018,13 @@ func (a *studioDraftProcessorAdapter) GenerateJob(ctx context.Context, jobID pgt
 			provenance["composition_outline"] = strings.TrimSpace(composed.Outline)
 		}
 
+		if len(composed.SpecPaths) > 0 {
+			provenance["spec_chunks"] = map[string]any{
+				"count": len(composed.SpecPaths),
+				"paths": composed.SpecPaths,
+			}
+		}
+
 		mergeStudioExtractionFieldValues(fieldValues, composed.Supplement)
 		mergeStudioExtractionFieldValues(fieldValues, composed.Facts)
 
@@ -2254,6 +2261,11 @@ func (a *studioDraftProcessorAdapter) RegenerateFromSource(ctx context.Context, 
 		GuideCategory: existing.GuideCategory,
 		TopicPrompt:   existing.Title,
 		IntelRecordID: intelRecordID,
+		// The regeneration actor is the generation's requesting user — the
+		// spec-grounding elevation gate evaluates their agent.spec_search
+		// grant exactly as it evaluates studio_jobs.created_by (spec
+		// 2026-12-22).
+		CreatedBy: actorID,
 	}
 
 	body := existing.Title
@@ -2289,6 +2301,13 @@ func (a *studioDraftProcessorAdapter) RegenerateFromSource(ctx context.Context, 
 
 	if strings.TrimSpace(composed.Outline) != "" {
 		provenance["composition_outline"] = strings.TrimSpace(composed.Outline)
+	}
+
+	if len(composed.SpecPaths) > 0 {
+		provenance["spec_chunks"] = map[string]any{
+			"count": len(composed.SpecPaths),
+			"paths": composed.SpecPaths,
+		}
 	}
 
 	mergeStudioExtractionFieldValues(fieldValues, composed.Supplement)
@@ -2874,6 +2893,12 @@ func (a *studioDraftProcessorAdapter) studioGenerateBody(ctx context.Context, jo
 	voicePrompt := a.resolveStudioVoicePrompt(ctx, job, persona.VoicePrompt)
 	if a.composer != nil {
 		input := studioComposeInput(job, intelCtx, voicePrompt, excludeSlug)
+		// Elevation gate (spec 2026-12-22): spec-corpus injection activates
+		// only when the user on whose behalf the generation runs holds the
+		// agent.spec_search node — the same node gating interactive corpus
+		// access. Studio jobs carry their creator; regeneration carries the
+		// actor. Machine intel promotion never reaches this path.
+		input.SpecGrounding = a.specGroundingElevated(ctx, job.CreatedBy)
 
 		composed, err := a.composer.Compose(ctx, input)
 		if err != nil {
@@ -2884,6 +2909,14 @@ func (a *studioDraftProcessorAdapter) studioGenerateBody(ctx context.Context, jo
 	}
 
 	return a.legacyStudioGenerateBody(ctx, job, voicePrompt, intelCtx.raw)
+}
+
+// specGroundingElevated evaluates the elevation gate: the generation's
+// requesting user must hold agent.spec_search for corpus injection to be
+// even eligible — capability and relevance gates still apply downstream.
+func (a *studioDraftProcessorAdapter) specGroundingElevated(ctx context.Context, userID pgtype.UUID) bool {
+	return a.perms != nil && userID.Valid &&
+		a.perms.HasPermission(ctx, userID, "agent.spec_search")
 }
 
 func (a *studioDraftProcessorAdapter) resolveStudioVoicePrompt(ctx context.Context, job studio.Job, personaVoice string) string {

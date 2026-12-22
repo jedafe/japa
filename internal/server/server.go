@@ -2853,6 +2853,17 @@ func NewServer(database *db.DB, cfg *config.Config) *chi.Mux {
 		}
 	}
 
+	// RAG Knowledge Layer construction is hoisted ahead of the composition
+	// engine because the composer's spec-grounding retriever is a second
+	// caller of the §121 privileged retrieval path (spec 2026-12-22). All
+	// downstream RAG wiring (indexers, handlers) stays in place below.
+	ragStore := rag.NewStore(database)
+	ragService := rag.NewService(ragStore, settingsService)
+	ragService.SetEmbedder(ai.NewRAGEmbedder(aiDispatcher))
+	ragService.SetEnqueuer(taskEnqueuer)
+	ragService.SetCache(vkClient.Redis())
+	ragService.SetFeatureChecker(featureChecker) // rag.enabled reads feature_flags
+
 	// Guide composition engine (operator directive 2026-12-20): at promotion
 	// time one content_generation turn writes the comprehensive reader-facing
 	// body — replacing the thin deterministic field-list stub — and surfaces
@@ -2880,6 +2891,12 @@ func NewServer(database *db.DB, cfg *config.Config) *chi.Mux {
 				return settingsService.GetIntOr(ctx, key, def)
 			}, contentType)
 		}),
+		// Spec-grounded generation (spec 2026-12-22): the retriever rides the
+		// §121 privileged path; the resolver folds both feature flags into the
+		// capability gate. The elevation gate lives in the studio adapter —
+		// grounding still requires all three gates to pass.
+		promoter.WithComposerSpecRetriever(&specGroundingRetriever{svc: ragService}),
+		promoter.WithComposerSpecGroundingResolver(specGroundingResolver(featureChecker, settingsService)),
 	)
 
 	// intel.composition_enabled controls autonomous promotion spend only. An
@@ -3034,12 +3051,6 @@ func NewServer(database *db.DB, cfg *config.Config) *chi.Mux {
 
 	// RAG Knowledge Layer (Section 69, ADR-069) — chunked embedding storage
 	// in content_embeddings (pgvector HNSW) + cosine retrieval at chat time.
-	ragStore := rag.NewStore(database)
-	ragService := rag.NewService(ragStore, settingsService)
-	ragService.SetEmbedder(ai.NewRAGEmbedder(aiDispatcher))
-	ragService.SetEnqueuer(taskEnqueuer)
-	ragService.SetCache(vkClient.Redis())
-	ragService.SetFeatureChecker(featureChecker) // rag.enabled reads feature_flags
 	participationService.SetContextRetriever(&personaRAGRetriever{svc: ragService})
 	ragHandlers := rag.NewHandlers(ragService, settingsService)
 	ragHandlers.SetFeatureChecker(featureChecker) // rag.enabled read/write-through to feature_flags
@@ -3353,11 +3364,15 @@ func NewServer(database *db.DB, cfg *config.Config) *chi.Mux {
 	// rag:reindex_specs task. Flag-off is a stable state — wrap it in
 	// asynq.SkipRetry so the task doesn't burn retries.
 	worker.RegisterSpecCorpusIndexer(func(ctx context.Context, dir string) error {
-		if dir == "" {
-			dir = cfg.SpecCorpusDir
+		// An explicit dir payload is a deliberate single-root re-scoping;
+		// empty resolves the full configured root list so the shared sweep
+		// never treats a subset run as mass deletion (spec 2026-12-22).
+		roots := cfg.SpecCorpusRootList()
+		if dir != "" {
+			roots = []string{dir}
 		}
 
-		if _, err := ragService.ReindexSpecCorpus(ctx, dir); err != nil {
+		if _, err := ragService.ReindexSpecCorpusRoots(ctx, roots); err != nil {
 			if errors.Is(err, rag.ErrSpecCorpusDisabled) {
 				return fmt.Errorf("%w: %w", asynq.SkipRetry, err)
 			}

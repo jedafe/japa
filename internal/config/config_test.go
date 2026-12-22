@@ -348,3 +348,46 @@ func TestLoad_ProductionAcceptsLegacyEncryptionKey(t *testing.T) {
 		t.Fatalf("Load should succeed with legacy JC_TOTP_ENCRYPTION_KEY, got: %v", err)
 	}
 }
+
+// testSpecCorpusDefaultRoot is the canonical default corpus root —
+// extracted per the repo goconst ratchet.
+const testSpecCorpusDefaultRoot = ".jeos"
+
+// TestSpecCorpusRootList — multi-root corpus resolution (spec
+// 2026-12-22-spec-grounded-generation.md): plural env wins, legacy single
+// dir is the fallback, .jeos is the default, whitespace/empties trim out.
+func TestSpecCorpusRootList(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name   string
+		dirs   string
+		legacy string
+		want   []string
+	}{
+		{"plural env wins", ".jeos,docs", ".other", []string{testSpecCorpusDefaultRoot, "docs"}},
+		{"legacy fallback", "", testSpecCorpusDefaultRoot, []string{testSpecCorpusDefaultRoot}},
+		{"default when both empty", "", "", []string{testSpecCorpusDefaultRoot}},
+		{"whitespace and empty parts trim", " .jeos , , docs ,", "", []string{testSpecCorpusDefaultRoot, "docs"}},
+		{"all-empty plural falls back to legacy", " , ,", testSpecCorpusDefaultRoot, []string{testSpecCorpusDefaultRoot}},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			cfg := Config{SpecCorpusDirs: tc.dirs, SpecCorpusDir: tc.legacy}
+			got := cfg.SpecCorpusRootList()
+
+			if len(got) != len(tc.want) {
+				t.Fatalf("roots = %v, want %v", got, tc.want)
+			}
+
+			for i := range got {
+				if got[i] != tc.want[i] {
+					t.Fatalf("roots = %v, want %v", got, tc.want)
+				}
+			}
+		})
+	}
+}

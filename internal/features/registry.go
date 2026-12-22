@@ -156,6 +156,10 @@ var Registry = []Feature{
 	// V2 AI / Infrastructure extensions
 	{Key: "rag.enabled", Label: "RAG / JapaBot Knowledge", Description: "Retrieval-augmented generation knowledge layer for JapaBot grounding", Default: false, Category: "AI", SettingsCategory: "rag"},
 	{Key: "rag.spec_corpus", Label: "Engineering Spec Corpus", Description: "Indexes the .jeos spec tree into RAG as private spec_doc chunks for the staff-only spec.search agent tool (§121)", Default: false, Category: "AI", SettingsCategory: "rag"},
+	// Spec-grounded generation (spec 2026-12-22): master reachability for
+	// corpus injection into composition turns. Off by default — grounding
+	// also requires rag.spec_corpus and the agent.spec_search elevation gate.
+	{Key: "generation.spec_grounding", Label: "Spec-Grounded Generation", Description: "Injects retrieved engineering-spec corpus chunks into Studio composition turns for elevated users (agent.spec_search holders) writing platform-internals documentation", Default: false, Category: "AI", SettingsCategory: "studio"},
 	{Key: "studio.enabled", Label: "AI Content Studio", Description: "AI-powered content generation studio with persona-driven jobs", Default: false, Category: "AI", SettingsCategory: "studio"},
 	{Key: "participation.enabled", Label: "Participation Orchestration", Description: "Persona-driven participation orchestration engine", Default: false, Category: "AI", SettingsCategory: "participation"},
 	{Key: "campaign.enabled", Label: "AI Content Campaigns", Description: "Admin-run AI content campaign planning and execution (§104)", Default: true, Category: "AI"},
