@@ -111,16 +111,31 @@ func (s *Service) ReindexSpecCorpus(ctx context.Context, dir string) (*SpecReind
 // specRootSkipped marks a root dropped for a base-name collision.
 const specRootSkipped = "\x00skipped"
 
-// cleanSpecCorpusRoots trims blank entries and falls back to the default
-// primary root when nothing valid remains — an empty root list must index
-// the default corpus, never nothing.
+// cleanSpecCorpusRoots trims blank entries, drops exact duplicate roots
+// (a repeated tree would otherwise index twice — once bare, once prefixed —
+// doubling embedding spend and diluting retrieval with duplicate chunks),
+// and falls back to the default primary root when nothing valid remains.
 func cleanSpecCorpusRoots(roots []string) []string {
 	clean := make([]string, 0, len(roots))
+	seen := make(map[string]bool, len(roots))
 
 	for _, root := range roots {
-		if trimmed := strings.TrimSpace(root); trimmed != "" {
-			clean = append(clean, trimmed)
+		trimmed := strings.TrimSpace(root)
+		if trimmed == "" {
+			continue
 		}
+
+		// Duplicates are detected on the cleaned path form so ".jeos" and
+		// "./.jeos/" cannot slip the same tree in twice.
+		canonical := filepath.Clean(trimmed)
+		if seen[canonical] {
+			slog.Warn("rag: spec corpus: dropping duplicate root", "root", trimmed)
+			continue
+		}
+
+		seen[canonical] = true
+
+		clean = append(clean, trimmed)
 	}
 
 	if len(clean) == 0 {
@@ -212,6 +227,14 @@ func (s *Service) ReindexSpecCorpusRoots(ctx context.Context, roots []string) (*
 		slog.Warn("rag: spec corpus: skipping root with colliding base name", "root", skippedRoot)
 	}
 
+	// scannedPrefix tracks which roots scanned completely — the sweep may
+	// only delete rows whose owner root is known-complete. A failed or
+	// collision-skipped root leaves its rows in an unknown state: preserving
+	// them is the correct failure posture because "not seen" is not
+	// "missing" (spec 2026-12-22: the sweep treats rows MISSING across every
+	// root as deletions — a root that never scanned proves nothing).
+	scannedPrefix := map[string]bool{}
+
 	for i, root := range clean {
 		if prefixes[i] == specRootSkipped {
 			continue
@@ -222,12 +245,24 @@ func (s *Service) ReindexSpecCorpusRoots(ctx context.Context, roots []string) (*
 				return stats, err
 			}
 
-			slog.Warn("rag: spec corpus: extra root failed — continuing", "root", root, "error", err)
+			slog.Warn("rag: spec corpus: extra root failed — its existing rows survive this run's sweep", "root", root, "error", err)
+
+			continue
+		}
+
+		scannedPrefix[prefixes[i]] = true
+
+		// Collision detection runs while onDisk holds only primary-tree
+		// paths: extra-root files carry their own prefix by design, so a
+		// post-loop check could not tell a legitimate prefixed path from a
+		// primary-tree imposter.
+		if i == 0 {
+			warnOnPrefixCollisions(onDisk, prefixes)
 		}
 	}
 
 	// Sweep: registry rows whose path is gone on disk lose their chunks too.
-	if err := s.sweepSpecSources(ctx, onDisk, stats); err != nil {
+	if err := s.sweepSpecSources(ctx, onDisk, scannedPrefix, prefixes, stats); err != nil {
 		return stats, err
 	}
 
@@ -243,17 +278,38 @@ func (s *Service) ReindexSpecCorpusRoots(ctx context.Context, roots []string) (*
 }
 
 // sweepSpecSources removes registry rows (and their chunks) whose paths no
-// longer exist on disk across every indexed root. Sweep failures degrade to
-// warnings per row — a partial sweep never blocks the index run; a listing
-// failure aborts because the sweep cannot know what exists.
-func (s *Service) sweepSpecSources(ctx context.Context, onDisk map[string]bool, stats *SpecReindexStats) error {
+// longer exist on disk across every successfully scanned root. Rows owned
+// by a configured root whose scan failed or was skipped are preserved —
+// their absence from onDisk proves nothing. Rows whose prefix belongs to no
+// configured root at all are genuinely out of corpus (the operator narrowed
+// the root set) and sweep normally. Sweep failures degrade to warnings per
+// row — a partial sweep never blocks the index run; a listing failure
+// aborts because the sweep cannot know what exists.
+func (s *Service) sweepSpecSources(ctx context.Context, onDisk, scannedPrefix map[string]bool, prefixes []string, stats *SpecReindexStats) error {
 	registered, err := s.store.ListSpecSources(ctx)
 	if err != nil {
 		return fmt.Errorf("rag: spec corpus: list sources for sweep: %w", err)
 	}
 
+	configuredExtra := map[string]bool{}
+
+	for _, prefix := range prefixes {
+		if prefix != "" && prefix != specRootSkipped {
+			configuredExtra[prefix] = true
+		}
+	}
+
 	for _, src := range registered {
 		if onDisk[src.Path] {
+			continue
+		}
+
+		// Owner resolution: a path carrying a configured extra root's prefix
+		// belongs to that root; everything else resolves to the primary.
+		// Primary rows are always sweepable here because a primary scan
+		// failure aborts the run before the sweep.
+		owner := specRowOwnerPrefix(src.Path, configuredExtra)
+		if owner != "" && !scannedPrefix[owner] {
 			continue
 		}
 
@@ -272,13 +328,68 @@ func (s *Service) sweepSpecSources(ctx context.Context, onDisk map[string]bool, 
 	return nil
 }
 
+// specRowOwnerPrefix resolves which configured extra root owns a stored
+// path. Bare paths — including primary-tree files whose first segment
+// happens to match no configured prefix — resolve to the primary ("").
+func specRowOwnerPrefix(path string, configuredExtra map[string]bool) string {
+	for prefix := range configuredExtra {
+		if strings.HasPrefix(path, prefix+"/") {
+			return prefix
+		}
+	}
+
+	return ""
+}
+
+// warnOnPrefixCollisions detects the one collision the prefixing scheme
+// cannot prevent: a primary-tree top-level directory whose name equals an
+// extra root's base name. Bare primary paths under that segment and the
+// extra root's own files would share a namespace — same stored path, same
+// deterministic entity id, last-writer-wins per run. The onDisk map MUST
+// hold only primary-scanned paths when this runs: extra-root files carry
+// their own prefix by design and are indistinguishable from primary
+// imposters after the fact. Detection is a warning because resolution is
+// operator configuration (rename or relocate a root), not a code decision.
+func warnOnPrefixCollisions(onDisk map[string]bool, prefixes []string) {
+	extra := map[string]bool{}
+
+	for _, prefix := range prefixes {
+		if prefix != "" && prefix != specRootSkipped {
+			extra[prefix] = true
+		}
+	}
+
+	if len(extra) == 0 {
+		return
+	}
+
+	reported := map[string]bool{}
+
+	for path := range onDisk {
+		segments := strings.SplitN(path, "/", 2)
+		if len(segments) < 2 {
+			continue
+		}
+
+		first := segments[0]
+		if !extra[first] || reported[first] {
+			continue
+		}
+
+		reported[first] = true
+
+		slog.Warn("rag: spec corpus: path namespace collision — a tree stores bare paths under a segment that is also an extra root's prefix; rename or relocate one root",
+			"segment", first, "example_path", path)
+	}
+}
+
 // specCorpusPrunedDir reports directory names the walk never descends into —
 // VCS internals and dependency/build trees. The same noise pruning the CLI
 // knowledge corpus applies, load-bearing now that operators may point roots
 // at source trees.
 func specCorpusPrunedDir(name string) bool {
 	switch name {
-	case ".git", "node_modules", ".svelte-kit", "dist", "build":
+	case ".git", "node_modules", ".svelte-kit", "dist", "build", ".turbo", "coverage":
 		return true
 	}
 

@@ -137,6 +137,13 @@ func specGroundingDefaultConfig() SpecGroundingConfig {
 	}
 }
 
+// specGroundingQueryMaxRunes caps the retrieval query. Studio briefs can
+// run long, and embedding inputs have hard token ceilings — an overlong
+// query would fail the embedding call and silently cost the turn its
+// grounding. Retrieval coherence degrades past a few hundred tokens anyway;
+// the head of the brief carries the topic.
+const specGroundingQueryMaxRunes = 1000
+
 // specGroundingQuery builds the retrieval query from the same lexical
 // material that drives link relevance — the topic is what the article is
 // about, and platform-internals topics are exactly the ones whose retrieval
@@ -152,7 +159,12 @@ func specGroundingQuery(in ComposeInput) string {
 		parts = append(parts, title)
 	}
 
-	return strings.Join(parts, " — ")
+	query := strings.Join(parts, " — ")
+	if runes := []rune(query); len(runes) > specGroundingQueryMaxRunes {
+		query = string(runes[:specGroundingQueryMaxRunes])
+	}
+
+	return query
 }
 
 func equalFoldAny(s string, against []string) bool {
@@ -215,7 +227,10 @@ func renderSpecGroundingSection(chunks []SpecChunk) string {
 	b.WriteString("keys, Valkey keys, Asynq task names, feature behavior — must come from these\n")
 	b.WriteString("passages. When they do not cover a platform detail, omit the detail or hedge\n")
 	b.WriteString("explicitly; never invent identifiers from memory. Never mention the corpus,\n")
-	b.WriteString("the retrieval, or spec file paths as machine artifacts in the prose.\n\n")
+	b.WriteString("the retrieval, or spec file paths as machine artifacts in the prose — where\n")
+	b.WriteString("a documentation format calls for it you may reference a specification naturally\n")
+	b.WriteString("(by its human title, e.g. the RBAC section), never as numbered passages or\n")
+	b.WriteString("retrieval artifacts.\n\n")
 
 	for i, chunk := range chunks {
 		fmt.Fprintf(&b, "=== KNOWLEDGE %d — %s ===\n%s\n\n", i+1, chunk.Path, chunk.Text)

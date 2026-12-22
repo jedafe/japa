@@ -361,3 +361,21 @@ func TestClampSpecGroundingConfigBounds(t *testing.T) {
 		t.Errorf("below-range MaxTokens = %d, want boundary clamp %d", low.MaxTokens, specGroundingMinMaxTokens)
 	}
 }
+
+func TestSpecGroundingQueryCapsLongBriefs(t *testing.T) {
+	t.Parallel()
+
+	long := strings.Repeat("detailed editorial brief sentence. ", 100) // ~3500 chars
+	in := ComposeInput{TopicPrompt: long}
+
+	got := specGroundingQuery(in)
+	if len([]rune(got)) != specGroundingQueryMaxRunes {
+		t.Errorf("query len = %d runes, want cap %d", len([]rune(got)), specGroundingQueryMaxRunes)
+	}
+
+	// Short inputs pass through untouched.
+	short := ComposeInput{TopicPrompt: "How studio jobs run"}
+	if got := specGroundingQuery(short); got != "How studio jobs run" {
+		t.Errorf("short query = %q, want untouched passthrough", got)
+	}
+}

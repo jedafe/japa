@@ -598,7 +598,10 @@ func (r *specGroundingRetriever) RetrieveSpecs(ctx context.Context, query string
 		return nil, nil
 	}
 
-	chunks, err := r.svc.RetrievePrivileged(ctx, query, "", "", topK)
+	// "en" matches the index-time language stamp and the interactive
+	// spec.search tool exactly, so injection reuses the same privileged
+	// retrieval cache entries instead of forking them.
+	chunks, err := r.svc.RetrievePrivileged(ctx, query, "en", "", topK)
 	if err != nil {
 		return nil, err
 	}

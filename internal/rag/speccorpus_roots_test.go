@@ -74,19 +74,49 @@ func TestSpecRootPrefixesCollidingBaseNamesSkipLater(t *testing.T) {
 	}
 }
 
-func TestSpecRootPrefixesCollisionWithPrimaryBaseName(t *testing.T) {
+func TestSpecRootPrefixesExtraRootSharingPrimaryBaseNameIsLegitimate(t *testing.T) {
 	t.Parallel()
 
-	// An extra root whose base name matches an earlier EXTRA root collides;
-	// the primary never claims a prefix, so a first extra root named .jeos
-	// is legitimate (distinct trees, distinct stored paths).
-	prefixes, skipped := specRootPrefixes([]string{testPrimaryCorpusRoot, testDocsCorpusRoot, "alt/docs2"})
+	// The primary never claims a prefix, so an extra root whose base name
+	// matches the primary's own base name is legitimate: the primary stores
+	// bare paths (sections/x.md) while the extra tree stores prefixed paths
+	// (.jeos/sections/y.md) — distinct trees, distinct stored paths.
+	prefixes, skipped := specRootPrefixes([]string{testPrimaryCorpusRoot, testDocsCorpusRoot, "/srv/other/.jeos"})
 	if len(skipped) != 0 {
-		t.Fatalf("skipped = %v, want none — distinct base names", skipped)
+		t.Fatalf("skipped = %v, want none — the primary claims no prefix to collide with", skipped)
 	}
 
-	if prefixes[2] != "docs2" {
-		t.Errorf("prefix = %q", prefixes[2])
+	if prefixes[2] != testPrimaryCorpusRoot {
+		t.Errorf("prefix = %q, want the shared base name %q", prefixes[2], testPrimaryCorpusRoot)
+	}
+}
+
+func TestCleanSpecCorpusRootsDropsExactDuplicates(t *testing.T) {
+	t.Parallel()
+
+	got := cleanSpecCorpusRoots([]string{testPrimaryCorpusRoot, testDocsCorpusRoot, testDocsCorpusRoot})
+	if len(got) != 2 {
+		t.Fatalf("clean = %v, want duplicate root dropped", got)
+	}
+
+	// Path-form variants of the same tree dedupe on the cleaned form.
+	got = cleanSpecCorpusRoots([]string{testPrimaryCorpusRoot, "./" + testPrimaryCorpusRoot + "/"})
+	if len(got) != 1 {
+		t.Fatalf("clean = %v, want path-form duplicate dropped", got)
+	}
+}
+
+func TestSpecCorpusPrunedDirMatchesCLIKnowledgeRules(t *testing.T) {
+	t.Parallel()
+
+	for _, dir := range []string{".git", "node_modules", ".svelte-kit", "dist", "build", ".turbo", "coverage"} {
+		if !specCorpusPrunedDir(dir) {
+			t.Errorf("directory %s must be pruned per the CLI knowledge corpus rules", dir)
+		}
+	}
+
+	if specCorpusPrunedDir("sections") {
+		t.Error("ordinary corpus directories must never be pruned")
 	}
 }
 
@@ -118,5 +148,29 @@ func TestSpecCorpusFileIsSecret(t *testing.T) {
 
 	if specCorpusFileIsSecret("environment.md") {
 		t.Error("ordinary files mentioning environment must index normally")
+	}
+}
+
+func TestSpecRowOwnerPrefix(t *testing.T) {
+	t.Parallel()
+
+	configured := map[string]bool{"docs": true, "internal": true}
+
+	tests := []struct {
+		path string
+		want string
+	}{
+		{"docs/runbooks/deploy.md", "docs"},       // extra-root file
+		{"internal/server/server.go", "internal"}, // source-root file
+		{"sections/75-ai-content-studio.md", ""},  // bare primary path
+		{"docs", ""},                              // exact prefix without child — not owned
+		{"docsify/x.md", ""},                      // prefix must match a full segment
+		{"other/x.md", ""},                        // unconfigured prefix resolves primary
+	}
+
+	for _, tc := range tests {
+		if got := specRowOwnerPrefix(tc.path, configured); got != tc.want {
+			t.Errorf("owner(%q) = %q, want %q", tc.path, got, tc.want)
+		}
 	}
 }
