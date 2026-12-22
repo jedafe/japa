@@ -174,9 +174,12 @@ func (s *Service) ScopeHash(ctx context.Context, viewerID pgtype.UUID) string {
 
 // ragQueryCacheKey builds the Valkey key for a cached retrieval result.
 // The hash is over ( query_embedding, language, top_k, geo_space_id,
-// viewer scope) so identical queries hit the cache and scoped results
-// never cross viewers (§69 scoped-retrieval amendment).
-func ragQueryCacheKey(queryEmbedding []float32, language string, topK int32, geoSpaceID *pgtype.UUID, scope RetrievalScope) string {
+// viewer scope, path_prefix ) so identical queries hit the cache and scoped
+// results never cross viewers (§69 scoped-retrieval amendment). The path
+// prefix rides in the key because RetrievePrivileged's filter changes the
+// result set — two identical queries differing only in prefix must never
+// share an entry (§121 cache-key amendment 2026-12-22).
+func ragQueryCacheKey(queryEmbedding []float32, language string, topK int32, geoSpaceID *pgtype.UUID, scope RetrievalScope, pathPrefix string) string {
 	h := sha256.New()
 	h.Write(make([]byte, 16))
 
@@ -192,6 +195,8 @@ func ragQueryCacheKey(queryEmbedding []float32, language string, topK int32, geo
 	}
 
 	h.Write([]byte(language))
+	h.Write([]byte{0}) // language/prefix separator — a suffix-free encoding
+	h.Write([]byte(pathPrefix))
 	h.Write([]byte{byte(topK), byte(topK >> 8), byte(topK >> 16), byte(topK >> 24)}) // #nosec G115 -- bit extraction, no overflow
 
 	if geoSpaceID != nil && geoSpaceID.Valid {
@@ -383,7 +388,7 @@ func (s *Service) Retrieve(ctx context.Context, query, language string, geoSpace
 
 	// Check cache — the key folds in the scope hash so scoped results
 	// never cross viewers.
-	cacheKey := ragQueryCacheKey(queryVec, language, topK, geoSpaceID, scope)
+	cacheKey := ragQueryCacheKey(queryVec, language, topK, geoSpaceID, scope, "")
 	if s.cache != nil {
 		if cached, err := s.cache.Get(ctx, cacheKey).Result(); err == nil && cached != "" {
 			var results []RetrievedChunk

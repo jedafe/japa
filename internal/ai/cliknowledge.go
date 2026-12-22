@@ -47,7 +47,13 @@ var knowledgeGlobalSkipDirs = map[string]bool{
 // corpus curation is the only barrier between them and the agent's
 // reading tools. Examples are excluded too: marginal value, same shape.
 func knowledgeFileIsSecret(name string) bool {
-	return name == ".env" || strings.HasPrefix(name, ".env.")
+	// The env-file secret shape is shared with the spec corpus indexer
+	// (internal/rag keeps its own copy — the packages must not couple, and
+	// the rule changes rarely enough that the duplication is the cheaper
+	// evil; keep them in sync). Covers .envrc and the *.env suffix
+	// alongside .env/.env.* (§121 confinement amendment 2026-12-22).
+	return name == ".env" || name == ".envrc" ||
+		strings.HasPrefix(name, ".env.") || strings.HasSuffix(name, ".env")
 }
 
 // knowledgeCorpusDirs are the repo-relative trees synced into the workspace

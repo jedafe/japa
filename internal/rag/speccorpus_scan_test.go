@@ -227,14 +227,21 @@ func TestInvalidateRetrievalCacheScanErrorTolerated(t *testing.T) {
 func TestReindexSpecRootDegradesUnreadableFiles(t *testing.T) {
 	t.Parallel()
 
+	if os.Geteuid() == 0 {
+		t.Skip("root reads anything — the permission fixture cannot fail")
+	}
+
 	tmp := t.TempDir()
 
-	// A dangling symlink with an indexed extension: Lstat succeeds (the walk
-	// reaches it) but ReadFile fails deterministically on every platform —
-	// the mid-scan-deletion / broken-permission failure class. Before the
-	// scan-degradation amendment this aborted the whole root scan.
-	if err := os.Symlink(filepath.Join(tmp, "does-not-exist.md"), filepath.Join(tmp, "broken.md")); err != nil {
-		t.Fatalf("symlink: %v", err)
+	// A regular file the process cannot read: the permission-denied /
+	// mid-scan-deletion failure class. Before the scan-degradation amendment
+	// this aborted the whole root scan.
+	if err := os.WriteFile(filepath.Join(tmp, "broken.md"), []byte("# spec"), 0o600); err != nil {
+		t.Fatalf("write broken: %v", err)
+	}
+
+	if err := os.Chmod(filepath.Join(tmp, "broken.md"), 0o000); err != nil {
+		t.Fatalf("chmod: %v", err)
 	}
 
 	// Non-matching entries are skipped before any read, proving the walk
@@ -245,10 +252,9 @@ func TestReindexSpecRootDegradesUnreadableFiles(t *testing.T) {
 
 	stats := &SpecReindexStats{}
 	onDisk := map[string]bool{}
-
 	var protected []string
 
-	// The nil store is never reached: the dangling symlink skips before any
+	// The nil store is never reached: the unreadable file skips before any
 	// store interaction and the .txt file filters out even earlier.
 	svc := &Service{}
 
@@ -266,5 +272,87 @@ func TestReindexSpecRootDegradesUnreadableFiles(t *testing.T) {
 	// if it had been indexed.
 	if !onDisk["broken.md"] {
 		t.Error("unreadable file must be marked onDisk so its rows survive the sweep")
+	}
+}
+
+func TestReindexSpecRootSkipsSymlinks(t *testing.T) {
+	t.Parallel()
+
+	tmp := t.TempDir()
+
+	// The confinement contract (§121 confinement amendment): a symlink with
+	// an indexed extension must never index — os.ReadFile would follow it
+	// past the name-based secret exclusion. The target here is innocent,
+	// but the rule is shape-based: non-regular entries never reach the read.
+	target := filepath.Join(tmp, "target-secret.env")
+	if err := os.WriteFile(target, []byte("SECRET=hunter2"), 0o600); err != nil {
+		t.Fatalf("write target: %v", err)
+	}
+
+	if err := os.Symlink(target, filepath.Join(tmp, "architecture.md")); err != nil {
+		t.Fatalf("symlink: %v", err)
+	}
+
+	stats := &SpecReindexStats{}
+	onDisk := map[string]bool{}
+
+	var protected []string
+
+	svc := &Service{}
+
+	if err := svc.reindexSpecRoot(t.Context(), tmp, "", "model", 400, stats, onDisk, &protected); err != nil {
+		t.Fatalf("symlink skip must not error the scan: %v", err)
+	}
+
+	// Skipped silently like any filtered entry — not unreadable (nothing
+	// failed), not scanned, and never marked on disk. Rows for symlink
+	// paths indexed before the hardening therefore sweep away on the next
+	// run — the remediation path.
+	if stats.FilesSkippedUnreadable != 0 {
+		t.Errorf("FilesSkippedUnreadable = %d, want 0 — symlink exclusion is a filter, not a failure", stats.FilesSkippedUnreadable)
+	}
+
+	if onDisk["architecture.md"] {
+		t.Error("symlink must never mark onDisk — indexing it would follow the link past the secret exclusion")
+	}
+}
+
+func TestSpecCorpusFileIsSecretShapes(t *testing.T) {
+	t.Parallel()
+
+	for _, name := range []string{".env", ".env.local", ".env.production", ".envrc", "prod.env", "staging.env"} {
+		if !specCorpusFileIsSecret(name) {
+			t.Errorf("%s must be excluded as a secret shape", name)
+		}
+	}
+
+	for _, name := range []string{"env.md", "environment.yaml", "notes-env.md", ".environment"} {
+		if specCorpusFileIsSecret(name) {
+			t.Errorf("%s is legitimate corpus content — must not be excluded", name)
+		}
+	}
+}
+
+func TestRagQueryCacheKeyFoldsPathPrefix(t *testing.T) {
+	t.Parallel()
+
+	vec := []float32{0.1, 0.2, 0.3}
+	scope := RetrievalScope{CanSeePrivate: true}
+
+	base := ragQueryCacheKey(vec, "en", 6, nil, scope, "")
+	unprefixedAgain := ragQueryCacheKey(vec, "en", 6, nil, scope, "")
+	prefixed := ragQueryCacheKey(vec, "en", 6, nil, scope, "sections/")
+	otherPrefix := ragQueryCacheKey(vec, "en", 6, nil, scope, "adr/")
+
+	if base != unprefixedAgain {
+		t.Error("identical inputs must produce identical keys")
+	}
+
+	if base == prefixed {
+		t.Error("prefixed and unprefixed queries must not share a cache entry — the prefix changes the result set")
+	}
+
+	if prefixed == otherPrefix {
+		t.Error("different prefixes must not share a cache entry")
 	}
 }

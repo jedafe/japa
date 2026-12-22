@@ -59,9 +59,20 @@ var specCorpusFileExts = map[string]bool{
 // specCorpusFileIsSecret reports filenames that must never be indexed
 // regardless of which roots the operator configures — the same exclusion
 // the CLI knowledge corpus applies (per-app .env files live inside repo
-// trees, and indexing is a one-way trip into embedding rows).
+// trees, and indexing is a one-way trip into embedding rows). The family
+// covers .envrc and the *.env suffix alongside .env/.env.* — same secret
+// shapes, commonly missed by the narrow rule.
 func specCorpusFileIsSecret(name string) bool {
-	return name == ".env" || strings.HasPrefix(name, ".env.")
+	return knowledgeShapeIsSecretEnv(name)
+}
+
+// knowledgeShapeIsSecretEnv is the env-file secret shape shared with the
+// CLI knowledge corpus (internal/ai keeps its own copy — the packages must
+// not couple, and the rule changes rarely enough that the duplication is
+// the cheaper evil; keep them in sync).
+func knowledgeShapeIsSecretEnv(name string) bool {
+	return name == ".env" || name == ".envrc" ||
+		strings.HasPrefix(name, ".env.") || strings.HasSuffix(name, ".env")
 }
 
 // specCorpusMaxFileBytes skips oversized files (generated dumps, vendored
@@ -224,6 +235,20 @@ func (s *Service) ReindexSpecCorpusRoots(ctx context.Context, roots []string) (*
 	stats := &SpecReindexStats{}
 	onDisk := make(map[string]bool)
 
+	// Indexed and swept content must be visible to the next query, not after
+	// cache expiry — negative entries would otherwise hide fresh content for
+	// the TTL (§121 scan/cache amendment). The invalidation fires whenever
+	// the run committed writes, including partial runs that then failed
+	// mid-scan: those chunks are in the database either way, and cached
+	// negative entries must not hide them. Family-wide because both corpora
+	// share the key family; acceptable because spec reindex is rare and
+	// operator-triggered.
+	defer func() {
+		if stats.FilesIndexed > 0 || stats.SourcesSwept > 0 {
+			s.invalidateRetrievalCache(ctx)
+		}
+	}()
+
 	var protected []string
 
 	prefixes, skipped := specRootPrefixes(clean)
@@ -270,18 +295,12 @@ func (s *Service) ReindexSpecCorpusRoots(ctx context.Context, roots []string) (*
 		return stats, err
 	}
 
-	// Indexed and swept content must be visible to the next query, not after
-	// cache expiry — negative entries would otherwise hide fresh content for
-	// the TTL (§121 scan/cache amendment). Family-wide because both corpora
-	// share the key family; acceptable because spec reindex is rare and
-	// operator-triggered.
-	s.invalidateRetrievalCache(ctx)
-
 	slog.Info("rag: spec corpus: reindex complete",
 		"scanned", stats.FilesScanned,
 		"indexed", stats.FilesIndexed,
 		"skipped_unchanged", stats.FilesSkipped,
 		"skipped_too_big", stats.FilesSkippedTooBig,
+		"skipped_unreadable", stats.FilesSkippedUnreadable,
 		"chunks", stats.ChunksWritten,
 		"swept", stats.SourcesSwept)
 
@@ -463,12 +482,14 @@ func warnOnPrefixCollisions(onDisk map[string]bool, prefixes []string) {
 }
 
 // specCorpusPrunedDir reports directory names the walk never descends into —
-// VCS internals and dependency/build trees. The same noise pruning the CLI
-// knowledge corpus applies, load-bearing now that operators may point roots
-// at source trees.
+// VCS internals and dependency/build trees. The CLI knowledge corpus list
+// plus vendor: the .go extension invites operators to point roots at Go
+// source trees, and an unpruned vendor tree is the node_modules-class noise
+// of that world (§121 confinement amendment 2026-12-22 — the CLI corpus
+// keeps its original list because its trees are fixed and curated).
 func specCorpusPrunedDir(name string) bool {
 	switch name {
-	case ".git", "node_modules", ".svelte-kit", "dist", "build", ".turbo", "coverage":
+	case ".git", "node_modules", ".svelte-kit", "dist", "build", ".turbo", "coverage", "vendor":
 		return true
 	}
 
@@ -503,6 +524,15 @@ func specCorpusDisplayPath(root, pathPrefix, path string) (string, error) {
 // amendment). Hashing, embedding, and store errors stay fatal: they are
 // systemic failure signatures where continuing wastes spend per file.
 func (s *Service) indexSpecWalkFile(ctx context.Context, root, path, pathPrefix string, d fs.DirEntry, model string, maxTokens int, stats *SpecReindexStats, onDisk map[string]bool) error {
+	// Non-regular entries never index — the same confinement the CLI
+	// knowledge corpus applies. This is a security boundary, not noise
+	// pruning: os.ReadFile follows symlinks, so a symlink with an indexed
+	// extension (architecture.md → ../../.env) would otherwise index the
+	// target's bytes straight past the name-based secret exclusion.
+	if !d.Type().IsRegular() {
+		return nil
+	}
+
 	if specCorpusFileIsSecret(d.Name()) {
 		return nil
 	}
@@ -762,7 +792,7 @@ func (s *Service) RetrievePrivileged(ctx context.Context, query, language, pathP
 
 	// Privileged scope: CanSeePrivate, no viewer, no memberships.
 	scope := RetrievalScope{CanSeePrivate: true}
-	cacheKey := ragQueryCacheKey(queryVec, language, topK, nil, scope)
+	cacheKey := ragQueryCacheKey(queryVec, language, topK, nil, scope, pathPrefix)
 
 	if s.cache != nil {
 		if cached, err := s.cache.Get(ctx, cacheKey).Result(); err == nil && cached != "" {
