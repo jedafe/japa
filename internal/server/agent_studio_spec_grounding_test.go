@@ -10,6 +10,7 @@ package server
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"testing"
 	"time"
@@ -42,6 +43,16 @@ func (f *groundingFakeRetriever) RetrieveSpecs(_ context.Context, _ string, _ in
 	return []promoter.SpecChunk{
 		{Path: "sections/75-ai-content-studio.md", Text: "Studio generation pipeline detail.", Similarity: 0.7},
 	}, nil
+}
+
+// groundingFakeBotChecker scripts the is_bot lookup.
+type groundingFakeBotChecker struct {
+	bot bool
+	err error
+}
+
+func (f *groundingFakeBotChecker) GetUserIsBot(_ context.Context, _ pgtype.UUID) (bool, error) {
+	return f.bot, f.err
 }
 
 // groundingTestBody passes a minimal composition parse: enough words for the
@@ -83,6 +94,7 @@ func TestStudioGenerateBody_ElevatedUserComposesGrounded(t *testing.T) {
 	a := &studioDraftProcessorAdapter{
 		composer: newGroundingTestComposer(retriever),
 		perms:    &stubBypassChecker{granted: map[string]bool{"agent.spec_search": true}},
+		userBots: &groundingFakeBotChecker{bot: false},
 	}
 
 	_, _, err := a.studioGenerateBody(context.Background(), groundingJob(userID), gen.GetAIPersonaByIDRow{}, studioIntelContext{}, "")
@@ -104,6 +116,7 @@ func TestStudioGenerateBody_UnelevatedUserComposesUngrounded(t *testing.T) {
 	a := &studioDraftProcessorAdapter{
 		composer: newGroundingTestComposer(retriever),
 		perms:    &stubBypassChecker{granted: map[string]bool{}}, // no nodes
+		userBots: &groundingFakeBotChecker{bot: false},
 	}
 
 	_, _, err := a.studioGenerateBody(context.Background(), groundingJob(userID), gen.GetAIPersonaByIDRow{}, studioIntelContext{}, "")
@@ -124,6 +137,7 @@ func TestStudioGenerateBody_MachineActorNeverGrounds(t *testing.T) {
 	a := &studioDraftProcessorAdapter{
 		composer: newGroundingTestComposer(retriever),
 		perms:    &stubBypassChecker{granted: map[string]bool{"agent.spec_search": true}},
+		userBots: &groundingFakeBotChecker{bot: false},
 	}
 
 	// Zero CreatedBy is the machine/system posture — intel promotion never
@@ -146,5 +160,63 @@ func TestSpecGroundingElevatedNilPermsFailsClosed(t *testing.T) {
 	userID := mustUUIDSrv(t, "00000000-0000-0000-0000-000000000053")
 	if a.specGroundingElevated(context.Background(), userID) {
 		t.Error("nil permission checker must fail closed")
+	}
+}
+
+func TestStudioGenerateBody_BotCreatorNeverGrounds(t *testing.T) {
+	t.Parallel()
+
+	userID := mustUUIDSrv(t, "00000000-0000-0000-0000-000000000054")
+	retriever := &groundingFakeRetriever{}
+
+	a := &studioDraftProcessorAdapter{
+		composer: newGroundingTestComposer(retriever),
+		perms:    &stubBypassChecker{granted: map[string]bool{"agent.spec_search": true}},
+		userBots: &groundingFakeBotChecker{bot: true}, // persona backing account
+	}
+
+	_, _, err := a.studioGenerateBody(context.Background(), groundingJob(userID), gen.GetAIPersonaByIDRow{}, studioIntelContext{}, "")
+	if err != nil {
+		t.Fatalf("generate: %v", err)
+	}
+
+	if retriever.called {
+		t.Error("bot-owned jobs must never compose grounded — autonomous composition is machine pipeline work whatever roles the bot carries")
+	}
+}
+
+func TestStudioGenerateBody_BotCheckErrorFailsClosed(t *testing.T) {
+	t.Parallel()
+
+	userID := mustUUIDSrv(t, "00000000-0000-0000-0000-000000000055")
+	retriever := &groundingFakeRetriever{}
+
+	a := &studioDraftProcessorAdapter{
+		composer: newGroundingTestComposer(retriever),
+		perms:    &stubBypassChecker{granted: map[string]bool{"agent.spec_search": true}},
+		userBots: &groundingFakeBotChecker{err: errors.New("db unreachable")},
+	}
+
+	_, _, err := a.studioGenerateBody(context.Background(), groundingJob(userID), gen.GetAIPersonaByIDRow{}, studioIntelContext{}, "")
+	if err != nil {
+		t.Fatalf("generate: %v", err)
+	}
+
+	if retriever.called {
+		t.Error("a failed bot check must fail closed — unverifiable identity is not elevation")
+	}
+}
+
+func TestSpecGroundingElevatedNilBotCheckerFailsClosed(t *testing.T) {
+	t.Parallel()
+
+	a := &studioDraftProcessorAdapter{
+		perms: &stubBypassChecker{granted: map[string]bool{"agent.spec_search": true}},
+		// no userBots — the machine-identity question is unanswerable
+	}
+
+	userID := mustUUIDSrv(t, "00000000-0000-0000-0000-000000000056")
+	if a.specGroundingElevated(context.Background(), userID) {
+		t.Error("missing bot checker must fail closed")
 	}
 }

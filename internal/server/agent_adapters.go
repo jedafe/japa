@@ -807,6 +807,15 @@ type hitlBypassChecker interface {
 	HasPermission(ctx context.Context, userID pgtype.UUID, permKey string) bool
 }
 
+// specGroundingBotChecker reports whether a user row is a machine (bot)
+// account. The spec-grounding elevation gate exists for staff acting
+// deliberately; a bot-owned job is machine pipeline work regardless of what
+// roles the backing account happens to carry, so bots never elevate (spec
+// 2026-12-22: autonomous composition is never grounded).
+type specGroundingBotChecker interface {
+	GetUserIsBot(ctx context.Context, userID pgtype.UUID) (bool, error)
+}
+
 type agentDraftProcessorAdapter struct {
 	contentSvc   *content.Service
 	aiStore      *ai.Store
@@ -1626,6 +1635,7 @@ type studioDraftProcessorAdapter struct {
 	storySvc        storyDraftGenerator
 	campaignSvc     campaignItemSyncer
 	perms           hitlBypassChecker
+	userBots        specGroundingBotChecker
 }
 
 // campaignItemSyncer is the subset of the campaign service the Studio processor
@@ -2914,9 +2924,29 @@ func (a *studioDraftProcessorAdapter) studioGenerateBody(ctx context.Context, jo
 // specGroundingElevated evaluates the elevation gate: the generation's
 // requesting user must hold agent.spec_search for corpus injection to be
 // even eligible — capability and relevance gates still apply downstream.
+// Bot-owned jobs never elevate: the backing account is a machine identity,
+// and autonomous composition stays ungrounded no matter which roles the
+// bot happens to carry. A lookup failure fails closed.
 func (a *studioDraftProcessorAdapter) specGroundingElevated(ctx context.Context, userID pgtype.UUID) bool {
-	return a.perms != nil && userID.Valid &&
-		a.perms.HasPermission(ctx, userID, "agent.spec_search")
+	if a.perms == nil || !userID.Valid ||
+		!a.perms.HasPermission(ctx, userID, "agent.spec_search") {
+		return false
+	}
+
+	// The bot check is mandatory, not optional: without it the machine
+	// identity question is unanswerable, and an unanswerable security gate
+	// fails closed. Production wiring always injects the checker.
+	if a.userBots == nil {
+		return false
+	}
+
+	isBot, err := a.userBots.GetUserIsBot(ctx, userID)
+	if err != nil {
+		slog.Warn("studio: spec grounding bot check failed — failing closed", "user_id", userID, "error", err)
+		return false
+	}
+
+	return !isBot
 }
 
 func (a *studioDraftProcessorAdapter) resolveStudioVoicePrompt(ctx context.Context, job studio.Job, personaVoice string) string {

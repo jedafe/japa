@@ -2934,6 +2934,7 @@ func NewServer(database *db.DB, cfg *config.Config) *chi.Mux {
 		docsSvc:         docsService,
 		storySvc:        storyService,
 		perms:           rbacResolver,
+		userBots:        gen.New(database.Reader),
 	})
 
 	// Wire the intelligence store into the Studio handlers so the
