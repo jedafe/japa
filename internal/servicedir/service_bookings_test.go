@@ -450,7 +450,7 @@ func insertTestUser(t *testing.T, database *db.DB, username string) pgtype.UUID 
 	}
 
 	t.Cleanup(func() {
-		ctx := t.Context()
+		ctx := context.WithoutCancel(t.Context()) // cleanup outlives test cancellation
 		database.Writer.Exec(ctx, `DELETE FROM service_bookings WHERE booker_user_id = $1 OR provider_user_id = $1`, id)
 		database.Writer.Exec(ctx, `DELETE FROM user_profiles WHERE user_id = $1`, id)
 		database.Writer.Exec(ctx, `DELETE FROM users WHERE id = $1`, id)
@@ -493,7 +493,7 @@ func insertListing(t *testing.T, database *db.DB, authorID pgtype.UUID, kind, ca
 	}
 
 	t.Cleanup(func() {
-		ctx := t.Context()
+		ctx := context.WithoutCancel(t.Context()) // cleanup outlives test cancellation
 		database.Writer.Exec(ctx,
 			`DELETE FROM service_bookings WHERE listing_meta_id = $1`, metaID)
 		database.Writer.Exec(ctx, `DELETE FROM service_listing_meta WHERE id = $1`, metaID)
@@ -698,9 +698,9 @@ func TestMentorshipCreateBooking_LiveDB(t *testing.T) {
 		}
 
 		t.Cleanup(func() {
-			database.Writer.Exec(t.Context(),
+			_, _ = database.Writer.Exec(context.WithoutCancel(t.Context()),
 				`DELETE FROM service_bookings WHERE org_id = $1`, orgID)
-			database.Writer.Exec(t.Context(),
+			_, _ = database.Writer.Exec(context.WithoutCancel(t.Context()),
 				`DELETE FROM organizations WHERE id = $1`, orgID)
 		})
 

@@ -65,7 +65,7 @@ func TestPrivateSpaceGate_GetSpace(t *testing.T) {
 	ctx := t.Context()
 	// t.Context() is cancelled before Cleanup funcs run — teardown
 	// deletes need a live context or they silently no-op.
-	bg := t.Context()
+	bg := context.Background() // uncancelled — cleanup-only context; t.Context() is cancelled before cleanups run
 	q := gen.New(database.Writer)
 
 	community, err := q.GetSpaceTypeBySlug(ctx, "community")

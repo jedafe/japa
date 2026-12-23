@@ -7,6 +7,7 @@
 package gdpr
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"os"
@@ -66,7 +67,7 @@ func insertGDPRTestUser(t *testing.T, database *db.DB, username string) pgtype.U
 	}
 
 	t.Cleanup(func() {
-		ctx := t.Context()
+		ctx := context.WithoutCancel(t.Context()) // cleanup outlives test cancellation
 		database.Writer.Exec(ctx,
 			`DELETE FROM service_bookings WHERE booker_user_id = $1 OR provider_user_id = $1`, id)
 		database.Writer.Exec(ctx,

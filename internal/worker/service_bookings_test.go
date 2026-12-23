@@ -108,7 +108,7 @@ func insertWorkerUser(t *testing.T, database *db.DB, username string) pgtype.UUI
 	}
 
 	t.Cleanup(func() {
-		ctx := t.Context()
+		ctx := context.WithoutCancel(t.Context()) // cleanup outlives test cancellation
 		database.Writer.Exec(ctx, `DELETE FROM notifications WHERE recipient_id = $1 OR actor_id = $1`, id)
 		database.Writer.Exec(ctx, `DELETE FROM service_bookings WHERE booker_user_id = $1 OR provider_user_id = $1`, id)
 		database.Writer.Exec(ctx, `DELETE FROM user_profiles WHERE user_id = $1`, id)
@@ -151,7 +151,7 @@ func insertMentorshipBooking(t *testing.T, database *db.DB, providerID, bookerID
 	}
 
 	t.Cleanup(func() {
-		c := t.Context()
+		c := context.WithoutCancel(t.Context()) // cleanup outlives test cancellation
 		database.Writer.Exec(c, `DELETE FROM notifications WHERE subject_id = $1`, bookingID)
 		database.Writer.Exec(c, `DELETE FROM service_bookings WHERE listing_meta_id = $1`, metaID)
 		database.Writer.Exec(c, `DELETE FROM service_listing_meta WHERE id = $1`, metaID)

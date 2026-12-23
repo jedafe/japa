@@ -566,7 +566,7 @@ func seedFieldFixture(t *testing.T, ctx context.Context, database *db.DB, withFi
 	}
 
 	t.Cleanup(func() {
-		database.Writer.Exec(ctx, `DELETE FROM custom_field_groups WHERE id = $1`, fx.groupID)
+		_, _ = database.Writer.Exec(context.WithoutCancel(ctx), `DELETE FROM custom_field_groups WHERE id = $1`, fx.groupID)
 	})
 
 	return fx
@@ -884,7 +884,7 @@ func TestApproveRevisionByID_SchemaOpsPropagate(t *testing.T) {
 	}
 
 	t.Cleanup(func() {
-		database.Writer.Exec(ctx, `DELETE FROM custom_field_groups WHERE slug = $1`, groupSlug)
+		_, _ = database.Writer.Exec(context.WithoutCancel(ctx), `DELETE FROM custom_field_groups WHERE slug = $1`, groupSlug)
 	})
 
 	enq := &fakeEnqueuer{}

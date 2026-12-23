@@ -5,6 +5,7 @@
 package mentorship
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"os"
@@ -77,8 +78,15 @@ func insertMentor(t *testing.T, database *db.DB, username string, capacity, acti
 		t.Fatalf("insert shadow meta: %v", err)
 	}
 
+	// The discovery query gates on the profile's back-reference to a live
+	// shadow listing (000824) — without it the mentor never lists.
+	if _, err := database.Writer.Exec(t.Context(),
+		`UPDATE user_profiles SET mentor_listing_content_id = $1 WHERE user_id = $2`, contentID, id); err != nil {
+		t.Fatalf("back-reference shadow listing: %v", err)
+	}
+
 	t.Cleanup(func() {
-		ctx := t.Context()
+		ctx := context.WithoutCancel(t.Context()) // cleanup outlives test cancellation
 		database.Writer.Exec(ctx, `DELETE FROM service_listing_meta WHERE content_id = $1`, contentID)
 		database.Writer.Exec(ctx, `DELETE FROM contents WHERE id = $1`, contentID)
 		database.Writer.Exec(ctx, `DELETE FROM user_profiles WHERE user_id = $1`, id)
@@ -158,9 +166,10 @@ func TestMentorProfileMissingRow_LiveDB(t *testing.T) {
 	}
 
 	t.Cleanup(func() {
-		database.Writer.Exec(ctx, `DELETE FROM contents WHERE author_id = $1`, id)
-		database.Writer.Exec(ctx, `DELETE FROM user_profiles WHERE user_id = $1`, id)
-		database.Writer.Exec(ctx, `DELETE FROM users WHERE id = $1`, id)
+		uncancelled := context.WithoutCancel(ctx) // cleanup outlives test cancellation
+		_, _ = database.Writer.Exec(uncancelled, `DELETE FROM contents WHERE author_id = $1`, id)
+		_, _ = database.Writer.Exec(uncancelled, `DELETE FROM user_profiles WHERE user_id = $1`, id)
+		_, _ = database.Writer.Exec(uncancelled, `DELETE FROM users WHERE id = $1`, id)
 	})
 
 	// GET resolves a default view instead of surfacing ErrNoRows as a 500.

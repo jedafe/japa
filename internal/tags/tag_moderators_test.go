@@ -1,6 +1,7 @@
 package tags
 
 import (
+	"context"
 	"os"
 	"testing"
 
@@ -22,8 +23,13 @@ func TestTagModeratorsIntegration(t *testing.T) {
 		t.Fatalf("connect db: %v", err)
 	}
 
-	defer database.Writer.Close()
-	defer database.Reader.Close()
+	// Pool close must be the first-registered cleanup so LIFO ordering runs
+	// it last — a defer would close the pools before fixture cleanups run,
+	// dooming their deletes against a closed pool.
+	t.Cleanup(func() {
+		database.Writer.Close()
+		database.Reader.Close()
+	})
 
 	ctx := t.Context()
 	svc := NewService(database)
@@ -46,9 +52,10 @@ func TestTagModeratorsIntegration(t *testing.T) {
 		VALUES (gen_random_uuid(),'modtag_'||replace(gen_random_uuid()::text,'-',''),'modtag_'||replace(gen_random_uuid()::text,'-',''),0,now(),now()) RETURNING id`)
 
 	t.Cleanup(func() {
-		database.Writer.Exec(ctx, `DELETE FROM tag_moderators WHERE tag_id=$1`, tagID)
-		database.Writer.Exec(ctx, `DELETE FROM tags WHERE id=$1`, tagID)
-		database.Writer.Exec(ctx, `DELETE FROM users WHERE id=$1`, userID)
+		uncancelled := context.WithoutCancel(ctx) // cleanup outlives test cancellation
+		_, _ = database.Writer.Exec(uncancelled, `DELETE FROM tag_moderators WHERE tag_id=$1`, tagID)
+		_, _ = database.Writer.Exec(uncancelled, `DELETE FROM tags WHERE id=$1`, tagID)
+		_, _ = database.Writer.Exec(uncancelled, `DELETE FROM users WHERE id=$1`, userID)
 	})
 
 	// Add.

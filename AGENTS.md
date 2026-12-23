@@ -27,3 +27,22 @@ Start per app: `cd apps/<app> && bunx vite dev --port <port>`. Backend API targe
 ## VPS disk hygiene (shared dev VPS)
 
 The dev VPS disk filled to 100% once (2026-12-18) primarily from `~/.cache/go-build` (45GB). Remediation in place: a user-level Devin `SessionEnd` hook (`~/.config/devin/scripts/clean-go-cache.sh`) trims the cache when it exceeds 2GB, plus a pre-existing weekly cron (`crontab -l`) as a backstop. If disk pressure recurs, check `docker system df` and `du -sh ~/.cache/go-build` first; `go clean -cache` is always safe to run manually.
+
+## Integration test hygiene (DB-backed tests)
+
+Two pitfalls have caused silent fixture leakage into the shared dev database —
+both are invisible because cleanup failures don't fail the test:
+
+1. **`t.Context()` is cancelled before `t.Cleanup` functions run.** Any cleanup
+   DB work using it silently no-ops. Use `context.WithoutCancel(t.Context())`
+   inside cleanup closures.
+2. **`defer database.Close()` runs before `t.Cleanup` functions.** Cleanup
+   deletes then hit a closed pool and fail silently. Register the pool close as
+   the *first* `t.Cleanup` instead — LIFO ordering then runs it last, after
+   fixture cleanups.
+
+Env-var gating convention: `JC_DATABASE_URL` for tests safe against the dev
+database; `JC_TEST_DATABASE_URL` (scratch db `japa_test`) for suites that do
+not fully clean up by design (e.g. internal/wiki store ops). The scratch DB
+drifts behind on migrations — apply them with
+`JC_DATABASE_URL=<scratch-dsn> go run ./cmd/migrate/`.

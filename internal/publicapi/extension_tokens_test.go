@@ -1,6 +1,7 @@
 package publicapi
 
 import (
+	"context"
 	"errors"
 	"os"
 	"slices"
@@ -91,8 +92,9 @@ func TestExtensionTokenIntegration(t *testing.T) {
 	}
 
 	t.Cleanup(func() {
-		database.Writer.Exec(ctx, `DELETE FROM api_keys WHERE user_id=$1`, userID)
-		database.Writer.Exec(ctx, `DELETE FROM users WHERE id=$1`, userID)
+		uncancelled := context.WithoutCancel(ctx) // cleanup outlives test cancellation
+		_, _ = database.Writer.Exec(uncancelled, `DELETE FROM api_keys WHERE user_id=$1`, userID)
+		_, _ = database.Writer.Exec(uncancelled, `DELETE FROM users WHERE id=$1`, userID)
 	})
 
 	// Mint with an install ID.
