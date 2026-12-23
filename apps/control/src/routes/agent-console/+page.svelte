@@ -37,6 +37,12 @@
 	let sessions = $state<TerminuSession[]>([]);
 	let profiles = $state<TerminuProfile[]>([]);
 	let terminuUnreachable = $state('');
+	// Network-level failure (fetch status 0) carries a different meaning in
+	// this deployment than a dead host: the shell origin sits behind edge
+	// auth whose login redirect chain a credentialed cross-origin fetch
+	// cannot survive, so an unauthenticated operator sees TypeError, never
+	// the 401 the auth-needed banner waits for. The banner must say so.
+	let terminuNetworkFailure = $state(false);
 	let terminuAuthNeeded = $state(false);
 	let selectedSessionId = $state('');
 	let launching = $state(false);
@@ -95,14 +101,17 @@
 				if (sRes.status === 401 || sRes.status === 403) {
 					terminuAuthNeeded = true;
 					terminuUnreachable = '';
+					terminuNetworkFailure = false;
 				} else {
 					terminuUnreachable = sRes.error;
+					terminuNetworkFailure = sRes.status === 0;
 					terminuAuthNeeded = false;
 				}
 				return;
 			}
 			terminuAuthNeeded = false;
 			terminuUnreachable = '';
+			terminuNetworkFailure = false;
 			sessions = Array.isArray(sRes.data) ? sRes.data : [];
 			if (pRes.ok) profiles = Array.isArray(pRes.data) ? pRes.data : [];
 
@@ -143,6 +152,7 @@
 				selectSession(spawned.id);
 			} else if (!res.ok) {
 				terminuUnreachable = res.error;
+				terminuNetworkFailure = res.status === 0;
 			}
 		} finally {
 			launching = false;
@@ -209,7 +219,20 @@
 		</div>
 	</div>
 {:else if terminuUnreachable}
-	<div class="banner error"><CircleAlert size={15} /> Terminu unreachable: {terminuUnreachable}</div>
+	{#if terminuNetworkFailure}
+		<div class="banner error">
+			<CircleAlert size={15} />
+			<div>
+				Terminu did not answer ({terminuUnreachable}). In this deployment the shell origin sits behind
+				edge login — if you have not signed in there, the login redirect surfaces as this network
+				error rather than a 401.
+				<a href={terminuOrigin} target="_blank" rel="noopener">Open {terminuOrigin} <ExternalLink size={12} /></a>
+				and sign in, then reload — otherwise the Terminu host itself is unreachable.
+			</div>
+		</div>
+	{:else}
+		<div class="banner error"><CircleAlert size={15} /> Terminu unreachable: {terminuUnreachable}</div>
+	{/if}
 {/if}
 
 <div class="session-bar">
