@@ -31,7 +31,7 @@ func TestSeedAttractions_LiveDB(t *testing.T) {
 	ctx := t.Context()
 	// t.Context() is cancelled before Cleanup funcs run — cleanup deletes
 	// need a live context or they silently no-op.
-	bg := context.Background() // uncancelled — cleanup-only context; t.Context() is cancelled before cleanups run
+	bg := context.Background()
 	q := gen.New(database.Writer)
 	a := NewProcessorAdapter(svc)
 
@@ -263,7 +263,7 @@ func TestSeedAttractions_LiveUpstream(t *testing.T) {
 
 	svc, database := linkTestService(t)
 	ctx := t.Context()
-	bg := context.Background() // uncancelled — cleanup-only context; t.Context() is cancelled before cleanups run
+	bg := context.Background()
 	q := gen.New(database.Writer)
 	a := NewProcessorAdapter(svc)
 

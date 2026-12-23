@@ -50,7 +50,7 @@ func TestWikiOnlyType_Gating(t *testing.T) {
 	ctx := t.Context()
 	// t.Context() is cancelled before Cleanup funcs run — teardown
 	// deletes need a live context or they silently no-op.
-	bg := context.Background() // uncancelled — cleanup-only context; t.Context() is cancelled before cleanups run
+	bg := context.Background()
 	q := gen.New(database.Writer)
 
 	st, err := q.CreateSpaceType(ctx, gen.CreateSpaceTypeParams{
@@ -336,7 +336,7 @@ func TestAttractionP131ParentLinking(t *testing.T) {
 	ctx := t.Context()
 	// t.Context() is cancelled before Cleanup funcs run — teardown
 	// deletes need a live context or they silently no-op.
-	bg := context.Background() // uncancelled — cleanup-only context; t.Context() is cancelled before cleanups run
+	bg := context.Background()
 	q := gen.New(database.Writer)
 	a := NewProcessorAdapter(svc)
 
