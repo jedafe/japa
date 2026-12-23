@@ -10,13 +10,13 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"github.com/jedafe/japa/internal/brand"
 	"log/slog"
-	"math"
 	"sort"
 	"strings"
 	"time"
@@ -173,30 +173,31 @@ func (s *Service) ScopeHash(ctx context.Context, viewerID pgtype.UUID) string {
 }
 
 // ragQueryCacheKey builds the Valkey key for a cached retrieval result.
-// The hash is over ( query_embedding, language, top_k, geo_space_id,
-// viewer scope, path_prefix ) so identical queries hit the cache and scoped
-// results never cross viewers (§69 scoped-retrieval amendment). The path
-// prefix rides in the key because RetrievePrivileged's filter changes the
-// result set — two identical queries differing only in prefix must never
-// share an entry (§121 cache-key amendment 2026-12-22).
-func ragQueryCacheKey(queryEmbedding []float32, language string, topK int32, geoSpaceID *pgtype.UUID, scope RetrievalScope, pathPrefix string) string {
+// The key hashes the exact query text plus the embedding model — NOT the
+// query vector (§69 text-keyed cache amendment 2026-12-23): a vector key is
+// only computable after the embedding call, so the cache could never save
+// the metered embedding — the expensive half of retrieval — and bit-identical
+// vector hashing gave no semantic-sharing benefit in return. Text-keying
+// lets the lookup run before embedding, so a hit skips both the embedding
+// call and the search. The model folds in explicitly because it was
+// previously implicit in the vector: a model change must not serve
+// cross-model results. Variable-length fields are length-prefixed so the
+// encoding is unambiguous even for queries containing separator bytes.
+func ragQueryCacheKey(queryText, model, language string, topK int32, geoSpaceID *pgtype.UUID, scope RetrievalScope, pathPrefix string) string {
 	h := sha256.New()
 	h.Write(make([]byte, 16))
 
-	for _, f := range queryEmbedding {
-		bits := math.Float32bits(f)
-
-		var buf [4]byte
-		buf[0] = byte(bits)       // #nosec G115 -- bit extraction, no overflow
-		buf[1] = byte(bits >> 8)  // #nosec G115 -- bit extraction, no overflow
-		buf[2] = byte(bits >> 16) // #nosec G115 -- bit extraction, no overflow
-		buf[3] = byte(bits >> 24) // #nosec G115 -- bit extraction, no overflow
-		h.Write(buf[:])
+	writeField := func(s string) {
+		var lenBuf [8]byte
+		binary.LittleEndian.PutUint64(lenBuf[:], uint64(len(s)))
+		h.Write(lenBuf[:])
+		h.Write([]byte(s))
 	}
 
-	h.Write([]byte(language))
-	h.Write([]byte{0}) // language/prefix separator — a suffix-free encoding
-	h.Write([]byte(pathPrefix))
+	writeField(queryText)
+	writeField(model)
+	writeField(language)
+	writeField(pathPrefix)
 	h.Write([]byte{byte(topK), byte(topK >> 8), byte(topK >> 16), byte(topK >> 24)}) // #nosec G115 -- bit extraction, no overflow
 
 	if geoSpaceID != nil && geoSpaceID.Valid {
@@ -340,7 +341,8 @@ func (s *Service) PurgeEntityType(ctx context.Context, entityType string) error 
 
 // Retrieve performs the RAG retrieval step: embed the query, search HNSW,
 // and return formatted context passages. Results are cached in Valkey
-// (jc:rag:query:{hash}, 10-min TTL) for identical query embeddings.
+// (jc:rag:query:{hash}, 10-min TTL) keyed on exact query text + model, so a
+// hit skips the embedding call as well as the search (§69 amendment).
 // // geoSpaceID optionally restricts retrieval to content chunks whose source
 // contents row is geo-scoped to the given space or its direct children
 // (§103 Geo-Filtered RAG amendment to §69). When geoSpaceID is nil or
@@ -372,23 +374,16 @@ func (s *Service) Retrieve(ctx context.Context, query, language string, geoSpace
 		topK = 50
 	}
 
-	queryVec, err := s.embedder.GenerateEmbedding(ctx, query, model)
-	if err != nil {
-		return nil, fmt.Errorf("rag: retrieve: embed query: %w", err)
-	}
-
-	if len(queryVec) == 0 {
-		return nil, errors.New("rag: retrieve: empty query embedding")
-	}
-
 	geoActive := geoSpaceID != nil && geoSpaceID.Valid
 
 	// Build the viewer's retrieval scope (§69 scoped-retrieval amendment).
 	scope := s.scopeForViewer(ctx, viewerID)
 
-	// Check cache — the key folds in the scope hash so scoped results
-	// never cross viewers.
-	cacheKey := ragQueryCacheKey(queryVec, language, topK, geoSpaceID, scope, "")
+	// Check cache BEFORE embedding — the text-derived key is computable
+	// without the vector, so a hit skips the metered embedding call as
+	// well as the search (§69 text-keyed cache amendment). The key folds
+	// in the scope hash so scoped results never cross viewers.
+	cacheKey := ragQueryCacheKey(query, model, language, topK, geoSpaceID, scope, "")
 	if s.cache != nil {
 		if cached, err := s.cache.Get(ctx, cacheKey).Result(); err == nil && cached != "" {
 			var results []RetrievedChunk
@@ -396,6 +391,15 @@ func (s *Service) Retrieve(ctx context.Context, query, language string, geoSpace
 				return results, nil
 			}
 		}
+	}
+
+	queryVec, err := s.embedder.GenerateEmbedding(ctx, query, model)
+	if err != nil {
+		return nil, fmt.Errorf("rag: retrieve: embed query: %w", err)
+	}
+
+	if len(queryVec) == 0 {
+		return nil, errors.New("rag: retrieve: empty query embedding")
 	}
 
 	var results []RetrievedChunk

@@ -1,6 +1,7 @@
 package rag
 
 import (
+	"context"
 	"errors"
 	"os"
 	"testing"
@@ -31,8 +32,10 @@ func TestIndexFailureRoundtrip(t *testing.T) {
 		t.Fatalf("scan uuid: %v", err)
 	}
 
+	// t.Context() is cancelled before cleanup functions run — use an
+	// uncancelled context or failure rows leak.
 	t.Cleanup(func() {
-		_ = store.ClearIndexFailures(t.Context(), "")
+		_ = store.ClearIndexFailures(context.Background(), "")
 	})
 
 	if err := store.RecordIndexFailure(ctx, "space", entityID, "index", errors.New("smoke failure")); err != nil {

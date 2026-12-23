@@ -336,13 +336,12 @@ func TestSpecCorpusFileIsSecretShapes(t *testing.T) {
 func TestRagQueryCacheKeyFoldsPathPrefix(t *testing.T) {
 	t.Parallel()
 
-	vec := []float32{0.1, 0.2, 0.3}
 	scope := RetrievalScope{CanSeePrivate: true}
 
-	base := ragQueryCacheKey(vec, "en", 6, nil, scope, "")
-	unprefixedAgain := ragQueryCacheKey(vec, "en", 6, nil, scope, "")
-	prefixed := ragQueryCacheKey(vec, "en", 6, nil, scope, "sections/")
-	otherPrefix := ragQueryCacheKey(vec, "en", 6, nil, scope, "adr/")
+	base := ragQueryCacheKey("query text", "text-embedding-3-small", "en", 6, nil, scope, "")
+	unprefixedAgain := ragQueryCacheKey("query text", "text-embedding-3-small", "en", 6, nil, scope, "")
+	prefixed := ragQueryCacheKey("query text", "text-embedding-3-small", "en", 6, nil, scope, "sections/")
+	otherPrefix := ragQueryCacheKey("query text", "text-embedding-3-small", "en", 6, nil, scope, "adr/")
 
 	if base != unprefixedAgain {
 		t.Error("identical inputs must produce identical keys")
@@ -354,5 +353,33 @@ func TestRagQueryCacheKeyFoldsPathPrefix(t *testing.T) {
 
 	if prefixed == otherPrefix {
 		t.Error("different prefixes must not share a cache entry")
+	}
+}
+
+func TestRagQueryCacheKeyFoldsTextAndModel(t *testing.T) {
+	t.Parallel()
+
+	scope := RetrievalScope{CanSeePrivate: true}
+
+	base := ragQueryCacheKey("how does RBAC caching work", "text-embedding-3-small", "en", 6, nil, scope, "")
+
+	// The model was previously implicit in the vector — with text keying it
+	// must fold in explicitly or a model change would serve cross-model
+	// results under the same key.
+	if k := ragQueryCacheKey("how does RBAC caching work", "text-embedding-3-large", "en", 6, nil, scope, ""); k == base {
+		t.Error("different embedding models must not share a cache entry — results are model-space vectors")
+	}
+
+	if k := ragQueryCacheKey("how does rbac caching work", "text-embedding-3-small", "en", 6, nil, scope, ""); k == base {
+		t.Error("differing query text must not share a cache entry — embedding inputs differ, so results may differ")
+	}
+
+	// Length-prefixing must make variable-length field boundaries
+	// unambiguous — a crafted concatenation must never collide.
+	crafted := ragQueryCacheKey("ab", "text-embedding-3-small", "en", 6, nil, scope, "")
+
+	shifted := ragQueryCacheKey("a", "btext-embedding-3-small", "en", 6, nil, scope, "")
+	if crafted == shifted {
+		t.Error("length-prefixing failure — field-boundary shifting must not collide")
 	}
 }

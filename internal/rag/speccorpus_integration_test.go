@@ -23,14 +23,19 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/alicebob/miniredis/v2"
 	"github.com/jedafe/japa/internal/config"
 	"github.com/jedafe/japa/internal/db"
 	gen "github.com/jedafe/japa/internal/db/gen"
+	"github.com/valkey-io/valkey-go"
+	"github.com/valkey-io/valkey-go/valkeycompat"
 )
 
 // integrationFakeEmbedder produces deterministic 1536-dimension normalized
 // vectors keyed by text hash — semantically meaningless but shape-correct,
 // which is everything the indexing and retrieval machinery cares about.
+const integrationAlphaFile = "alpha.md"
+
 type integrationFakeEmbedder struct {
 	calls int
 }
@@ -183,12 +188,48 @@ func writeIntegrationCorpus(t *testing.T, files map[string]string) string {
 	return root
 }
 
+func writeTwoRootLayout(t *testing.T) (primary, extra string) {
+	t.Helper()
+
+	base := t.TempDir()
+	primary = filepath.Join(base, "jeos")
+	extra = filepath.Join(base, "docs")
+
+	for root, files := range map[string]map[string]string{
+		primary: {"alpha.md": "# Alpha\n\nprimary root body."},
+		extra:   {"guide.md": "# Guide\n\nextra root body."},
+	} {
+		if err := os.MkdirAll(root, 0o750); err != nil {
+			t.Fatalf("mkdir %s: %v", root, err)
+		}
+
+		for name, body := range files {
+			if err := os.WriteFile(filepath.Join(root, name), []byte(body), 0o600); err != nil {
+				t.Fatalf("write %s: %v", name, err)
+			}
+		}
+	}
+
+	return primary, extra
+}
+
+func sourcePathSet(ctx context.Context, t *testing.T, svc *Service) map[string]bool {
+	t.Helper()
+
+	paths := map[string]bool{}
+	for _, src := range listSourcesOrFail(ctx, t, svc) {
+		paths[src.Path] = true
+	}
+
+	return paths
+}
+
 //nolint:paralleltest // shared corpus state: a parallel sibling's reindex sweep would eat this test's rows
 func TestIntegrationReindexSkipsAndSweeps(t *testing.T) {
 	svc, emb, ctx := integrationCorpusService(t)
 
 	root := writeIntegrationCorpus(t, map[string]string{
-		"alpha.md": "# Alpha\n\nfirst alpha section.\n\n## Details\n\nalpha detail body.",
+		integrationAlphaFile: "# Alpha\n\nfirst alpha section.\n\n## Details\n\nalpha detail body.",
 		"beta.md":  "# Beta\n\nbeta body without subsections.",
 	})
 
@@ -254,7 +295,7 @@ func TestIntegrationEmbeddingModelChangeReindexes(t *testing.T) {
 	svc, emb, ctx := integrationCorpusService(t)
 
 	root := writeIntegrationCorpus(t, map[string]string{
-		"alpha.md": "# Alpha\n\nalpha body for the model freshness check.",
+		integrationAlphaFile: "# Alpha\n\nalpha body for the model freshness check.",
 	})
 
 	if _, err := svc.ReindexSpecCorpusRoots(ctx, []string{root}); err != nil {
@@ -314,7 +355,7 @@ func TestIntegrationEmbeddingModelChangeReindexes(t *testing.T) {
 		t.Error("embedder never re-invoked after the model change")
 	}
 
-	assertSourceModel(ctx, t, svc, "alpha.md", "text-embedding-3-large")
+	assertSourceModel(ctx, t, svc, integrationAlphaFile, "text-embedding-3-large")
 }
 
 //nolint:paralleltest // shared corpus state: a parallel sibling's reindex sweep would eat this test's rows
@@ -378,5 +419,168 @@ func TestIntegrationOrphanSweepRespectsMargin(t *testing.T) {
 
 	if youngLeft == 0 {
 		t.Error("young orphan swept despite the margin — concurrent indexing would lose chunks")
+	}
+}
+
+func integrationCacheService(t *testing.T) (*Service, *integrationFakeEmbedder, context.Context) {
+	t.Helper()
+
+	svc, emb, ctx := integrationCorpusService(t)
+
+	mr, err := miniredis.Run()
+	if err != nil {
+		t.Fatalf("miniredis: %v", err)
+	}
+
+	t.Cleanup(mr.Close)
+
+	vk, err := valkey.NewClient(valkey.ClientOption{
+		InitAddress:  []string{mr.Addr()},
+		DisableCache: true,
+	})
+	if err != nil {
+		t.Fatalf("valkey.NewClient: %v", err)
+	}
+
+	t.Cleanup(func() { vk.Close() })
+
+	svc.SetCache(valkeycompat.NewAdapter(vk))
+
+	return svc, emb, ctx
+}
+
+//nolint:paralleltest // shared corpus state: a parallel sibling's reindex sweep would eat this test's rows
+func TestIntegrationRetrievalCacheSkipsEmbeddingOnHit(t *testing.T) {
+	svc, emb, ctx := integrationCacheService(t)
+
+	// Empty corpus: the first query misses cache, embeds, searches, and
+	// caches the negative entry.
+	results, err := svc.RetrievePrivileged(ctx, "how does the permission cache invalidate", "en", "", 6)
+	if err != nil {
+		t.Fatalf("first retrieve: %v", err)
+	}
+
+	if len(results) != 0 {
+		t.Fatalf("empty corpus must return no results, got %d", len(results))
+	}
+
+	callsAfterFirst := emb.calls
+	if callsAfterFirst != 1 {
+		t.Fatalf("first miss must embed exactly once, got %d", callsAfterFirst)
+	}
+
+	// The repeat query must hit the cached negative entry WITHOUT embedding
+	// — the text-keyed cache contract. Under the old vector-keyed design the
+	// embedding call always ran first; this assertion is the entire point of
+	// the amendment.
+	if _, err := svc.RetrievePrivileged(ctx, "how does the permission cache invalidate", "en", "", 6); err != nil {
+		t.Fatalf("second retrieve: %v", err)
+	}
+
+	if emb.calls != callsAfterFirst {
+		t.Errorf("cache hit must not embed — calls grew %d -> %d (vector-keyed regression?)", callsAfterFirst, emb.calls)
+	}
+
+	// Index content: the reindex commits writes, so the retrieval-cache
+	// family invalidates — fresh content must not hide behind the negative
+	// entry the operator just fixed.
+	root := writeIntegrationCorpus(t, map[string]string{
+		"rbac.md": "# RBAC\n\npermission cache invalidation happens on role assignment change.",
+	})
+
+	if _, err := svc.ReindexSpecCorpusRoots(ctx, []string{root}); err != nil {
+		t.Fatalf("reindex: %v", err)
+	}
+
+	callsBeforeInvalidated := emb.calls
+
+	results, err = svc.RetrievePrivileged(ctx, "how does the permission cache invalidate", "en", "", 6)
+	if err != nil {
+		t.Fatalf("post-reindex retrieve: %v", err)
+	}
+
+	if emb.calls == callsBeforeInvalidated {
+		t.Error("post-reindex query must re-embed — invalidation did not clear the negative entry")
+	}
+
+	if len(results) == 0 {
+		t.Error("indexed content must be retrievable immediately after reindex — negative entry survived invalidation")
+	}
+
+	// And the fresh positive entry caches: one more repeat, no embedding.
+	callsBeforeRepeat := emb.calls
+
+	if _, err := svc.RetrievePrivileged(ctx, "how does the permission cache invalidate", "en", "", 6); err != nil {
+		t.Fatalf("repeat retrieve: %v", err)
+	}
+
+	if emb.calls != callsBeforeRepeat {
+		t.Errorf("positive cache hit must not embed — calls grew %d -> %d", callsBeforeRepeat, emb.calls)
+	}
+}
+
+//nolint:paralleltest // shared corpus state: a parallel sibling's reindex sweep would eat this test's rows
+func TestIntegrationMultiRootSweepPreservesFailedRoot(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("chmod-based scan failure is ineffective as root")
+	}
+
+	svc, _, ctx := integrationCorpusService(t)
+
+	primary, extra := writeTwoRootLayout(t)
+
+	// First reindex: both roots index — primary bare, extra prefixed with
+	// its base name.
+	if _, err := svc.ReindexSpecCorpusRoots(ctx, []string{primary, extra}); err != nil {
+		t.Fatalf("first reindex: %v", err)
+	}
+
+	sources := listSourcesOrFail(ctx, t, svc)
+	if len(sources) != 2 {
+		t.Fatalf("registered sources = %d, want 2", len(sources))
+	}
+
+	paths := sourcePathSet(ctx, t, svc)
+
+	if !paths[integrationAlphaFile] {
+		t.Errorf("primary-root file must keep a bare path, got %v", paths)
+	}
+
+	if !paths["docs/guide.md"] {
+		t.Errorf("extra-root file must carry the base-name prefix, got %v", paths)
+	}
+
+	// Make the extra root unreadable mid-run: its scan fails, and the
+	// owner-aware sweep must preserve its rows — a transient mount or
+	// permission failure must never wipe indexed embeddings. Deleting the
+	// primary file in the same run proves the sweep still works for roots
+	// that DID scan.
+	if err := os.Chmod(extra, 0o000); err != nil {
+		t.Fatalf("chmod extra: %v", err)
+	}
+
+	t.Cleanup(func() { _ = os.Chmod(extra, 0o750) }) //nolint:gosec // restoring traverse permission so TempDir cleanup works
+
+	if err := os.Remove(filepath.Join(primary, "alpha.md")); err != nil {
+		t.Fatalf("remove primary file: %v", err)
+	}
+
+	stats, err := svc.ReindexSpecCorpusRoots(ctx, []string{primary, extra})
+	if err != nil {
+		t.Fatalf("second reindex: %v", err)
+	}
+
+	if stats.RootsFailed != 1 {
+		t.Errorf("RootsFailed = %d, want 1 (the chmodded extra root)", stats.RootsFailed)
+	}
+
+	paths = sourcePathSet(ctx, t, svc)
+
+	if !paths["docs/guide.md"] {
+		t.Errorf("extra-root row swept despite the scan failure — owner-aware preservation broken, paths: %v", paths)
+	}
+
+	if paths[integrationAlphaFile] {
+		t.Error("primary-root deletion must still sweep — the scan of that root succeeded")
 	}
 }

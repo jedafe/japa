@@ -202,9 +202,9 @@ func seedScopeFixture(t *testing.T, ctx context.Context, database *db.DB) scopeF
 
 	var fx scopeFixture
 
-	mustID := func(query string, args ...any) pgtype.UUID {
+	mustID := func(qctx context.Context, query string, args ...any) pgtype.UUID {
 		var id pgtype.UUID
-		if err := database.Writer.QueryRow(ctx, query, args...).Scan(&id); err != nil {
+		if err := database.Writer.QueryRow(qctx, query, args...).Scan(&id); err != nil {
 			t.Fatalf("fixture insert: %v", err)
 		}
 
@@ -212,7 +212,7 @@ func seedScopeFixture(t *testing.T, ctx context.Context, database *db.DB) scopeF
 	}
 
 	newUser := func() pgtype.UUID {
-		return mustID(`INSERT INTO users (id,email,username,profile_type,status,created_at,updated_at,follower_count,force_password_change)
+		return mustID(ctx, `INSERT INTO users (id,email,username,profile_type,status,created_at,updated_at,follower_count,force_password_change)
 			VALUES (gen_random_uuid(),gen_random_uuid()::text||'@test.local','rag_'||replace(gen_random_uuid()::text,'-',''),'regular','active',now(),now(),0,false) RETURNING id`)
 	}
 
@@ -221,10 +221,10 @@ func seedScopeFixture(t *testing.T, ctx context.Context, database *db.DB) scopeF
 	fx.pendingID = newUser()
 	fx.outsiderID = newUser()
 
-	spaceTypeID := mustID(`SELECT id FROM space_types LIMIT 1`)
+	spaceTypeID := mustID(ctx, `SELECT id FROM space_types LIMIT 1`)
 
 	newSpace := func(vis string) pgtype.UUID {
-		return mustID(`INSERT INTO spaces (id,space_type_id,name,slug,level,visibility,status,created_at,updated_at)
+		return mustID(ctx, `INSERT INTO spaces (id,space_type_id,name,slug,level,visibility,status,created_at,updated_at)
 			VALUES (gen_random_uuid(),$1,'ragscope_'||gen_random_uuid()::text,'ragscope-'||replace(gen_random_uuid()::text,'-',''),'custom',$2,'active',now(),now()) RETURNING id`,
 			spaceTypeID, vis)
 	}
@@ -232,17 +232,17 @@ func seedScopeFixture(t *testing.T, ctx context.Context, database *db.DB) scopeF
 	fx.privSpace = newSpace("private")
 	fx.pubSpace = newSpace("public")
 
-	mustExec := func(query string, args ...any) {
-		if _, err := database.Writer.Exec(ctx, query, args...); err != nil {
+	mustExec := func(qctx context.Context, query string, args ...any) {
+		if _, err := database.Writer.Exec(qctx, query, args...); err != nil {
 			t.Fatalf("fixture exec: %v", err)
 		}
 	}
 
-	mustExec(`INSERT INTO space_members (space_id,user_id,role,status) VALUES ($1,$2,'member','approved')`, fx.privSpace, fx.memberID)
-	mustExec(`INSERT INTO space_members (space_id,user_id,role,status) VALUES ($1,$2,'member','pending')`, fx.privSpace, fx.pendingID)
+	mustExec(ctx, `INSERT INTO space_members (space_id,user_id,role,status) VALUES ($1,$2,'member','approved')`, fx.privSpace, fx.memberID)
+	mustExec(ctx, `INSERT INTO space_members (space_id,user_id,role,status) VALUES ($1,$2,'member','pending')`, fx.privSpace, fx.pendingID)
 
 	newContent := func(vis string, author, spaceID, geoID pgtype.UUID) pgtype.UUID {
-		return mustID(`INSERT INTO contents (id,author_id,title,slug,status,visibility,space_id,geo_space_id,content_type,body,created_at,updated_at)
+		return mustID(ctx, `INSERT INTO contents (id,author_id,title,slug,status,visibility,space_id,geo_space_id,content_type,body,created_at,updated_at)
 			VALUES (gen_random_uuid(),$1,'ragscope','ragscope-'||replace(gen_random_uuid()::text,'-',''),'published',$2,$3,$4,'discussion','x',now(),now()) RETURNING id`,
 			author, vis, spaceID, geoID)
 	}
@@ -252,7 +252,7 @@ func seedScopeFixture(t *testing.T, ctx context.Context, database *db.DB) scopeF
 	fx.cPrivate = newContent("private", fx.authorID, pgtype.UUID{}, pgtype.UUID{})
 	fx.cPrivSpace = newContent("private", fx.authorID, fx.privSpace, fx.privSpace)
 
-	fx.thread = mustID(`INSERT INTO forum_threads (id,space_id,author_user_id,title,slug,body,created_at,updated_at)
+	fx.thread = mustID(ctx, `INSERT INTO forum_threads (id,space_id,author_user_id,title,slug,body,created_at,updated_at)
 		VALUES (gen_random_uuid(),$1,$2,'ragscope thread','ragscope-'||replace(gen_random_uuid()::text,'-',''),'[]'::jsonb,now(),now()) RETURNING id`,
 		fx.privSpace, fx.authorID)
 
@@ -260,7 +260,7 @@ func seedScopeFixture(t *testing.T, ctx context.Context, database *db.DB) scopeF
 	// so every fixture is equally similar and the scope clause is the only
 	// discriminator.
 	embed := func(entityType string, entityID pgtype.UUID, vis string, spaceID, authorID pgtype.UUID) {
-		mustExec(`INSERT INTO content_embeddings (entity_type,entity_id,chunk_index,chunk_text,embedding,language,visibility,space_id,author_id)
+		mustExec(ctx, `INSERT INTO content_embeddings (entity_type,entity_id,chunk_index,chunk_text,embedding,language,visibility,space_id,author_id)
 			VALUES ($1,$2,0,'ragscope chunk',array_fill(0.5::float4,ARRAY[1536])::vector,'en',$3,$4,$5)`,
 			entityType, entityID, vis, spaceID, authorID)
 	}
@@ -273,17 +273,21 @@ func seedScopeFixture(t *testing.T, ctx context.Context, database *db.DB) scopeF
 	embed("space", fx.pubSpace, "public", fx.pubSpace, pgtype.UUID{})
 	embed("forum_thread", fx.thread, "private", fx.privSpace, fx.authorID)
 
+	// t.Context() is cancelled before cleanup functions run — the deletes
+	// must use an uncancelled context or the fixture leaks every run.
 	t.Cleanup(func() {
-		mustExec(`DELETE FROM content_embeddings WHERE entity_id = ANY($1::uuid[])`,
+		cleanupCtx := context.Background()
+
+		mustExec(cleanupCtx, `DELETE FROM content_embeddings WHERE entity_id = ANY($1::uuid[])`,
 			[]pgtype.UUID{fx.cPublic, fx.cMembers, fx.cPrivate, fx.cPrivSpace, fx.privSpace, fx.pubSpace, fx.thread})
-		mustExec(`DELETE FROM space_members WHERE space_id = ANY($1::uuid[])`, []pgtype.UUID{fx.privSpace, fx.pubSpace})
-		mustExec(`DELETE FROM forum_threads WHERE id = $1`, fx.thread)
-		mustExec(`DELETE FROM contents WHERE id = ANY($1::uuid[])`,
+		mustExec(cleanupCtx, `DELETE FROM space_members WHERE space_id = ANY($1::uuid[])`, []pgtype.UUID{fx.privSpace, fx.pubSpace})
+		mustExec(cleanupCtx, `DELETE FROM forum_threads WHERE id = $1`, fx.thread)
+		mustExec(cleanupCtx, `DELETE FROM contents WHERE id = ANY($1::uuid[])`,
 			[]pgtype.UUID{fx.cPublic, fx.cMembers, fx.cPrivate, fx.cPrivSpace})
-		mustExec(`DELETE FROM spaces WHERE id = ANY($1::uuid[])`, []pgtype.UUID{fx.privSpace, fx.pubSpace})
+		mustExec(cleanupCtx, `DELETE FROM spaces WHERE id = ANY($1::uuid[])`, []pgtype.UUID{fx.privSpace, fx.pubSpace})
 
 		for _, u := range []pgtype.UUID{fx.authorID, fx.memberID, fx.pendingID, fx.outsiderID} {
-			mustExec(`DELETE FROM users WHERE id = $1`, u)
+			mustExec(cleanupCtx, `DELETE FROM users WHERE id = $1`, u)
 		}
 	})
 

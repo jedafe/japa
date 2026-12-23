@@ -816,18 +816,12 @@ func (s *Service) RetrievePrivileged(ctx context.Context, query, language, pathP
 		topK = 50
 	}
 
-	queryVec, err := s.embedder.GenerateEmbedding(ctx, query, model)
-	if err != nil {
-		return nil, fmt.Errorf("rag: retrieve privileged: embed query: %w", err)
-	}
-
-	if len(queryVec) == 0 {
-		return nil, errors.New("rag: retrieve privileged: empty query embedding")
-	}
-
-	// Privileged scope: CanSeePrivate, no viewer, no memberships.
+	// Privileged scope: CanSeePrivate, no viewer, no memberships. The cache
+	// lookup runs before embedding — a hit costs no embedding call, which is
+	// the entire point of the composition-path negative-caching contract:
+	// repeat off-corpus composition turns must cost nothing.
 	scope := RetrievalScope{CanSeePrivate: true}
-	cacheKey := ragQueryCacheKey(queryVec, language, topK, nil, scope, pathPrefix)
+	cacheKey := ragQueryCacheKey(query, model, language, topK, nil, scope, pathPrefix)
 
 	if s.cache != nil {
 		if cached, err := s.cache.Get(ctx, cacheKey).Result(); err == nil && cached != "" {
@@ -836,6 +830,15 @@ func (s *Service) RetrievePrivileged(ctx context.Context, query, language, pathP
 				return results, nil
 			}
 		}
+	}
+
+	queryVec, err := s.embedder.GenerateEmbedding(ctx, query, model)
+	if err != nil {
+		return nil, fmt.Errorf("rag: retrieve privileged: embed query: %w", err)
+	}
+
+	if len(queryVec) == 0 {
+		return nil, errors.New("rag: retrieve privileged: empty query embedding")
 	}
 
 	results, err := s.store.SearchSpecs(ctx, queryVec, language, topK, pathPrefix)
