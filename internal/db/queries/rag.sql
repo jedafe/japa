@@ -473,14 +473,31 @@ SELECT * FROM rag_spec_sources
 WHERE path = @path;
 
 -- name: UpsertSpecSource :one
-INSERT INTO rag_spec_sources (id, path, title, file_sha256, chunk_count, indexed_at)
-VALUES (@id, @path, @title, @file_sha256, @chunk_count, now())
+INSERT INTO rag_spec_sources (id, path, title, file_sha256, chunk_count, embedding_model, indexed_at)
+VALUES (@id, @path, @title, @file_sha256, @chunk_count, @embedding_model, now())
 ON CONFLICT (path) DO UPDATE SET
  title = EXCLUDED.title,
  file_sha256 = EXCLUDED.file_sha256,
  chunk_count = EXCLUDED.chunk_count,
+ embedding_model = EXCLUDED.embedding_model,
  indexed_at = now()
 RETURNING *;
+
+-- name: DeleteOrphanedSpecEmbeddings :execrows
+-- Reindex sweep: purges spec_doc chunk rows whose entity has no registry
+-- row. Orphans arise when indexing dies mid-file — chunks upsert before
+-- the registry write by design (so a partial file re-indexes on retry),
+-- and a file deleted before the next successful run leaves them behind
+-- permanently; the registry-driven sweep never sees them because they
+-- were never registered. The created_at margin keeps in-flight indexing
+-- safe: a concurrent run mid-file has young chunks, and one hour is
+-- orders of magnitude past any real per-file indexing time.
+DELETE FROM content_embeddings ce
+WHERE ce.entity_type = 'spec_doc'
+  AND ce.created_at < now() - interval '1 hour'
+  AND NOT EXISTS (
+    SELECT 1 FROM rag_spec_sources ss WHERE ss.id = ce.entity_id
+  );
 
 -- name: ListSpecSources :many
 -- Reindex sweep: enumerates registered paths so files deleted/renamed on

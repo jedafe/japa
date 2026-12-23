@@ -129,6 +129,7 @@ var idempotentTasks = map[string]bool{
 	TypeTipsStaleSweep:                  true, // §125 — collapse duplicate stale sweeps
 	TypeWikiPopulateFacts:               true, // enrichment — collapse repeat fact-fetches for the same space_id
 	TypeSearchReindexAll:                true, // collapse repeat full-resync enqueues (same payload)
+	TypeRAGReindexSpecs:                 true, // §121 — same full-resync shape, but duplication costs embedding-provider spend
 	TypeSearchReindexSpaceEntities:      true, // collapse repeat fan-outs for the same space_id
 	TypeMaintenanceUpdateGeoIPDB:        true, // §37 — multi-replica boots each enqueue a DB-missing update; one download is enough and both targets share a .tmp path
 	TypeFormFireSubmissionTriggers:      true, // §06 — collapse duplicate workflow fan-outs for the same submission payload

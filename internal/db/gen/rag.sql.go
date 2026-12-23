@@ -119,6 +119,31 @@ func (q *Queries) DeleteNonContentRAGIndexFailures(ctx context.Context) (int64, 
 	return result.RowsAffected(), nil
 }
 
+const deleteOrphanedSpecEmbeddings = `-- name: DeleteOrphanedSpecEmbeddings :execrows
+DELETE FROM content_embeddings ce
+WHERE ce.entity_type = 'spec_doc'
+  AND ce.created_at < now() - interval '1 hour'
+  AND NOT EXISTS (
+    SELECT 1 FROM rag_spec_sources ss WHERE ss.id = ce.entity_id
+  )
+`
+
+// Reindex sweep: purges spec_doc chunk rows whose entity has no registry
+// row. Orphans arise when indexing dies mid-file — chunks upsert before
+// the registry write by design (so a partial file re-indexes on retry),
+// and a file deleted before the next successful run leaves them behind
+// permanently; the registry-driven sweep never sees them because they
+// were never registered. The created_at margin keeps in-flight indexing
+// safe: a concurrent run mid-file has young chunks, and one hour is
+// orders of magnitude past any real per-file indexing time.
+func (q *Queries) DeleteOrphanedSpecEmbeddings(ctx context.Context) (int64, error) {
+	result, err := q.db.Exec(ctx, deleteOrphanedSpecEmbeddings)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
 const deleteRAGIndexFailure = `-- name: DeleteRAGIndexFailure :exec
 DELETE FROM rag_index_failures
 WHERE entity_type = $1 AND entity_id = $2 AND operation = $3
@@ -249,7 +274,7 @@ func (q *Queries) GetContentEmbeddingStatsByType(ctx context.Context) ([]GetCont
 
 const getSpecSourceByPath = `-- name: GetSpecSourceByPath :one
 
-SELECT id, path, title, file_sha256, chunk_count, indexed_at FROM rag_spec_sources
+SELECT id, path, title, file_sha256, chunk_count, indexed_at, embedding_model FROM rag_spec_sources
 WHERE path = $1
 `
 
@@ -269,6 +294,7 @@ func (q *Queries) GetSpecSourceByPath(ctx context.Context, path string) (RagSpec
 		&i.FileSha256,
 		&i.ChunkCount,
 		&i.IndexedAt,
+		&i.EmbeddingModel,
 	)
 	return i, err
 }
@@ -1210,22 +1236,24 @@ func (q *Queries) UpsertRAGIndexFailure(ctx context.Context, arg UpsertRAGIndexF
 }
 
 const upsertSpecSource = `-- name: UpsertSpecSource :one
-INSERT INTO rag_spec_sources (id, path, title, file_sha256, chunk_count, indexed_at)
-VALUES ($1, $2, $3, $4, $5, now())
+INSERT INTO rag_spec_sources (id, path, title, file_sha256, chunk_count, embedding_model, indexed_at)
+VALUES ($1, $2, $3, $4, $5, $6, now())
 ON CONFLICT (path) DO UPDATE SET
  title = EXCLUDED.title,
  file_sha256 = EXCLUDED.file_sha256,
  chunk_count = EXCLUDED.chunk_count,
+ embedding_model = EXCLUDED.embedding_model,
  indexed_at = now()
-RETURNING id, path, title, file_sha256, chunk_count, indexed_at
+RETURNING id, path, title, file_sha256, chunk_count, indexed_at, embedding_model
 `
 
 type UpsertSpecSourceParams struct {
-	ID         pgtype.UUID `json:"id"`
-	Path       string      `json:"path"`
-	Title      string      `json:"title"`
-	FileSha256 string      `json:"file_sha256"`
-	ChunkCount int32       `json:"chunk_count"`
+	ID             pgtype.UUID `json:"id"`
+	Path           string      `json:"path"`
+	Title          string      `json:"title"`
+	FileSha256     string      `json:"file_sha256"`
+	ChunkCount     int32       `json:"chunk_count"`
+	EmbeddingModel string      `json:"embedding_model"`
 }
 
 func (q *Queries) UpsertSpecSource(ctx context.Context, arg UpsertSpecSourceParams) (RagSpecSource, error) {
@@ -1235,6 +1263,7 @@ func (q *Queries) UpsertSpecSource(ctx context.Context, arg UpsertSpecSourcePara
 		arg.Title,
 		arg.FileSha256,
 		arg.ChunkCount,
+		arg.EmbeddingModel,
 	)
 	var i RagSpecSource
 	err := row.Scan(
@@ -1244,6 +1273,7 @@ func (q *Queries) UpsertSpecSource(ctx context.Context, arg UpsertSpecSourcePara
 		&i.FileSha256,
 		&i.ChunkCount,
 		&i.IndexedAt,
+		&i.EmbeddingModel,
 	)
 	return i, err
 }

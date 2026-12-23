@@ -3937,12 +3937,13 @@ type RagIndexFailure struct {
 }
 
 type RagSpecSource struct {
-	ID         pgtype.UUID        `json:"id"`
-	Path       string             `json:"path"`
-	Title      string             `json:"title"`
-	FileSha256 string             `json:"file_sha256"`
-	ChunkCount int32              `json:"chunk_count"`
-	IndexedAt  pgtype.Timestamptz `json:"indexed_at"`
+	ID             pgtype.UUID        `json:"id"`
+	Path           string             `json:"path"`
+	Title          string             `json:"title"`
+	FileSha256     string             `json:"file_sha256"`
+	ChunkCount     int32              `json:"chunk_count"`
+	IndexedAt      pgtype.Timestamptz `json:"indexed_at"`
+	EmbeddingModel string             `json:"embedding_model"`
 }
 
 type Reaction struct {

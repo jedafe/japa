@@ -121,6 +121,10 @@ type SpecReindexStats struct {
 	// error already surfaced by a startup warning on every run, not a
 	// transient scan outcome (§121 degraded-root stats amendment).
 	RootsFailed int `json:"roots_failed"`
+	// OrphanedChunksSwept counts chunk rows purged because their entity
+	// never reached the registry (mid-file indexing death followed by file
+	// deletion — the one leak the registry-driven sweep cannot see).
+	OrphanedChunksSwept int `json:"orphaned_chunks_swept"`
 }
 
 // ReindexSpecCorpus walks dir as a single-root corpus — the legacy caller
@@ -313,7 +317,8 @@ func (s *Service) ReindexSpecCorpusRoots(ctx context.Context, roots []string) (*
 		"skipped_unreadable", stats.FilesSkippedUnreadable,
 		"chunks", stats.ChunksWritten,
 		"swept", stats.SourcesSwept,
-		"roots_failed", stats.RootsFailed)
+		"roots_failed", stats.RootsFailed,
+		"orphaned_chunks_swept", stats.OrphanedChunksSwept)
 
 	return stats, nil
 }
@@ -370,6 +375,19 @@ func (s *Service) sweepSpecSources(ctx context.Context, onDisk, scannedPrefix ma
 		}
 
 		stats.SourcesSwept++
+	}
+
+	// Orphan cleanup: chunks whose entity never reached the registry
+	// (indexing died mid-file and the file vanished before a successful
+	// retry) are invisible to the row sweep — purge them here. The query's
+	// created_at margin keeps in-flight concurrent indexing safe.
+	orphans, err := s.store.DeleteOrphanedSpecEmbeddings(ctx)
+	if err != nil {
+		slog.Warn("rag: spec corpus: orphan chunk sweep failed", "error", err)
+	} else if orphans > 0 {
+		stats.OrphanedChunksSwept += int(orphans) // #nosec G115 -- bounded by table size
+
+		slog.Info("rag: spec corpus: swept orphaned chunks", "count", orphans)
 	}
 
 	return nil
@@ -589,8 +607,14 @@ func (s *Service) indexSpecWalkFile(ctx context.Context, root, path, pathPrefix 
 	sum := sha256.Sum256(data)
 	hash := hex.EncodeToString(sum[:])
 
+	// Freshness key is (content hash, embedding model): unchanged content
+	// skips re-embedding only when the vectors were produced by the
+	// currently configured model. Rows indexed under a previous model —
+	// including pre-migration rows backfilled to '' — re-embed exactly once
+	// after a model change; without this the hash skip made model drift
+	// permanent (§121 model-freshness amendment).
 	existing, err := s.store.SpecSourceByPath(ctx, rel)
-	if err == nil && existing.FileSha256 == hash {
+	if err == nil && existing.FileSha256 == hash && existing.EmbeddingModel == model {
 		stats.FilesSkipped++
 		return nil
 	}
@@ -735,7 +759,7 @@ func (s *Service) indexSpecFile(ctx context.Context, rel, title, hash, body, mod
 		slog.Warn("rag: spec corpus: delete stale tail failed", "path", rel, "error", err)
 	}
 
-	if err := s.store.UpsertSpecSource(ctx, entityID, rel, title, hash, int32(len(sections))); err != nil { // #nosec G115 -- bounded
+	if err := s.store.UpsertSpecSource(ctx, entityID, rel, title, hash, model, int32(len(sections))); err != nil { // #nosec G115 -- bounded
 		return 0, fmt.Errorf("upsert spec source: %w", err)
 	}
 
@@ -841,15 +865,23 @@ func (s *Store) SpecSourceByPath(ctx context.Context, path string) (gen.RagSpecS
 }
 
 // UpsertSpecSource inserts or refreshes a registry row keyed by path.
-func (s *Store) UpsertSpecSource(ctx context.Context, id pgtype.UUID, path, title, fileSHA256 string, chunkCount int32) error {
+func (s *Store) UpsertSpecSource(ctx context.Context, id pgtype.UUID, path, title, fileSHA256, embeddingModel string, chunkCount int32) error {
 	_, err := s.writeQueries.UpsertSpecSource(ctx, gen.UpsertSpecSourceParams{
-		ID:         id,
-		Path:       path,
-		Title:      title,
-		FileSha256: fileSHA256,
-		ChunkCount: chunkCount,
+		ID:             id,
+		Path:           path,
+		Title:          title,
+		FileSha256:     fileSHA256,
+		EmbeddingModel: embeddingModel,
+		ChunkCount:     chunkCount,
 	})
 	return err
+}
+
+// DeleteOrphanedSpecEmbeddings purges spec_doc chunk rows whose entity has
+// no registry row — the mid-file-crash leak the registry-driven sweep
+// cannot see. Returns the purged row count.
+func (s *Store) DeleteOrphanedSpecEmbeddings(ctx context.Context) (int64, error) {
+	return s.writeQueries.DeleteOrphanedSpecEmbeddings(ctx)
 }
 
 // ListSpecSources enumerates registered (id, path) pairs for the reindex
