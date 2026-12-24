@@ -2911,6 +2911,18 @@ func NewServer(database *db.DB, cfg *config.Config) *chi.Mux {
 		intelGuideComposer = studioGuideComposer
 	}
 
+	// Wiki generation composes through the same engine (spec 2026-12-23):
+	// researched, outline-structured, contract-compliant drafts for every
+	// entry point — the agent tool, studio wiki_page routing, and MCP alike.
+	// Deliberate editorial generation is never degraded by the autonomous-
+	// promotion toggle, so the wiki adapter uses the studio composer
+	// unconditionally.
+	wikiService.SetDraftComposer(&wikiComposerAdapter{
+		composer: studioGuideComposer,
+		perms:    rbacResolver,
+		userBots: gen.New(database.Reader),
+	})
+
 	// Register the full §75 generation pipeline adapter (persona voice →
 	// AI gateway → draft content → HITL review / auto-publish) as the
 	// StudioProcessor so content:generate_draft, studio:run_batch, and

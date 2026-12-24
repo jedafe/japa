@@ -2893,6 +2893,80 @@ func (a *studioDraftProcessorAdapter) loadStudioIntelContext(ctx context.Context
 	return out
 }
 
+// ---------------------------------------------------------------------------
+// Wiki composition adapter (spec 2026-12-23-unified-composition-architecture).
+// The wiki service's DraftComposer interface is satisfied over the shared
+// promoter composition engine: grounded external research, article-specific
+// outline, validated links, FAQ/imagery contract, substance floor. Wiki pages
+// are freeform topics — AllowGeneralKnowledge activates the search-then-fetch
+// research bundle; no source-record corpus exists for wiki.
+// ---------------------------------------------------------------------------
+
+type wikiComposerAdapter struct {
+	composer *promoter.GuideComposer
+	perms    hitlBypassChecker
+	userBots specGroundingBotChecker
+}
+
+func (a *wikiComposerAdapter) ComposeWikiPage(ctx context.Context, in wiki.ComposeInput) (wiki.ComposeResult, error) {
+	if a == nil || a.composer == nil {
+		return wiki.ComposeResult{}, errors.New("wiki composition engine not wired")
+	}
+
+	// The topic prompt doubles as the research query: the destination space
+	// and category shape geo-aware search, and the caller's editorial
+	// direction narrows the angle.
+	topicPrompt := fmt.Sprintf("%s — %s destination wiki (category: %s), for people researching relocation",
+		in.Title, in.SpaceName, in.Category)
+	if in.Direction != "" {
+		topicPrompt += "\n\nEditorial direction: " + in.Direction
+	}
+
+	composed, err := a.composer.Compose(ctx, promoter.ComposeInput{
+		EntityType:            "wiki_page",
+		ContentType:           "guide",
+		GuideCategory:         in.Category,
+		Title:                 in.Title,
+		TopicPrompt:           topicPrompt,
+		AllowGeneralKnowledge: true,
+		// The same elevation gate as studio composition: corpus injection
+		// requires the composing user to hold agent.spec_search, and machine
+		// identities never elevate.
+		SpecGrounding: specGroundingElevatedFor(ctx, a.perms, a.userBots, in.UserID),
+	})
+	if err != nil {
+		return wiki.ComposeResult{}, err
+	}
+
+	return wiki.ComposeResult{
+		BodyMarkdown: composed.Body,
+		Model:        composed.Model,
+		Passages:     composed.Passages,
+	}, nil
+}
+
+// specGroundingElevatedFor is the shared elevation gate for composition
+// paths (spec 2026-12-22): the requesting user must hold agent.spec_search,
+// machine identities never elevate, and lookup failures fail closed.
+func specGroundingElevatedFor(ctx context.Context, perms hitlBypassChecker, userBots specGroundingBotChecker, userID pgtype.UUID) bool {
+	if perms == nil || !userID.Valid ||
+		!perms.HasPermission(ctx, userID, "agent.spec_search") {
+		return false
+	}
+
+	if userBots == nil {
+		return false
+	}
+
+	isBot, err := userBots.GetUserIsBot(ctx, userID)
+	if err != nil {
+		slog.Warn("composition: spec grounding bot check failed — failing closed", "user_id", userID, "error", err)
+		return false
+	}
+
+	return !isBot
+}
+
 // studioGenerateBody synthesizes a draft through the high-quality composition
 // engine when wired. The composer owns outline-first planning, persona system
 // context, humanization, internal/external link repair, licensed images, and
@@ -2928,25 +3002,11 @@ func (a *studioDraftProcessorAdapter) studioGenerateBody(ctx context.Context, jo
 // and autonomous composition stays ungrounded no matter which roles the
 // bot happens to carry. A lookup failure fails closed.
 func (a *studioDraftProcessorAdapter) specGroundingElevated(ctx context.Context, userID pgtype.UUID) bool {
-	if a.perms == nil || !userID.Valid ||
-		!a.perms.HasPermission(ctx, userID, "agent.spec_search") {
-		return false
-	}
-
-	// The bot check is mandatory, not optional: without it the machine
-	// identity question is unanswerable, and an unanswerable security gate
-	// fails closed. Production wiring always injects the checker.
-	if a.userBots == nil {
-		return false
-	}
-
-	isBot, err := a.userBots.GetUserIsBot(ctx, userID)
-	if err != nil {
-		slog.Warn("studio: spec grounding bot check failed — failing closed", "user_id", userID, "error", err)
-		return false
-	}
-
-	return !isBot
+	// The bot check inside the shared gate is mandatory, not optional:
+	// without it the machine identity question is unanswerable, and an
+	// unanswerable security gate fails closed. Production wiring always
+	// injects the checker.
+	return specGroundingElevatedFor(ctx, a.perms, a.userBots, userID)
 }
 
 func (a *studioDraftProcessorAdapter) resolveStudioVoicePrompt(ctx context.Context, job studio.Job, personaVoice string) string {

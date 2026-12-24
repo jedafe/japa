@@ -376,6 +376,7 @@ type Service struct {
 	vk         valkeycompat.Cmdable
 	checker    FeatureChecker
 	dispatcher AIDispatcher
+	composer   DraftComposer
 
 	// §80 community field ops collaborators (see service_fields.go):
 	fields           fieldReadStore        // submit-time custom-field reads
@@ -551,6 +552,38 @@ func (s *Service) SetValkey(vk valkeycompat.Cmdable) { s.vk = vk }
 
 // SetDispatcher injects the AI Gateway dispatcher for draft generation.
 func (s *Service) SetDispatcher(d AIDispatcher) { s.dispatcher = d }
+
+// DraftComposer is the high-quality composition surface for wiki generation
+// (spec 2026-12-23-unified-composition-architecture.md). Wired in server.go
+// over the promoter composition engine; nil preserves the legacy raw-dispatch
+// path so tests and stripped deployments stay constructible.
+type DraftComposer interface {
+	ComposeWikiPage(ctx context.Context, in ComposeInput) (ComposeResult, error)
+}
+
+// ComposeInput carries everything composition needs for one wiki page:
+// the title, the destination-space context that shapes geo-aware research,
+// and the caller's editorial direction.
+type ComposeInput struct {
+	Title     string
+	SpaceName string
+	Category  string
+	Direction string
+	UserID    pgtype.UUID
+}
+
+// ComposeResult is the composed article: markdown body (with §45
+// embedded blocks) plus provenance for the revision summary.
+type ComposeResult struct {
+	BodyMarkdown string
+	Model        string
+	Passages     int
+}
+
+// SetDraftComposer injects the composition engine. When set, GenerateDraft
+// composes with grounded research, an article-specific outline, validated
+// links, and the FAQ/imagery contract instead of the legacy one-shot prompt.
+func (s *Service) SetDraftComposer(c DraftComposer) { s.composer = c }
 
 // SetCustomFields injects the custom-fields read store used for submit-time
 // ops validation (field existence, can_edit) and the entity fields schema
@@ -2820,31 +2853,17 @@ func (s *Service) GenerateDraft(ctx context.Context, userID pgtype.UUID, input G
 	sum := sha256.Sum256([]byte(prompt))
 	promptHash := hex.EncodeToString(sum[:])
 
-	// Call the AI Gateway when a dispatcher is wired.
-	generatedText := prompt
-
-	if s.dispatcher != nil {
-		resp, aiErr := s.dispatcher.Dispatch(ctx, "content_generation", ai.Request{
-			Category: "content_generation",
-			Payload: map[string]any{
-				"prompt": prompt,
-
-				"guide_type": "wiki_page",
-			},
-		})
-		if aiErr != nil {
-			return GenerateDraftResponse{}, fmt.Errorf("wiki: AI generation failed: %w", aiErr)
-		}
-
-		if text, ok := resp.Raw["text"].(string); ok {
-			generatedText = text
-		} else if text, ok := resp.Raw["content"].(string); ok {
-			generatedText = text
-		} else if text, ok := resp.Raw["output"].(string); ok {
-			generatedText = text
-		}
-
-		slog.Info("wiki: AI Gateway generated draft", "space_slug", spaceSlug, "page_slug", slug, "prompt_hash", promptHash)
+	// Composition path (spec 2026-12-23): when the composition engine is
+	// wired, the page is researched (external search discovery + platform-side
+	// fetch), planned through an article-specific outline, and written under
+	// the full quality contract — validated links, FAQ, imagery, substance
+	// floor. Composition failure fails the generation honestly: a
+	// training-memory fallback is exactly the defect the contract eliminates.
+	// The legacy raw-dispatch path persists only when no composer is wired
+	// (unit tests, stripped deployments).
+	generatedMarkdown, tiptapJSON, aiModel, passageCount, composed, genErr := s.generateWikiDraftBody(ctx, userID, input, title, spaceName, category, spaceSlug, slug, prompt, promptHash)
+	if genErr != nil {
+		return GenerateDraftResponse{}, genErr
 	}
 
 	pageID := existing.ID
@@ -2880,11 +2899,17 @@ func (s *Service) GenerateDraft(ctx context.Context, userID pgtype.UUID, input G
 	}
 
 	// Create a pending revision with the AI-generated content as TipTap
-	// JSON — one paragraph per blank-line-separated block so multi-section
-	// prose does not collapse into a single wall-of-text node.
-	tiptapJSON := proseToTipTapDoc(generatedText)
-	aiModel := "content_agent_v1"
+	// JSON. Composed bodies convert through the markdown converter so
+	// headings, lists, links, and the FAQ accordion survive as structure;
+	// the legacy path keeps the plain paragraph-per-block rendering.
+	if !composed {
+		tiptapJSON = proseToTipTapDoc(generatedMarkdown)
+	}
+
 	summary := fmt.Sprintf("AI-generated draft (model: %s)", aiModel)
+	if composed {
+		summary = fmt.Sprintf("AI-composed draft (model: %s, %d source passages)", aiModel, passageCount)
+	}
 
 	revID, err := s.store.SubmitAIRevision(ctx, pageID, userID, tiptapJSON, summary, aiModel, promptHash)
 	if err != nil {
@@ -2899,6 +2924,73 @@ func (s *Service) GenerateDraft(ctx context.Context, userID pgtype.UUID, input G
 		RevisionID:  revID.String(),
 		PageCreated: pageCreated,
 	}, nil
+}
+
+// generateWikiDraftBody produces the draft body through the composition
+// engine when wired, or the legacy one-shot dispatch otherwise. Returns the
+// markdown text, the TipTap rendering (nil for the legacy path — the caller
+// converts with proseToTipTapDoc), model and passage provenance, and whether
+// the composition path produced the body.
+func (s *Service) generateWikiDraftBody(ctx context.Context, userID pgtype.UUID, input GenerateDraftRequest, title, spaceName, category, spaceSlug, slug, prompt, promptHash string) (string, []byte, string, int, bool, error) {
+	if s.composer == nil {
+		return s.legacyWikiDraftBody(ctx, spaceSlug, slug, prompt, promptHash)
+	}
+
+	result, compErr := s.composer.ComposeWikiPage(ctx, ComposeInput{
+		Title:     title,
+		SpaceName: spaceName,
+		Category:  category,
+		Direction: strings.TrimSpace(input.Prompt),
+		UserID:    userID,
+	})
+	if compErr != nil {
+		return "", nil, "", 0, false, fmt.Errorf("wiki: composition failed: %w", compErr)
+	}
+
+	if strings.TrimSpace(result.BodyMarkdown) == "" {
+		return "", nil, "", 0, false, errors.New("wiki: composition returned an empty body")
+	}
+
+	aiModel := result.Model
+	if aiModel == "" {
+		aiModel = "content_agent_v1"
+	}
+
+	slog.Info("wiki: composed draft", "space_slug", spaceSlug, "page_slug", slug, "prompt_hash", promptHash, "passages", result.Passages, "model", aiModel)
+
+	return result.BodyMarkdown, MarkdownToTipTapDoc(result.BodyMarkdown), aiModel, result.Passages, true, nil
+}
+
+// legacyWikiDraftBody is the pre-composition one-shot dispatch path, retained
+// for constructions without a composer (unit tests, stripped deployments).
+func (s *Service) legacyWikiDraftBody(ctx context.Context, spaceSlug, slug, prompt, promptHash string) (string, []byte, string, int, bool, error) {
+	generatedText := prompt
+
+	if s.dispatcher != nil {
+		resp, aiErr := s.dispatcher.Dispatch(ctx, "content_generation", ai.Request{
+			Category: "content_generation",
+			Payload: map[string]any{
+				"prompt": prompt,
+
+				"guide_type": "wiki_page",
+			},
+		})
+		if aiErr != nil {
+			return "", nil, "", 0, false, fmt.Errorf("wiki: AI generation failed: %w", aiErr)
+		}
+
+		if text, ok := resp.Raw["text"].(string); ok {
+			generatedText = text
+		} else if text, ok := resp.Raw["content"].(string); ok {
+			generatedText = text
+		} else if text, ok := resp.Raw["output"].(string); ok {
+			generatedText = text
+		}
+
+		slog.Info("wiki: AI Gateway generated draft", "space_slug", spaceSlug, "page_slug", slug, "prompt_hash", promptHash)
+	}
+
+	return generatedText, nil, "content_agent_v1", 0, false, nil
 }
 
 // proseToTipTapDoc renders plain generated prose as a TipTap document —
