@@ -301,6 +301,7 @@ var taskTier = func() map[string]string {
 		TypeRAGReindexSpecs,
 		TypeContentGenerateDraft,
 		TypeContentRegenerateFromSource,
+		TypeContentRecompose,
 		TypeAgentCreateDraftRequest,
 		TypeJCERefreshValues,
 		TypeReviewAggregateRecalc, TypeTicketSendStatusUpdate,
@@ -569,6 +570,7 @@ var taskTypeCatalog = []struct {
 	// V2 default-tier tasks (§§60-76, ADRs 068-085)
 	{TypeContentGenerateDraft, "default", "Generate a draft content item via the AI Gateway (studio/persona/agent)"},
 	{TypeContentRegenerateFromSource, "default", "Rewrite an existing content row from a linked intelligence extraction (§75, ADR-076 Amendment 2)"},
+	{TypeContentRecompose, "default", "Rewrite an existing content row through freeform research-grounded composition (spec 2026-12-23)"},
 	{TypeFormFireSubmissionTriggers, "default", "Fire form submission triggers (assign_user_group / send_email / send_webhook / create_ticket / notify_admin)"},
 	{TypeFormExpirePendingSubmissions, "low", "Hourly sweep — expire paid form submissions whose hosted checkout was abandoned (pending_payment TTL)"},
 	{TypePaymentsExpirePendingCheckouts, "low", "Hourly sweep — expire abandoned hosted-checkout payments past TTL and reclaim discount-code uses on failed payments (§17)"},

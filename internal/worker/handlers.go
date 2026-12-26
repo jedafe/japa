@@ -3920,6 +3920,59 @@ func HandleContentRegenerateFromSource(ctx context.Context, t *asynq.Task) error
 	return nil
 }
 
+// contentRecomposePayload is the payload for the content:recompose task
+// (spec 2026-12-23): regeneration's shape minus the intel record, plus the
+// optional editorial direction steering the recomposition.
+type contentRecomposePayload struct {
+	ContentID string `json:"content_id"`
+	// Direction is the caller's editorial steering — angle, emphasis,
+	// gaps to close. Empty means recompose the existing topic as-is with
+	// fresh research.
+	Direction string `json:"direction,omitempty"`
+	// UserID mirrors regeneration: actors holding agent.skip_hitl take the
+	// in-place update path; system-triggered enqueues leave it empty.
+	UserID string `json:"user_id,omitempty"`
+}
+
+// HandleContentRecompose rewrites an existing contents row through freeform
+// research-grounded composition (spec 2026-12-23). Delegates to the registered
+// StudioProcessor so the worker package does not import internal/content,
+// internal/ai, or internal/studio.
+func HandleContentRecompose(ctx context.Context, t *asynq.Task) error {
+	slog.Info("task:content:recompose")
+
+	if studioProcessor == nil {
+		slog.Warn("task:content:recompose: no StudioProcessor registered, skipping")
+		return nil
+	}
+
+	var payload contentRecomposePayload
+	if err := parsePayloadOrSkip(t, &payload); err != nil {
+		return fmt.Errorf("task:content:recompose: invalid payload: %w", err)
+	}
+
+	contentID, err := scanUUID(payload.ContentID)
+	if err != nil {
+		return fmt.Errorf("task:content:recompose: bad content_id: %w", err)
+	}
+
+	var actorID pgtype.UUID
+
+	if payload.UserID != "" {
+		if actorID, err = scanUUID(payload.UserID); err != nil {
+			return fmt.Errorf("task:content:recompose: bad user_id: %w", err)
+		}
+	}
+
+	if err := studioProcessor.RecomposeContent(ctx, contentID, actorID, payload.Direction); err != nil {
+		return fmt.Errorf("task:content:recompose: %w", err)
+	}
+
+	slog.Info("task:content:recompose: completed", "content_id", payload.ContentID)
+
+	return nil
+}
+
 // agentDraftRequestPayload is the payload for the agent:create_draft_request
 // task (Section 103, Phase 8). It extends content:generate_draft with an
 // agent_session_id reference so the worker can persist provenance linking
