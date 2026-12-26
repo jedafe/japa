@@ -235,6 +235,10 @@ var apiKeyToolGates = map[string]toolGate{
 // SessionStore is the subset of gen.Queries the MCP server needs to create
 // and close the per-tool-call audit session.
 // apiKeyWriteScopes maps write tools to the granular scope that
+// laneEditorialWrite is the agent.write.editorial lane value — scoped
+// editorial content operations (ADR-144).
+const laneEditorialWrite = "agent.write.editorial"
+
 // authorizes them for delegated credentials (API keys and OAuth
 // tokens). Two scope families (§47, ADR-143/ADR-144):
 //
@@ -270,11 +274,12 @@ var apiKeyWriteScopes = map[string]string{
 	"media.delete":         "api.write.media",
 
 	// agent.write.editorial — editorial content operations.
-	"content.bulk_create":          "agent.write.editorial",
-	"content.bulk_publish":         "agent.write.editorial",
-	"content.publish":              "agent.write.editorial",
-	"custom_field_values.bulk_set": "agent.write.editorial",
-	"custom_field_values.set":      "agent.write.editorial",
+	"content.compose":              laneEditorialWrite,
+	"content.bulk_create":          laneEditorialWrite,
+	"content.bulk_publish":         laneEditorialWrite,
+	"content.publish":              laneEditorialWrite,
+	"custom_field_values.bulk_set": laneEditorialWrite,
+	"custom_field_values.set":      laneEditorialWrite,
 
 	// agent.write.docs — documentation surface.
 	"docs.approve":  "agent.write.docs",

@@ -121,6 +121,11 @@ type PersonaProcessor interface {
 
 // StudioProcessor handles AI Content Studio tasks (§75, ADR-076).
 type StudioProcessor interface {
+	// RecomposeContent rewrites an existing contents row through freeform
+	// research-grounded composition — the no-intel-record sibling of
+	// RegenerateFromSource (spec 2026-12-23). Same manual-edit protection,
+	// HITL, and skip_hitl semantics.
+	RecomposeContent(ctx context.Context, contentID, actorID pgtype.UUID, direction string) error
 	RunBatch(ctx context.Context, batchID pgtype.UUID) error
 	// ReclaimStaleGenerations resets orphaned generating jobs back to queued
 	// and re-triggers the fan-out — the studio:reclaim_stale sweep body

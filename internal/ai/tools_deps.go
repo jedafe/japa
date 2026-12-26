@@ -877,6 +877,10 @@ type ToolDeps struct {
 	PersonaProvisioner PersonaProvisioner // nil → personas.create returns "not configured"
 	Campaign           CampaignService    // nil → content.campaign.create returns "not configured"
 
+	// Spec 2026-12-23 — unified composition. StudioCompose bridges studio
+	// job creation for the content.compose tool; nil → "not configured".
+	StudioCompose StudioComposeService
+
 	// Persona voice + catalog read tools (§68, ADR-114). Surfaced on the
 	// agent catalog and the MCP bridge (§119) so callers can discover the
 	// shared voice/tone catalog and pick a persona before drafting content.
@@ -1383,6 +1387,33 @@ type PersonaProvisioner interface {
 
 // CampaignCreateInput is the payload for the content.campaign.create agent
 // tool. The wiring-layer adapter maps this to campaign.CreateCampaignInput.
+// StudioComposeService is the subset of the studio service the
+// content.compose tool needs: validated job creation (which enqueues
+// generation through the composition engine) and default persona resolution.
+type StudioComposeService interface {
+	CreateJob(ctx context.Context, createdBy pgtype.UUID, in StudioComposeJobInput) (StudioComposeJobResult, error)
+	DefaultPersonaID(ctx context.Context) (pgtype.UUID, error)
+}
+
+// StudioComposeJobInput mirrors studio.CreateJobInput without importing the
+// studio package (the ai package must not depend on internal/studio — the
+// server wiring layer adapts).
+type StudioComposeJobInput struct {
+	PersonaID     pgtype.UUID
+	ContentType   string
+	GuideCategory *string
+	TopicPrompt   string
+	TargetSpaceID pgtype.UUID
+	TargetTags    []string
+}
+
+// StudioComposeJobResult carries the created job's identity back to the
+// agent for honest queued-status reporting.
+type StudioComposeJobResult struct {
+	JobID  string
+	Status string
+}
+
 type CampaignCreateInput struct {
 	Prompt                string   `json:"prompt"`
 	ContentType           string   `json:"content_type,omitempty"`

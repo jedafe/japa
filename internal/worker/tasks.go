@@ -61,6 +61,7 @@ const (
 	TypeRAGReindexSpecs              = "rag:reindex_specs"
 	TypeContentGenerateDraft         = "content:generate_draft"
 	TypeContentRegenerateFromSource  = "content:regenerate_from_source"
+	TypeContentRecompose             = "content:recompose"
 	TypeAgentCreateDraftRequest      = "agent:create_draft_request"
 	TypeReviewAggregateRecalc        = "content:recalc_review_aggregate"
 	TypeTicketSendStatusUpdate       = "ticket:send_status_update"
@@ -294,6 +295,7 @@ var handlerRegistry = []struct {
 	{TypeRAGReindexSpecs, HandleRAGReindexSpecs},
 	{TypeContentGenerateDraft, HandleContentGenerateDraft},
 	{TypeContentRegenerateFromSource, HandleContentRegenerateFromSource},
+	{TypeContentRecompose, HandleContentRecompose},
 	{TypeAgentCreateDraftRequest, HandleAgentCreateDraftRequest},
 	{TypeReviewAggregateRecalc, HandleReviewAggregateRecalc},
 	{TypeTicketSendStatusUpdate, HandleTicketSendStatusUpdate},

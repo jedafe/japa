@@ -322,6 +322,8 @@ func RegisterPhase9Tools(registry *ToolHandlerRegistry, deps *ToolDeps) {
 	// --- Section 104 — AI Content Campaigns ---
 	registry.RegisterHandler("personas.create", PersonasCreateHandler(deps))
 	registry.RegisterHandler("content.campaign.create", ContentCampaignCreateHandler(deps))
+	registry.RegisterHandler("content.compose", ContentComposeHandler(deps))
+	registry.RegisterHandler("content.recompose", ContentRecomposeHandler(deps))
 	registry.RegisterHandler("content.campaign.run", ContentCampaignRunHandler(deps))
 	registry.RegisterHandler("content.campaign.list", ContentCampaignListHandler(deps))
 	registry.RegisterHandler("content.campaign.get", ContentCampaignGetHandler(deps))

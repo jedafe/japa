@@ -2430,6 +2430,238 @@ func (a *studioDraftProcessorAdapter) RegenerateFromSource(ctx context.Context, 
 	return nil
 }
 
+// recomposeOutput carries everything a recompose write path needs: the
+// composed body, the encoded field values, the raw compose result for
+// presentation metadata, and the model provenance string.
+type recomposeOutput struct {
+	body     string
+	fvJSON   []byte
+	composed promoter.ComposeResult
+	aiModel  string
+}
+
+// recomposeGeneration runs the composition pass for a recompose operation
+// and assembles the provenance/field-values payload.
+func (a *studioDraftProcessorAdapter) recomposeGeneration(ctx context.Context, existing gen.GetContentByIDRow, job studio.Job, persona gen.GetAIPersonaByIDRow, intelCtx studioIntelContext, personaID, contentID pgtype.UUID, direction string) (recomposeOutput, error) {
+	body := existing.Title
+	aiModel := ""
+	composed := promoter.ComposeResult{}
+
+	if a.dispatcher != nil || a.composer != nil {
+		generated, model, gerr := a.studioGenerateBody(ctx, job, persona, intelCtx, existing.Slug)
+		if gerr != nil {
+			return recomposeOutput{}, fmt.Errorf("recompose: generate body: %w", gerr)
+		}
+
+		composed = generated
+		if generated.Body != "" {
+			body = generated.Body
+		}
+
+		aiModel = model
+	}
+
+	provenance := map[string]any{
+		"ai_generated":        true,
+		"ai_persona_id":       personaID.String(),
+		"ai_model":            aiModel,
+		"source":              "recompose",
+		"original_prompt":     existing.Title,
+		"previous_content_id": contentID.String(),
+	}
+
+	if strings.TrimSpace(direction) != "" {
+		provenance["editorial_direction"] = strings.TrimSpace(direction)
+	}
+
+	fieldValues := studioExistingFieldValues(existing.FieldValues)
+	fieldValues["_ai_provenance"] = provenance
+
+	if strings.TrimSpace(composed.Outline) != "" {
+		provenance["composition_outline"] = strings.TrimSpace(composed.Outline)
+	}
+
+	if len(composed.SpecPaths) > 0 {
+		provenance["spec_chunks"] = map[string]any{
+			"count": composed.SpecChunkCount,
+			"paths": composed.SpecPaths,
+		}
+	}
+
+	mergeStudioExtractionFieldValues(fieldValues, composed.Supplement)
+	mergeStudioExtractionFieldValues(fieldValues, composed.Facts)
+
+	fvJSON, err := json.Marshal(fieldValues)
+	if err != nil {
+		return recomposeOutput{}, fmt.Errorf("recompose: encode field values: %w", err)
+	}
+
+	return recomposeOutput{body: body, fvJSON: fvJSON, composed: composed, aiModel: aiModel}, nil
+}
+
+// recomposeGate carries the HITL decision plus the factors behind it, so
+// callers can log the reasoning honestly.
+type recomposeGate struct {
+	needsHITL  bool
+	highStakes bool
+	manual     bool
+}
+
+// recomposeNeedsHITL applies the same gate as regeneration: published content
+// requiring review (or manually edited since last generation) yields a new
+// draft for review rather than an in-place overwrite; skip_hitl holders
+// deliberate.
+func (a *studioDraftProcessorAdapter) recomposeNeedsHITL(ctx context.Context, existing gen.GetContentByIDRow, contentID, actorID pgtype.UUID, persona gen.GetAIPersonaByIDRow) (recomposeGate, error) {
+	manual, err := a.hasManualEditSinceAIGeneration(ctx, contentID, existing.AiGeneratedAt, persona.UserID)
+	if err != nil {
+		return recomposeGate{}, fmt.Errorf("recompose: check manual edits: %w", err)
+	}
+
+	guideCategory := derefStr(existing.GuideCategory)
+	highStakes := studio.IsHighStakes(guideCategory)
+	canAutoPublish := a.studio.ShouldAutoPublish(ctx, existing.ContentType, guideCategory)
+
+	needsHITL := highStakes || manual || (existing.Status == content.StatusPublished && !canAutoPublish)
+
+	if needsHITL && a.perms != nil && actorID.Valid &&
+		a.perms.HasPermission(ctx, actorID, "agent.skip_hitl") {
+		slog.Info("recompose: in-place update via agent.skip_hitl", "content_id", contentID, "actor_id", actorID, "high_stakes", highStakes, "manual_edit", manual)
+
+		needsHITL = false
+	}
+
+	return recomposeGate{needsHITL: needsHITL, highStakes: highStakes, manual: manual}, nil
+}
+
+// RecomposeContent rewrites an existing contents row through freeform
+// research-grounded composition (spec 2026-12-23) — the update half of the
+// unified composition architecture. It mirrors RegenerateFromSource minus
+// the intel record: no source corpus exists, so studioComposeInput's
+// AllowGeneralKnowledge activates the search-then-fetch research bundle and
+// the rewrite is evidence-grounded rather than a memory rewrite. Manual-edit
+// protection, high-stakes HITL gates, and the skip_hitl in-place path are
+// deliberately identical — rewriting published content is the same operation
+// whether or not an intel record exists.
+func (a *studioDraftProcessorAdapter) RecomposeContent(ctx context.Context, contentID, actorID pgtype.UUID, direction string) error {
+	existing, err := a.contentSvc.GetContent(ctx, contentID)
+	if err != nil {
+		return fmt.Errorf("recompose: get content: %w", err)
+	}
+
+	persona, personaID, err := a.resolveRegenerationPersona(ctx, existing)
+	if err != nil {
+		return fmt.Errorf("recompose: resolve persona: %w", err)
+	}
+
+	// The topic prompt doubles as the research query and editorial brief:
+	// the existing title anchors the subject, the caller's direction steers
+	// angle and emphasis.
+	topicPrompt := existing.Title
+	if strings.TrimSpace(direction) != "" {
+		topicPrompt = existing.Title + "\n\nEditorial direction: " + strings.TrimSpace(direction)
+	}
+
+	// No intel record — the zero-value context marks hasRecord false, which
+	// is exactly what activates freeform research in studioComposeInput.
+	intelCtx := studioIntelContext{}
+	job := studio.Job{
+		ContentType:   existing.ContentType,
+		GuideCategory: existing.GuideCategory,
+		TopicPrompt:   topicPrompt,
+		// The content's own geo space is its target space — tool-table
+		// routing (arrival checklists et al) derives the destination from
+		// it, and freeform composition is unaffected either way.
+		TargetSpaceID: existing.GeoSpaceID,
+		// The recompose actor is the generation's requesting user — the
+		// spec-grounding elevation gate evaluates their agent.spec_search
+		// grant exactly as it evaluates studio_jobs.created_by.
+		CreatedBy: actorID,
+	}
+
+	genOut, err := a.recomposeGeneration(ctx, existing, job, persona, intelCtx, personaID, contentID, direction)
+	if err != nil {
+		return err
+	}
+
+	body := genOut.body
+	fvJSON := genOut.fvJSON
+	composed := genOut.composed
+	aiModel := genOut.aiModel
+
+	gate, err := a.recomposeNeedsHITL(ctx, existing, contentID, actorID, persona)
+	if err != nil {
+		return err
+	}
+
+	if gate.needsHITL {
+		draft, err := a.contentSvc.CreateContent(ctx, content.CreateContentInput{
+			AuthorID:        persona.UserID,
+			SpaceID:         existing.GeoSpaceID,
+			ContentType:     existing.ContentType,
+			Title:           existing.Title,
+			Body:            body,
+			FieldValues:     fvJSON,
+			Status:          content.StatusDraft,
+			GuideCategory:   existing.GuideCategory,
+			MetaTitle:       optionalTrimmedStringPtr(composed.MetaTitle),
+			MetaDescription: optionalTrimmedStringPtr(composed.MetaDescription),
+			FeaturedImageID: composed.FeaturedImageID,
+			AIGenerated:     true,
+			AIModel:         optionalTrimmedStringPtr(aiModel),
+		})
+		if err != nil {
+			return fmt.Errorf("recompose: create HITL draft: %w", err)
+		}
+
+		a.createStudioReview(ctx, draft.ID, existing.ContentType, fvJSON)
+		slog.Info("recompose: created HITL draft for manual edit or HITL-required content", "content_id", contentID, "draft_id", draft.ID, "high_stakes", gate.highStakes, "manual_edit", gate.manual)
+
+		return nil
+	}
+
+	// In-place update — identical semantics to regeneration.
+	hash := content.ComputeContentHash(body)
+	now := pgtype.Timestamptz{Time: time.Now().UTC(), Valid: true}
+
+	updateInput := content.UpdateContentInput{
+		Title:         existing.Title,
+		Slug:          existing.Slug,
+		Body:          body,
+		BodyHtml:      "",
+		FieldValues:   fvJSON,
+		ContentHash:   &hash,
+		GeoSpaceID:    existing.GeoSpaceID,
+		SeoIndexable:  &existing.SeoIndexable,
+		Status:        existing.Status,
+		Visibility:    existing.Visibility,
+		GuideCategory: existing.GuideCategory,
+		AIGeneratedAt: now,
+		AIModel:       optionalTrimmedStringPtr(aiModel),
+	}
+	// Refresh fills only empty presentation metadata. Existing values are
+	// editorially significant and survive recomposition untouched.
+	if blankStringPtrServer(existing.MetaTitle) {
+		updateInput.MetaTitle = optionalTrimmedStringPtr(composed.MetaTitle)
+	}
+
+	if blankStringPtrServer(existing.MetaDescription) {
+		updateInput.MetaDescription = optionalTrimmedStringPtr(composed.MetaDescription)
+	}
+
+	if !existing.FeaturedImageID.Valid {
+		updateInput.FeaturedImageID = composed.FeaturedImageID
+	}
+
+	updated, err := a.contentSvc.UpdateContent(ctx, contentID, persona.UserID, updateInput, true)
+	if err != nil {
+		return fmt.Errorf("recompose: update content: %w", err)
+	}
+
+	slog.Info("recompose: updated content", "content_id", contentID, "slug", updated.Slug, "ai_model", aiModel)
+
+	return nil
+}
+
 // resolveRegenerationPersona picks the persona to use for a regeneration.
 // Preference: field_values._ai_provenance.ai_persona_id, then the platform's
 // studio.default_persona_id setting. The returned persona row carries the
@@ -3365,6 +3597,36 @@ func (a *agentPersonaProvisionerAdapter) ProvisionPersonas(ctx context.Context, 
 
 // agentCampaignAdapter adapts campaign.Service to the ai.CampaignService
 // interface used by the content.campaign.create agent tool.
+// agentStudioComposeAdapter bridges the studio service's job creation to
+// the ai package's StudioComposeService mirror (spec 2026-12-23) — the
+// content.compose tool's publication-grade creation path.
+type agentStudioComposeAdapter struct {
+	svc *studio.Service
+}
+
+func (a *agentStudioComposeAdapter) CreateJob(ctx context.Context, createdBy pgtype.UUID, in ai.StudioComposeJobInput) (ai.StudioComposeJobResult, error) {
+	job, err := a.svc.CreateJob(ctx, createdBy, studio.CreateJobInput{
+		PersonaID:     in.PersonaID,
+		ContentType:   in.ContentType,
+		GuideCategory: in.GuideCategory,
+		TopicPrompt:   in.TopicPrompt,
+		TargetSpaceID: in.TargetSpaceID,
+		TargetTags:    in.TargetTags,
+	})
+	if err != nil {
+		return ai.StudioComposeJobResult{}, err
+	}
+
+	return ai.StudioComposeJobResult{
+		JobID:  job.ID.String(),
+		Status: job.Status,
+	}, nil
+}
+
+func (a *agentStudioComposeAdapter) DefaultPersonaID(ctx context.Context) (pgtype.UUID, error) {
+	return a.svc.DefaultPersonaID(ctx)
+}
+
 type agentCampaignAdapter struct {
 	svc *campaign.Service
 }

@@ -3163,6 +3163,7 @@ func NewServer(database *db.DB, cfg *config.Config) *chi.Mux {
 	// Section 104 — AI Content Campaigns agent tool adapters.
 	agentDeps.PersonaProvisioner = &agentPersonaProvisionerAdapter{svc: personasService}
 	agentDeps.Campaign = &agentCampaignAdapter{svc: campaignService}
+	agentDeps.StudioCompose = &agentStudioComposeAdapter{svc: studioService}
 	// Persona voice + catalog read tools (§68, ADR-114): surfaced to the
 	// agent catalog and the MCP bridge (§119) so callers can discover
 	// voices and personas before drafting content.

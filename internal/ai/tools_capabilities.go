@@ -127,6 +127,7 @@ func AgentCapabilitiesHandler(deps *ToolDeps) ToolHandler {
 				"content_create_draft":       skipHITL,
 				"studio_campaign_generation": skipHITL,
 				"regenerate_from_source":     skipHITL,
+				"recompose":                  skipHITL,
 			},
 		}), nil
 	}

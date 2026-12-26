@@ -189,11 +189,12 @@ func TestHandleAgentCreateDraftRequest_ProcessorError_Propagates(t *testing.T) {
 
 // stubStudioProcessor captures the actor ID passed to RegenerateFromSource.
 type stubStudioProcessor struct {
-	lastActorID pgtype.UUID
-	lastContent pgtype.UUID
-	lastIntel   pgtype.UUID
-	called      bool
-	err         error
+	lastActorID   pgtype.UUID
+	lastContent   pgtype.UUID
+	lastIntel     pgtype.UUID
+	lastDirection string
+	called        bool
+	err           error
 }
 
 func (s *stubStudioProcessor) RunBatch(_ context.Context, _ pgtype.UUID) error {
@@ -221,6 +222,15 @@ func (s *stubStudioProcessor) RegenerateFromSource(_ context.Context, contentID,
 	s.lastContent = contentID
 	s.lastIntel = intelRecordID
 	s.lastActorID = actorID
+
+	return s.err
+}
+
+func (s *stubStudioProcessor) RecomposeContent(_ context.Context, contentID, actorID pgtype.UUID, direction string) error {
+	s.called = true
+	s.lastContent = contentID
+	s.lastActorID = actorID
+	s.lastDirection = direction
 
 	return s.err
 }
@@ -336,5 +346,62 @@ func TestHandleAgentCreateDraftRequest_MalformedPayload_SkipsRetry(t *testing.T)
 
 	if stub.called {
 		t.Error("processor should not be called for malformed payload")
+	}
+}
+
+func TestHandleContentRecompose_PassesActorAndDirection(t *testing.T) {
+	orig := studioProcessor
+
+	t.Cleanup(func() { studioProcessor = orig })
+
+	stub := &stubStudioProcessor{}
+	studioProcessor = stub
+
+	actorID := "00000000-0000-0000-0000-000000000099"
+	contentID := "00000000-0000-0000-0000-000000000001"
+
+	err := HandleContentRecompose(t.Context(), makeRegenTask(t, map[string]string{
+		"content_id": contentID,
+		"direction":  "expand the housing section",
+		"user_id":    actorID,
+	}))
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	if !stub.called {
+		t.Fatalf("RecomposeContent not called")
+	}
+
+	if stub.lastActorID.String() != actorID {
+		t.Fatalf("actor = %v, want %v", stub.lastActorID, actorID)
+	}
+
+	if stub.lastContent.String() != contentID {
+		t.Fatalf("content = %v, want %v", stub.lastContent, contentID)
+	}
+
+	if stub.lastDirection != "expand the housing section" {
+		t.Fatalf("direction = %q", stub.lastDirection)
+	}
+}
+
+func TestHandleContentRecompose_BadContentID(t *testing.T) {
+	orig := studioProcessor
+
+	t.Cleanup(func() { studioProcessor = orig })
+
+	stub := &stubStudioProcessor{}
+	studioProcessor = stub
+
+	err := HandleContentRecompose(t.Context(), makeRegenTask(t, map[string]string{
+		"content_id": "not-a-uuid",
+	}))
+	if err == nil {
+		t.Fatalf("expected error for bad content_id")
+	}
+
+	if stub.called {
+		t.Fatalf("processor called despite invalid payload")
 	}
 }
