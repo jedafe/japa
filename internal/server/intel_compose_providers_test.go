@@ -103,3 +103,38 @@ func TestComposeStockQueriesBroadenFallbacks(t *testing.T) {
 		t.Fatalf("planned query should stay first, got %v", queries)
 	}
 }
+
+func TestComposeStockQueries_TruncationCascade(t *testing.T) {
+	t.Parallel()
+
+	queries := composeStockQueries(promoter.ComposeImageRequest{
+		Query:      "nigerian students arriving toronto winter",
+		Title:      "ignored prose title",
+		EntityType: "freeform",
+	}, 5)
+
+	// Distilled full first, then progressive truncation, entity subject last —
+	// and never the raw prose title.
+	want := []string{
+		"nigerian students arriving toronto winter",
+		"nigerian students arriving",
+		"nigerian students",
+		"migration journey",
+	}
+
+	if len(queries) < len(want) {
+		t.Fatalf("cascade too short: %v", queries)
+	}
+
+	for i, w := range want {
+		if queries[i] != w {
+			t.Fatalf("position %d: got %q want %q (full cascade %v)", i, queries[i], w, queries)
+		}
+	}
+
+	for _, q := range queries {
+		if q == "ignored prose title" {
+			t.Fatalf("raw prose title must never re-enter the cascade: %v", queries)
+		}
+	}
+}

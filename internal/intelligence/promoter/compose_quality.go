@@ -668,7 +668,15 @@ func (c *GuideComposer) attachComposeImages(ctx context.Context, in ComposeInput
 		count = 2
 	}
 
-	query := strings.TrimSpace(in.Title + " " + strings.ReplaceAll(in.EntityType, "_", " "))
+	// Visual search indexes reward terse subject keywords, not editorial
+	// prose — distill the title and drop the entity-type noise words (the
+	// provider appends its own visual-subject terms per entity). Years carry
+	// research freshness signal but are pure noise for stock imagery, whose
+	// tags are not time-indexed.
+	query := stripYearTokens(distillSearchQuery(in.Title, composeImageQueryTerms))
+	if query == "" {
+		query = strings.TrimSpace(strings.ReplaceAll(in.EntityType, "_", " "))
+	}
 
 	assets, err := c.images.ComposeImages(ctx, ComposeImageRequest{
 		Query:      query,

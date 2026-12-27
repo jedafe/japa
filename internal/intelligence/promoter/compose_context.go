@@ -179,6 +179,11 @@ func (b *composeContextBuilder) buildTopicBundle(ctx context.Context, results []
 		return composeContextBundle{}
 	}
 
+	// Fetch budget is bounded — authoritative sources (government, academic,
+	// intergovernmental) must not starve behind aggregators that merely rank
+	// better. Stable-partition preserves engine order within each class.
+	results = preferAuthoritativeResearchResults(results)
+
 	seen := map[string]bool{}
 	passages := make([]composePassage, 0, composeTopicMaxPassages)
 	external := make([]externalLinkCandidate, 0, 8)
@@ -225,12 +230,39 @@ func topicResearchResultURL(rawURL string, seen map[string]bool) (string, *url.U
 		return "", nil, false
 	}
 
+	if unextractableResearchHost(parsed.Hostname()) {
+		return "", nil, false
+	}
+
 	key := normalizeLink(parsed)
 	if seen[key] {
 		return "", nil, false
 	}
 
 	return key, parsed, true
+}
+
+// unextractableResearchHosts are social/video platforms whose pages are both
+// unextractable (login-walled or media-only) and unauthoritative as citations.
+var unextractableResearchHosts = []string{
+	"instagram.com", "facebook.com", "tiktok.com", "youtube.com",
+	"twitter.com", "x.com", "pinterest.com", "snapchat.com", "fb.watch", "youtu.be",
+}
+
+// unextractableResearchHost filters discovery candidates on those platforms:
+// they surface heavily in search results — observed live: instagram reels
+// dominating a winter-clothing research query — and every one admitted burns
+// bounded fetch budget that a real source could have used.
+func unextractableResearchHost(host string) bool {
+	host = strings.ToLower(host)
+
+	for _, blocked := range unextractableResearchHosts {
+		if host == blocked || strings.HasSuffix(host, "."+blocked) {
+			return true
+		}
+	}
+
+	return false
 }
 
 type topicResearchPage struct {
@@ -496,9 +528,45 @@ func externalLinkScore(probe, scheme, host string) int {
 }
 
 func authoritativeExternalHost(host string) bool {
-	return strings.HasSuffix(host, ".gov") || strings.Contains(host, ".gov.") ||
+	if strings.HasSuffix(host, ".gov") || strings.Contains(host, ".gov.") ||
 		strings.HasSuffix(host, ".edu") || strings.Contains(host, ".ac.") ||
-		strings.HasSuffix(host, ".int")
+		strings.HasSuffix(host, ".int") {
+		return true
+	}
+
+	// Canada is the structural outlier among the platform's core destination
+	// corridors: its federal government publishes under canada.ca and gc.ca
+	// rather than any .gov pattern, and IRCC/ServiceCanada are the canonical
+	// sources for exactly the high-stakes immigration facts composition must
+	// prefer.
+	for _, official := range []string{"canada.ca", "gc.ca"} {
+		if host == official || strings.HasSuffix(host, "."+official) {
+			return true
+		}
+	}
+
+	return false
+}
+
+// preferAuthoritativeResearchResults stable-partitions discovery results so
+// authoritative-host candidates are fetched within the bounded attempt
+// budget ahead of aggregators, without otherwise disturbing engine ranking.
+func preferAuthoritativeResearchResults(results []ai.WebSearchResult) []ai.WebSearchResult {
+	authoritative := make([]ai.WebSearchResult, 0, len(results))
+	rest := make([]ai.WebSearchResult, 0, len(results))
+
+	for _, result := range results {
+		parsed, err := url.Parse(strings.TrimSpace(result.URL))
+		if err == nil && authoritativeExternalHost(strings.ToLower(parsed.Hostname())) {
+			authoritative = append(authoritative, result)
+
+			continue
+		}
+
+		rest = append(rest, result)
+	}
+
+	return append(authoritative, rest...)
 }
 
 func externalLinkTitle(rawTitle, host string) string {

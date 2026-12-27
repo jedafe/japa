@@ -369,18 +369,30 @@ func (c *GuideComposer) Compose(ctx context.Context, in ComposeInput) (ComposeRe
 	return result, nil
 }
 
+// composeResearchQueryTerms bounds distilled web-research queries — broad
+// enough for topical context, tight enough that every term pulls weight.
+const composeResearchQueryTerms = 8
+
+// composeImageQueryTerms bounds distilled stock-image queries — visual
+// search indexes reward terse subject keywords.
+const composeImageQueryTerms = 5
+
 // buildTopicResearchBundle performs bounded external research for freeform
 // Studio topics. The search provider only discovers candidates; pages must be
 // fetched by the platform before they become passages or citation targets.
 func (c *GuideComposer) buildTopicResearchBundle(ctx context.Context, in ComposeInput) composeContextBundle {
-	query := strings.TrimSpace(in.TopicPrompt)
-	if query == "" {
-		query = strings.TrimSpace(in.Title)
+	rawQuery := strings.TrimSpace(in.TopicPrompt)
+	if rawQuery == "" {
+		rawQuery = strings.TrimSpace(in.Title)
 	}
 
-	if query == "" {
+	if rawQuery == "" {
 		return composeContextBundle{}
 	}
+
+	// Editorial prose dilutes keyword signal for discovery engines — distill
+	// to significant terms before searching (spec 2026-12-23 amendment 3).
+	query := distillSearchQuery(rawQuery, composeResearchQueryTerms)
 
 	results, err := c.webSearch(ctx, query, 6)
 	if err != nil {

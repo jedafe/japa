@@ -363,9 +363,18 @@ func composeStockQueries(req promoter.ComposeImageRequest, limit int) []string {
 
 	add(req.Query)
 
-	if req.Title != "" {
-		add(req.Title + " " + composeEntityVisualSubject(req.EntityType))
-		add(req.Title)
+	// Stock indexes AND-match strictly — beyond two or three significant
+	// terms hit rates collapse (observed live: every ≥3-term variant of a
+	// toronto-winter query returned zero while 2-term variants hit). Cascade
+	// through progressive truncation so specificity is attempted before the
+	// broader subject is reached for.
+	terms := strings.Fields(req.Query)
+	if len(terms) > 3 {
+		add(strings.Join(terms[:3], " "))
+	}
+
+	if len(terms) > 2 {
+		add(strings.Join(terms[:2], " "))
 	}
 
 	add(composeEntityVisualSubject(req.EntityType))

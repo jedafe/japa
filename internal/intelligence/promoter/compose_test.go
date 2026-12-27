@@ -681,8 +681,12 @@ func TestComposeFreeformTopicUsesPlatformFetchedExternalResearch(t *testing.T) {
 
 	gw := &fakeComposerGateway{response: comprehensiveBody() + "\n" + supplementDelimiter + "\n{}"}
 	composer := NewGuideComposer(gw, time.Minute, WithComposerWebSearcher(func(_ context.Context, query string, _ int) ([]ai.WebSearchResult, error) {
-		if !strings.Contains(query, "Canada study permit") {
-			t.Fatalf("search query = %q", query)
+		// Queries are distilled to lowercase keywords before searching (spec
+		// 2026-12-23 amendment 3) — assert the significant terms survive.
+		for _, term := range []string{"canada", "study", "permit"} {
+			if !strings.Contains(query, term) {
+				t.Fatalf("search query = %q missing distilled term %q", query, term)
+			}
 		}
 
 		return []ai.WebSearchResult{{Title: "Research page", URL: srv.URL + "/research"}}, nil
