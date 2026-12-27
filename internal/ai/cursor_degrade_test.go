@@ -42,3 +42,37 @@ func TestCursorProvider_ChatWithTools_EmptyToolsDegrades(t *testing.T) {
 		t.Fatalf("unexpected content: %q", resp.Content)
 	}
 }
+
+func TestCursorProvider_SendExtractableByExtractText(t *testing.T) {
+	t.Parallel()
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+
+		if r.Method == http.MethodPost {
+			_, _ = w.Write([]byte(`{"agent":{"id":"agent-1","url":"https://cursor.test/agent-1"},"run":{"id":"run-1","status":"RUNNING"}}`))
+
+			return
+		}
+
+		_, _ = w.Write([]byte(`{"id":"run-1","status":"FINISHED","result":"the persona comment body"}`))
+	}))
+	defer server.Close()
+
+	p := NewCursorProvider("test", "key", server.URL, "")
+
+	resp, err := p.Send(t.Context(), Request{
+		Category: assistCategory,
+		Payload:  map[string]any{cursorPayloadKeyPrompt: "Write a short comment."},
+	})
+	if err != nil {
+		t.Fatalf("send: %v", err)
+	}
+
+	// The plain-Dispatch consumer contract: persona comments, tool-guide
+	// services, and every other legacy-path generation read their text
+	// through ai.ExtractText — the response must carry the canonical keys.
+	if got := ExtractText(resp); got != "the persona comment body" {
+		t.Errorf("ExtractText(Send response) = %q, want the run result", got)
+	}
+}

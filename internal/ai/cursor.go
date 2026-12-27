@@ -234,6 +234,12 @@ func (p *CursorProvider) Send(ctx context.Context, req Request) (Response, error
 						"result":      current.Result,
 						"duration_ms": current.DurationMs,
 						"url":         createResp.Agent.URL,
+						// generated_text/reply are the platform-canonical keys
+						// ai.ExtractText scans — without them every plain-Dispatch
+						// consumer (persona comments, tool-guide services) read
+						// successful Cursor generations as empty.
+						"generated_text": current.Result,
+						"reply":          current.Result,
 					},
 				}, nil
 			case "ERROR":
