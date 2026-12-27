@@ -895,7 +895,10 @@ func buildComposePrompt(in ComposeInput, passages []composePassage, internalLink
 		b.WriteString("VERIFIED EXTERNAL LINK TARGETS — URLs the platform actually fetched or\n")
 		b.WriteString("discovered on the source pages. Use at least two naturally in the article\n")
 		b.WriteString("when two or more are listed. Use these URLs exactly; never invent another\n")
-		b.WriteString("external URL:\n")
+		b.WriteString("external URL. For high-stakes claims — fees, deadlines, eligibility, health,\n")
+		b.WriteString("legal rules — prefer official government and institutional targets over\n")
+		b.WriteString("aggregators whenever the list contains them; aggregators may support\n")
+		b.WriteString("lifestyle and practical-context links.\n")
 
 		for _, link := range externalLinks {
 			fmt.Fprintf(&b, "- [%s](%s)\n", link.Title, link.URL)
