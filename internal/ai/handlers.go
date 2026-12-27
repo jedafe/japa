@@ -984,27 +984,11 @@ func mapGenerateResult(resp Response) map[string]any {
 // It is exported so other packages (e.g. video summaries) can shape provider
 // output without duplicating the parsing logic.
 func ExtractReplyText(resp Response) string {
-	if resp.Raw == nil {
-		return ""
-	}
-
-	if s, ok := resp.Raw["reply"].(string); ok {
-		return s
-	}
-
-	if rawChoices, ok := resp.Raw["choices"]; ok {
-		if choices, ok := rawChoices.([]any); ok && len(choices) > 0 {
-			if first, ok := choices[0].(map[string]any); ok {
-				if msg, ok := first["message"].(map[string]any); ok {
-					if content, ok := msg["content"].(string); ok {
-						return content
-					}
-				}
-			}
-		}
-	}
-
-	return ""
+	// The canonical helper scans every provider key shape — reply/generated_text
+	// (agent providers), text/content/output (CLI and simple providers), and
+	// the OpenAI-compatible choices structure. Probing reply alone read
+	// successful CLI-provider generations as empty.
+	return ExtractText(resp)
 }
 
 // ---------------------------------------------------------------------------

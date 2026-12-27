@@ -809,13 +809,9 @@ func parseRequirementFromAIResponse(resp ai.Response) (string, []byte, *string, 
 
 	var sourceURL *string
 
-	if text, ok := resp.Raw["text"].(string); ok && text != "" {
-		minimumScore = text
-	}
-
-	if text, ok := resp.Raw["content"].(string); ok && text != "" && minimumScore == "" {
-		minimumScore = text
-	}
+	// Agent providers write generated_text/reply — the shared canonical-key
+	// helper scans text/content first anyway, so this strictly widens coverage.
+	minimumScore = ai.ExtractText(resp)
 
 	if sb, ok := resp.Raw["score_breakdown"]; ok {
 		if b, err := json.Marshal(sb); err == nil {

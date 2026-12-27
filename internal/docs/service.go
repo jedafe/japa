@@ -1673,13 +1673,9 @@ func (s *Service) GenerateDraft(ctx context.Context, input GenerateDraftRequest)
 			return GenerateDraftResponse{}, fmt.Errorf("docs: AI generation failed: %w", aiErr)
 		}
 
-		if text, ok := resp.Raw["text"].(string); ok {
-			generatedText = text
-		} else if text, ok := resp.Raw["content"].(string); ok {
-			generatedText = text
-		} else if text, ok := resp.Raw["output"].(string); ok {
-			generatedText = text
-		}
+		// Agent providers write generated_text/reply — extract through the
+		// shared canonical-key helper rather than probing raw keys.
+		generatedText = ai.ExtractText(resp)
 
 		// ADR-088 provenance: record the producing model when the gateway
 		// reports it, falling back to the pipeline name.

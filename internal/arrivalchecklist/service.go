@@ -737,15 +737,11 @@ func parseChecklistItemsFromAIResponse(resp ai.Response) []CreateItemInput {
 			}
 		}
 	}
-	// Fallback: plain text under text/content/output — split into items.
-	var text string
-	if t, ok := resp.Raw["text"].(string); ok {
-		text = t
-	} else if t, ok := resp.Raw["content"].(string); ok {
-		text = t
-	} else if t, ok := resp.Raw["output"].(string); ok {
-		text = t
-	}
+	// Fallback: plain generated text — split into items. Extract through the
+	// shared canonical-key helper: agent providers write generated_text/reply,
+	// and probing only text/content/output reads their successful generations
+	// as empty (ai.ExtractText contract).
+	text := ai.ExtractText(resp)
 
 	if text == "" {
 		return nil

@@ -1053,13 +1053,9 @@ func (s *Service) GenerateDraft(ctx context.Context, authorID pgtype.UUID, input
 			return GenerateDraftResponse{}, fmt.Errorf("story: AI generation failed: %w", aiErr)
 		}
 
-		if text, ok := resp.Raw["text"].(string); ok {
-			body = text
-		} else if text, ok := resp.Raw["content"].(string); ok {
-			body = text
-		} else if text, ok := resp.Raw["output"].(string); ok {
-			body = text
-		}
+		// Agent providers write generated_text/reply — extract through the
+		// shared canonical-key helper rather than probing raw keys.
+		body = ai.ExtractText(resp)
 
 		slog.Info("story: AI Gateway generated draft", "destination_space_id", input.DestinationSpaceID, "visa_category", input.VisaCategory, "prompt_hash", promptHash)
 	}

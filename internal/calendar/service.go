@@ -1288,13 +1288,9 @@ func (s *Service) GenerateDraft(ctx context.Context, input GenerateDraftRequest)
 			return GenerateDraftResponse{}, fmt.Errorf("calendar: AI generation failed: %w", aiErr)
 		}
 
-		if text, ok := resp.Raw["text"].(string); ok {
-			description = text
-		} else if text, ok := resp.Raw["content"].(string); ok {
-			description = text
-		} else if text, ok := resp.Raw["output"].(string); ok {
-			description = text
-		}
+		// Agent providers write generated_text/reply — extract through the
+		// shared canonical-key helper rather than probing raw keys.
+		description = ai.ExtractText(resp)
 
 		slog.Info("calendar: AI Gateway generated draft", "destination_space_id", input.DestinationSpaceID, "category", category, "prompt_hash", promptHash)
 	}

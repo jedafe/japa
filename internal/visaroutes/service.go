@@ -992,13 +992,9 @@ func (s *Service) GenerateDraft(ctx context.Context, input GenerateRouteRequest)
 		}
 
 		var generated string
-		if text, ok := resp.Raw["text"].(string); ok {
-			generated = text
-		} else if text, ok := resp.Raw["content"].(string); ok {
-			generated = text
-		} else if text, ok := resp.Raw["output"].(string); ok {
-			generated = text
-		}
+		// Agent providers write generated_text/reply — extract through the
+		// shared canonical-key helper rather than probing raw keys.
+		generated = ai.ExtractText(resp)
 
 		if generated != "" {
 			pathToPR = &generated

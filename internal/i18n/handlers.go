@@ -394,29 +394,11 @@ func (h *Handlers) AITranslateBatch(w http.ResponseWriter, r *http.Request) {
 }
 
 // extractAITranslationText pulls the translated text out of an AI Response.
-// Mirrors ai.extractReplyText: checks "reply" first, then choices[].message.content.
+// Delegates to the canonical-key helper covering every provider shape.
 func extractAITranslationText(resp ai.Response) string {
-	if resp.Raw == nil {
-		return ""
-	}
-
-	if s, ok := resp.Raw["reply"].(string); ok {
-		return s
-	}
-
-	if rawChoices, ok := resp.Raw["choices"]; ok {
-		if choices, ok := rawChoices.([]any); ok && len(choices) > 0 {
-			if first, ok := choices[0].(map[string]any); ok {
-				if msg, ok := first["message"].(map[string]any); ok {
-					if content, ok := msg["content"].(string); ok {
-						return content
-					}
-				}
-			}
-		}
-	}
-
-	return ""
+	// Delegate to the canonical-key helper: probing reply alone covered agent
+	// providers but read successful CLI-provider generations (text key) as empty.
+	return ai.ExtractText(resp)
 }
 
 // ---------------------------------------------------------------------------

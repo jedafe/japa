@@ -3013,11 +3013,11 @@ func (s *Service) legacyWikiDraftBody(ctx context.Context, spaceSlug, slug, prom
 			return "", nil, "", 0, false, fmt.Errorf("wiki: AI generation failed: %w", aiErr)
 		}
 
-		if text, ok := resp.Raw["text"].(string); ok {
-			generatedText = text
-		} else if text, ok := resp.Raw["content"].(string); ok {
-			generatedText = text
-		} else if text, ok := resp.Raw["output"].(string); ok {
+		// Extract through the shared canonical-key helper — agent providers
+		// write generated_text/reply, and scanning only text/content/output
+		// reads their successful generations as empty. Worse, the fallback
+		// here would silently ship the prompt itself as the article body.
+		if text := strings.TrimSpace(ai.ExtractText(resp)); text != "" {
 			generatedText = text
 		}
 
