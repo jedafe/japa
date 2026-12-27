@@ -42,7 +42,7 @@ const (
 
 	// cursorPayloadKeyPrompt is the Request.Payload key carrying the prompt text.
 	cursorPayloadKeyPrompt = "prompt"
-	CursorDefaultModel = "composer-2.5"
+	CursorDefaultModel     = "composer-2.5"
 )
 
 // CursorProvider implements the Provider interface for the Cursor Cloud Agents API.
