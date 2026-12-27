@@ -11936,10 +11936,10 @@ func extractAIResponseText(resp ai.Response) string {
 func StartWorker(cfg *worker.Config) (shutdown func(), err error) {
 	servers := worker.NewServers(cfg)
 	mux := worker.NewMux()
-	tiers := []string{worker.QueueCritical, worker.QueueDefault, worker.QueueLow}
 
-	for i, srv := range servers {
-		tier := tiers[i]
+	for _, ts := range servers {
+		tier := ts.Tier
+		srv := ts.Server
 
 		go func() {
 			slog.Info("asynq worker starting", "addr", worker.Addr(cfg), "tier", tier)
@@ -11953,9 +11953,22 @@ func StartWorker(cfg *worker.Config) (shutdown func(), err error) {
 	return func() {
 		slog.Info("asynq worker shutting down")
 
-		for _, srv := range servers {
-			srv.Shutdown()
+		// Drain all tiers concurrently: srv.Shutdown blocks until its own
+		// workers finish, so a sequential loop would leave later tiers
+		// consuming new work for the full duration of every earlier tier's
+		// slowest in-flight task.
+		var wg sync.WaitGroup
+		for _, ts := range servers {
+			wg.Add(1)
+
+			go func() {
+				defer wg.Done()
+
+				ts.Server.Shutdown()
+			}()
 		}
+
+		wg.Wait()
 	}, nil
 }
 

@@ -66,6 +66,13 @@ func permanentTaskError(next asynq.Handler) asynq.Handler {
 	})
 }
 
+// TierServer pairs one task tier's Asynq server with the tier it serves, so
+// consumers never couple labels to positional ordering.
+type TierServer struct {
+	Tier   string
+	Server *asynq.Server
+}
+
 // NewServers creates one Asynq server per task tier — critical, default,
 // low — in that fixed order. Each server is ready to have handlers registered
 // via NewMux and then be started with srv.Run().
@@ -80,7 +87,7 @@ func permanentTaskError(next asynq.Handler) asynq.Handler {
 // // The default retry policy uses exponential backoff (asynq.DefaultRetryDelayFunc)
 // with up to 25 retries per task. Individual tasks can override MaxRetry via
 // the asynq.MaxRetry option when enqueued.
-func NewServers(cfg *Config) []*asynq.Server {
+func NewServers(cfg *Config) []TierServer {
 	newTierServer := func(queue string, concurrency int) *asynq.Server {
 		return asynq.NewServer(
 			asynq.RedisClientOpt{
@@ -105,10 +112,10 @@ func NewServers(cfg *Config) []*asynq.Server {
 		)
 	}
 
-	return []*asynq.Server{
-		newTierServer(QueueCritical, cfg.CriticalConcurrency),
-		newTierServer(QueueDefault, cfg.DefaultConcurrency),
-		newTierServer(QueueLow, cfg.LowConcurrency),
+	return []TierServer{
+		{Tier: QueueCritical, Server: newTierServer(QueueCritical, cfg.CriticalConcurrency)},
+		{Tier: QueueDefault, Server: newTierServer(QueueDefault, cfg.DefaultConcurrency)},
+		{Tier: QueueLow, Server: newTierServer(QueueLow, cfg.LowConcurrency)},
 	}
 }
 

@@ -461,11 +461,11 @@ func composeStockTopCohort(photos []stock.StockPhoto, terms []string) []int {
 	scored := make([]int, len(photos))
 
 	for i, photo := range photos {
-		title := strings.ToLower(photo.Description)
+		tokens := composeStockTitleTokens(photo.Description)
 		score := 0
 
 		for _, term := range terms {
-			if len(term) > 2 && strings.Contains(title, term) {
+			if len(term) > 2 && composeStockTermMatchesTokenSet(term, tokens) {
 				score++
 			}
 		}
@@ -488,15 +488,38 @@ func composeStockTopCohort(photos []stock.StockPhoto, terms []string) []int {
 	return cohort
 }
 
+// composeStockTitleTokens splits a provider title into lowercase word tokens
+// on every non-alphanumeric boundary.
+func composeStockTitleTokens(title string) []string {
+	return strings.FieldsFunc(strings.ToLower(title), func(r rune) bool {
+		return !unicode.IsLetter(r) && !unicode.IsDigit(r)
+	})
+}
+
+// composeStockTermMatchesTokenSet reports whether the query term matches any
+// title token as a whole word. Substring matching is rejected on purpose:
+// short terms like "can" otherwise inflate scores through unrelated words
+// ("canada", "candle"). Simple plural inflection in either direction counts
+// as a match — stock titles oscillate freely between "student" and
+// "students", and a hard exact-match rule would throw away the strongest
+// relevance signal the titles carry.
+func composeStockTermMatchesTokenSet(term string, tokens []string) bool {
+	for _, token := range tokens {
+		if token == term || token == term+"s" || token+"s" == term {
+			return true
+		}
+	}
+
+	return false
+}
+
 // composeStockPhotoIsArchival reports whether the photo's title carries a
 // capture-year token predating the contemporary stock era. Archival
 // collections (museum scans, historical archives) dominate the embarrassment
 // class for practical guidance imagery; modern stock essentially never
 // titles photos with a bare year.
 func composeStockPhotoIsArchival(photo stock.StockPhoto) bool {
-	for _, token := range strings.FieldsFunc(photo.Description, func(r rune) bool {
-		return !unicode.IsLetter(r) && !unicode.IsDigit(r)
-	}) {
+	for _, token := range composeStockTitleTokens(photo.Description) {
 		if len(token) != 4 {
 			continue
 		}

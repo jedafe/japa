@@ -287,16 +287,19 @@ func ContentComposeStatusHandler(deps *ToolDeps) ToolHandler {
 		if err != nil {
 			slog.Warn("content.compose_status: job lookup failed", "job_id", a.JobID, "error", err)
 
-			return errorToolResult("job_not_found", "no studio job with that ID — verify the job_id returned by content.compose"), nil
+			return errorToolResultWriteFree("job_not_found", "no studio job with that ID — verify the job_id returned by content.compose"), nil
 		}
 
 		// Ownership scoping: creators read their own jobs; studio.view
 		// holders (studio operators) read any. Composition prompts are
 		// internal editorial data — no cross-user visibility by default.
+		// An ownership failure reports identically to a missing job — same
+		// code, same message, same key-release semantics: any distinction
+		// would let a caller probe which job IDs exist.
 		if job.CreatedBy != userID {
 			allowed := deps.Permission != nil && deps.Permission.HasPermission(ctx, userID, "studio.view")
 			if !allowed {
-				return errorToolResultWriteFree("unauthorized", "you can only read composition jobs you created"), nil
+				return errorToolResultWriteFree("job_not_found", "no studio job with that ID — verify the job_id returned by content.compose"), nil
 			}
 		}
 

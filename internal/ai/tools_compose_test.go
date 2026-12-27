@@ -347,8 +347,21 @@ func TestComposeStatusOwnershipEnforced(t *testing.T) {
 		t.Fatalf("handler error: %v", err)
 	}
 
-	if !strings.Contains(res.Content, "you can only read composition jobs you created") {
-		t.Fatalf("expected ownership refusal, got %q", res.Content)
+	// The refusal must be indistinguishable from a missing job — a distinct
+	// unauthorized error would let any caller probe which job IDs exist.
+	if !strings.Contains(res.Content, "job_not_found") {
+		t.Fatalf("expected unified job_not_found refusal, got %q", res.Content)
+	}
+
+	if strings.Contains(res.Content, "unauthorized") || strings.Contains(res.Content, "you can only read") {
+		t.Fatalf("ownership failure must not be distinguishable from a missing job, got %q", res.Content)
+	}
+
+	// Full parity extends to executor-visible semantics: the key-release
+	// flag must match the genuine not-found path, or reuse behavior after
+	// probing would itself reveal existence.
+	if !res.ReleaseOperationKey {
+		t.Fatal("ownership refusal must release the operation key exactly as a genuine not-found does")
 	}
 
 	// The creator reads their own job.
@@ -361,6 +374,31 @@ func TestComposeStatusOwnershipEnforced(t *testing.T) {
 
 	if !strings.Contains(res.Content, "Still composing") {
 		t.Fatalf("creator should read status, got %q", res.Content)
+	}
+}
+
+func TestComposeStatusMissingJobMatchesOwnershipRefusal(t *testing.T) {
+	t.Parallel()
+
+	// The oracle contract, pinned at both ends: a genuinely missing job and
+	// an ownership refusal must produce byte-identical content and identical
+	// executor-visible key-release semantics.
+	stub := &stubComposeStatusReader{jobErr: errors.New("no rows")}
+	handler := ContentComposeStatusHandler(&ToolDeps{StudioCompose: stub})
+
+	res, err := handler(context.Background(), runToolArgs(t, map[string]any{
+		argJobID: testJobIDLiteral,
+	}), validUUID(t, "00000000-0000-0000-0000-0000000000a1"))
+	if err != nil {
+		t.Fatalf("handler error: %v", err)
+	}
+
+	if !strings.Contains(res.Content, "job_not_found") {
+		t.Fatalf("missing job should report job_not_found, got %q", res.Content)
+	}
+
+	if !res.ReleaseOperationKey {
+		t.Fatal("missing-job refusal must release the operation key — mutation-free validation failure")
 	}
 }
 

@@ -18,7 +18,9 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"time"
 
+	"github.com/hibiken/asynq"
 	"github.com/jackc/pgx/v5/pgtype"
 
 	"github.com/jedafe/japa/internal/worker"
@@ -651,6 +653,16 @@ type wikiRefreshSpaceArgs struct {
 const (
 	wikiRefreshSpaceDefaultLimit = 100
 	wikiRefreshSpaceMaxLimit     = 200
+
+	// wikiRefreshDedupWindow is the window during which a second same-input
+	// refresh of the same page is refused at enqueue time. Executor-level
+	// idempotency (§103) only dedupes replays of one operation carrying a
+	// client_operation_id; it cannot see that two distinct operations fan
+	// out onto the same page. The window covers worst-case composition
+	// (minutes-scale agent sessions) while still allowing deliberate
+	// iteration — a changed direction is a different payload and passes
+	// through immediately.
+	wikiRefreshDedupWindow = 45 * time.Minute
 )
 
 // WikiRefreshSpaceHandler returns a ToolHandler for wiki.refresh_space.
@@ -682,7 +694,7 @@ func WikiRefreshSpaceHandler(deps *ToolDeps) ToolHandler {
 			return errorToolResult("wiki_refresh_failed", err.Error()), nil
 		}
 
-		enqueued, eligible, skippedLocked, limit, batchErr := enqueueWikiRefreshBatch(deps, a, pages, userID)
+		enqueued, duplicates, eligible, skippedLocked, limit, batchErr := enqueueWikiRefreshBatch(deps, a, pages, userID)
 		if batchErr != nil {
 			return errorToolResult("wiki_refresh_failed", batchErr.Error()), nil
 		}
@@ -690,6 +702,7 @@ func WikiRefreshSpaceHandler(deps *ToolDeps) ToolHandler {
 		return successToolResult(map[string]any{
 			"space_slug":            a.SpaceSlug,
 			"enqueued":              enqueued,
+			"duplicates_folded":     duplicates,
 			"eligible":              eligible,
 			"skipped_locked":        skippedLocked,
 			"truncated":             eligible > enqueued,
@@ -706,7 +719,7 @@ func WikiRefreshSpaceHandler(deps *ToolDeps) ToolHandler {
 // limit. Per-page enqueue failures degrade to a warn-and-continue: the batch
 // is best-effort fan-out, and the truncated/eligible counts in the result
 // keep the caller honest about coverage.
-func enqueueWikiRefreshBatch(deps *ToolDeps, a wikiRefreshSpaceArgs, pages []WikiRefreshablePage, userID pgtype.UUID) (enqueued, eligible, skippedLocked, limit int, err error) {
+func enqueueWikiRefreshBatch(deps *ToolDeps, a wikiRefreshSpaceArgs, pages []WikiRefreshablePage, userID pgtype.UUID) (enqueued, duplicates, eligible, skippedLocked, limit int, err error) {
 	limit = a.Limit
 	if limit <= 0 {
 		limit = wikiRefreshSpaceDefaultLimit
@@ -740,19 +753,26 @@ func enqueueWikiRefreshBatch(deps *ToolDeps, a wikiRefreshSpaceArgs, pages []Wik
 			"actor_user_id": userID.String(),
 		})
 		if marshalErr != nil {
-			return 0, 0, 0, 0, marshalErr
+			return 0, 0, 0, 0, 0, marshalErr
 		}
 
-		if enqErr := deps.TaskEnqueuer.Enqueue(worker.TypeWikiRefreshPage, payload); enqErr != nil {
+		enqErr := deps.TaskEnqueuer.Enqueue(worker.TypeWikiRefreshPage, payload, asynq.Unique(wikiRefreshDedupWindow))
+		switch {
+		case errors.Is(enqErr, asynq.ErrDuplicateTask):
+			// An identical same-direction refresh of this page is already
+			// queued or recently ran — folding it in is correct dedup, not
+			// a failure.
+			duplicates++
+		case enqErr != nil:
 			slog.Warn("wiki.refresh_space: enqueue failed", "space", a.SpaceSlug, "page", page.Slug, "error", enqErr)
 
 			continue
+		default:
+			enqueued++
 		}
-
-		enqueued++
 	}
 
-	return enqueued, eligible, skippedLocked, limit, nil
+	return enqueued, duplicates, eligible, skippedLocked, limit, nil
 }
 
 // rawContent converts a payload `content` value to json.RawMessage. The

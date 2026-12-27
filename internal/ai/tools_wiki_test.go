@@ -7,6 +7,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/hibiken/asynq"
 	"github.com/jackc/pgx/v5/pgtype"
 )
 
@@ -1047,16 +1048,35 @@ const (
 type stubBatchEnqueuer struct {
 	types    []string
 	payloads [][]byte
+	opts     [][]any
 	err      error
+	// duplicateOnRepeat returns asynq.ErrDuplicateTask when an identical
+	// payload is enqueued twice — replaying asynq.Unique semantics.
+	duplicateOnRepeat bool
+	seenPayloads      map[string]bool
 }
 
-func (s *stubBatchEnqueuer) Enqueue(taskType string, payload []byte, _ ...any) error {
+func (s *stubBatchEnqueuer) Enqueue(taskType string, payload []byte, opts ...any) error {
 	if s.err != nil {
 		return s.err
 	}
 
+	if s.duplicateOnRepeat {
+		if s.seenPayloads == nil {
+			s.seenPayloads = map[string]bool{}
+		}
+
+		key := string(payload)
+		if s.seenPayloads[key] {
+			return asynq.ErrDuplicateTask
+		}
+
+		s.seenPayloads[key] = true
+	}
+
 	s.types = append(s.types, taskType)
 	s.payloads = append(s.payloads, payload)
+	s.opts = append(s.opts, opts)
 
 	return nil
 }
@@ -1221,4 +1241,69 @@ func TestWikiRefreshSpaceNeverClaimsCompletion(t *testing.T) {
 	if !strings.Contains(res.Content, "Do not report the refresh as complete") {
 		t.Fatalf("honest async posture missing from the result: %s", res.Content)
 	}
+}
+
+func TestWikiRefreshSpaceFoldsEnqueueDuplicates(t *testing.T) {
+	t.Parallel()
+
+	stub := &stubWikiService{
+		refreshablePages: []WikiRefreshablePage{
+			{Slug: testPageLagos, Category: testCatCities},
+			{Slug: "abuja", Category: testCatCities},
+		},
+	}
+	enq := &stubBatchEnqueuer{duplicateOnRepeat: true}
+	handler := WikiRefreshSpaceHandler(&ToolDeps{Wiki: stub, TaskEnqueuer: enq})
+
+	// Two separate operations — no shared client_operation_id — fan out onto
+	// the same space with the same direction in quick succession.
+	args := refreshSpaceArgs(t, wikiRefreshSpaceArgs{SpaceSlug: testSpaceNigeria, Direction: "refresh visa guidance"})
+
+	first := runRefreshSpaceOperation(t, handler, args)
+	if first["enqueued"] != float64(2) {
+		t.Fatalf("first operation should enqueue both pages, got %v", first["enqueued"])
+	}
+
+	// Every enqueue must carry the asynq.Unique dedup window — without it
+	// the folding this test exercises would not exist against a real queue.
+	for i, opts := range enq.opts {
+		if !enqueueOptsCarryUnique(opts) {
+			t.Fatalf("enqueue %d missing asynq.Unique option", i)
+		}
+	}
+
+	second := runRefreshSpaceOperation(t, handler, args)
+	if second["duplicates_folded"] != float64(2) {
+		t.Fatalf("second operation should fold both pages as duplicates, got %v", second["duplicates_folded"])
+	}
+
+	if second["enqueued"] != float64(0) {
+		t.Fatalf("second operation should enqueue nothing new, got %v", second["enqueued"])
+	}
+}
+
+func runRefreshSpaceOperation(t *testing.T, handler ToolHandler, args json.RawMessage) map[string]any {
+	t.Helper()
+
+	res, err := handler(context.Background(), args, validUUID(t, "00000000-0000-0000-0000-0000000000a1"))
+	if err != nil {
+		t.Fatalf("handler error: %v", err)
+	}
+
+	var payload map[string]any
+	if err := json.Unmarshal([]byte(res.Content), &payload); err != nil {
+		t.Fatalf("parse result: %v", err)
+	}
+
+	return payload
+}
+
+func enqueueOptsCarryUnique(opts []any) bool {
+	for _, o := range opts {
+		if opt, ok := o.(interface{ Type() asynq.OptionType }); ok && opt.Type() == asynq.UniqueOpt {
+			return true
+		}
+	}
+
+	return false
 }

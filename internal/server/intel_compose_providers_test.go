@@ -197,6 +197,54 @@ func TestSelectComposeStockPhotoPrefersSubjectOverlap(t *testing.T) {
 	}
 }
 
+func TestComposeStockTermMatchingIsTokenBounded(t *testing.T) {
+	t.Parallel()
+
+	// Substring matching inflated scores through unrelated words — "can"
+	// inside "canada" is the canonical false positive.
+	if composeStockTermMatchesTokenSet("can", composeStockTitleTokens("Skating in Canada at dusk")) {
+		t.Error("term 'can' must not match the token 'canada'")
+	}
+
+	if !composeStockTermMatchesTokenSet("canada", composeStockTitleTokens("Skating in Canada at dusk")) {
+		t.Error("term 'canada' must match the token 'canada'")
+	}
+
+	// Plural inflection counts in both directions — stock titles oscillate
+	// freely between singular and plural.
+	if !composeStockTermMatchesTokenSet("student", composeStockTitleTokens("Nigerian students in winter coats")) {
+		t.Error("singular term must match plural token 'students'")
+	}
+
+	if !composeStockTermMatchesTokenSet("boots", composeStockTitleTokens("A winter boot on ice")) {
+		t.Error("plural term must match singular token 'boot'")
+	}
+
+	if composeStockTermMatchesTokenSet("winter", composeStockTitleTokens("Summertime in Lagos")) {
+		t.Error("absent term must not match")
+	}
+}
+
+func TestSelectComposeStockPhotoShortTermsCannotInflate(t *testing.T) {
+	t.Parallel()
+
+	// Replays the observation defect: a hit whose only term hits are
+	// substring accidents must lose to a genuine subject match.
+	photos := []stock.StockPhoto{
+		{ID: "accidental", Provider: testStockProviderOpenverse, Description: "A candlelit scene in Canada"},
+		{ID: "genuine", Provider: testStockProviderOpenverse, Description: "A student in winter clothing"},
+	}
+
+	photo, ok := selectComposeStockPhoto(photos, map[string]bool{}, "seed", "can student winter clothing")
+	if !ok {
+		t.Fatal("expected a selection")
+	}
+
+	if photo.ID != "genuine" {
+		t.Errorf("selected %q — substring accidents must not outscore genuine subject overlap", photo.ID)
+	}
+}
+
 func TestSelectComposeStockPhotoRotatesWithinTiedCohort(t *testing.T) {
 	t.Parallel()
 

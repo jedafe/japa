@@ -18,16 +18,24 @@ func TestNewServersOnePerTier(t *testing.T) {
 	}
 
 	seen := map[any]bool{}
+	tiers := map[string]bool{}
 
-	for _, srv := range servers {
-		if srv == nil {
+	for _, ts := range servers {
+		if ts.Server == nil {
 			t.Fatal("NewServers returned a nil server")
 		}
 
-		if seen[srv] {
+		if seen[ts.Server] {
 			t.Fatal("NewServers returned duplicate server instances — tiers must be isolated")
 		}
 
-		seen[srv] = true
+		seen[ts.Server] = true
+		tiers[ts.Tier] = true
+	}
+
+	for _, want := range []string{QueueCritical, QueueDefault, QueueLow} {
+		if !tiers[want] {
+			t.Errorf("no server labeled for tier %q — labels must be intrinsic, not positional", want)
+		}
 	}
 }
