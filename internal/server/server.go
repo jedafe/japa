@@ -11934,20 +11934,28 @@ func extractAIResponseText(resp ai.Response) string {
 // The returned shutdown function must be called during application shutdown to
 // gracefully drain in-flight tasks and close the Valkey connection.
 func StartWorker(cfg *worker.Config) (shutdown func(), err error) {
-	srv := worker.NewServer(cfg)
+	servers := worker.NewServers(cfg)
 	mux := worker.NewMux()
+	tiers := []string{worker.QueueCritical, worker.QueueDefault, worker.QueueLow}
 
-	go func() {
-		slog.Info("asynq worker starting", "addr", worker.Addr(cfg))
+	for i, srv := range servers {
+		tier := tiers[i]
 
-		if err := srv.Run(mux); err != nil {
-			slog.Error("asynq worker stopped", "error", err)
-		}
-	}()
+		go func() {
+			slog.Info("asynq worker starting", "addr", worker.Addr(cfg), "tier", tier)
+
+			if err := srv.Run(mux); err != nil {
+				slog.Error("asynq worker stopped", "error", err, "tier", tier)
+			}
+		}()
+	}
 
 	return func() {
 		slog.Info("asynq worker shutting down")
-		srv.Shutdown()
+
+		for _, srv := range servers {
+			srv.Shutdown()
+		}
 	}, nil
 }
 

@@ -48,13 +48,13 @@ func TestDefaultConfigConcurrencyOrdering(t *testing.T) {
 	}
 }
 
-func TestNewServerDoesNotPanic(t *testing.T) {
+func TestNewServersDoesNotPanic(t *testing.T) {
 	t.Parallel()
 
 	cfg := DefaultConfig()
-	// NewServer should not panic with a valid config.
+	// NewServers should not panic with a valid config.
 	// We don't call srv.Run() — just verify construction succeeds.
-	_ = NewServer(cfg)
+	_ = NewServers(cfg)
 }
 
 func TestNewClientDoesNotPanic(t *testing.T) {

@@ -66,37 +66,50 @@ func permanentTaskError(next asynq.Handler) asynq.Handler {
 	})
 }
 
-// NewServer creates a new Asynq server configured with all three task tiers.
-// The returned server is ready to have handlers registered via NewMux and then
-// be started with srv.Run().
+// NewServers creates one Asynq server per task tier — critical, default,
+// low — in that fixed order. Each server is ready to have handlers registered
+// via NewMux and then be started with srv.Run().
+// // Asynq's Config.Queues map values are scheduling weights, not per-queue
+// concurrency limits, and a single server's workers draw from one shared pool
+// sized by Config.Concurrency (default runtime.NumCPU()). The decided tier
+// semantics — independent per-tier concurrency — therefore require one server
+// per tier, each pinned to its own queue with its own Concurrency. Without
+// this isolation, minute-scale AI generation sessions in any tier occupy the
+// entire shared pool and starve even critical financial tasks.
+// Ref: japaconnect-engineering/sections/11-job-queue-asynq.md (Amendment 2026-12-27).
 // // The default retry policy uses exponential backoff (asynq.DefaultRetryDelayFunc)
 // with up to 25 retries per task. Individual tasks can override MaxRetry via
 // the asynq.MaxRetry option when enqueued.
-func NewServer(cfg *Config) *asynq.Server {
-	return asynq.NewServer(
-		asynq.RedisClientOpt{
-			Addr:     cfg.RedisAddr,
-			Password: cfg.RedisPassword,
-			DB:       cfg.RedisDB,
-		},
-		asynq.Config{
-			Queues: map[string]int{
-				QueueCritical: cfg.CriticalConcurrency,
-				QueueDefault:  cfg.DefaultConcurrency,
-				QueueLow:      cfg.LowConcurrency,
+func NewServers(cfg *Config) []*asynq.Server {
+	newTierServer := func(queue string, concurrency int) *asynq.Server {
+		return asynq.NewServer(
+			asynq.RedisClientOpt{
+				Addr:     cfg.RedisAddr,
+				Password: cfg.RedisPassword,
+				DB:       cfg.RedisDB,
 			},
-			// retryDelay wraps DefaultRetryDelayFunc (exponential backoff)
-			// with a hard 10-minute backoff for upstream rate limits.
-			RetryDelayFunc: retryDelay,
-			// Forward every task processing error to GlitchTip (AUDIT-BE-002).
-			// This fires on each failed attempt, including the final one before
-			// a task moves to the DLQ. No-op when no DSN is configured.
-			ErrorHandler: asynq.ErrorHandlerFunc(func(_ context.Context, task *asynq.Task, err error) {
-				slog.Error("asynq task failed", "type", task.Type(), "error", err)
-				errtracking.CaptureException(fmt.Errorf("asynq task %q failed: %w", task.Type(), err))
-			}),
-		},
-	)
+			asynq.Config{
+				Concurrency: concurrency,
+				Queues:      map[string]int{queue: 1},
+				// retryDelay wraps DefaultRetryDelayFunc (exponential backoff)
+				// with a hard 10-minute backoff for upstream rate limits.
+				RetryDelayFunc: retryDelay,
+				// Forward every task processing error to GlitchTip (AUDIT-BE-002).
+				// This fires on each failed attempt, including the final one before
+				// a task moves to the DLQ. No-op when no DSN is configured.
+				ErrorHandler: asynq.ErrorHandlerFunc(func(_ context.Context, task *asynq.Task, err error) {
+					slog.Error("asynq task failed", "type", task.Type(), "error", err)
+					errtracking.CaptureException(fmt.Errorf("asynq task %q failed: %w", task.Type(), err))
+				}),
+			},
+		)
+	}
+
+	return []*asynq.Server{
+		newTierServer(QueueCritical, cfg.CriticalConcurrency),
+		newTierServer(QueueDefault, cfg.DefaultConcurrency),
+		newTierServer(QueueLow, cfg.LowConcurrency),
+	}
 }
 
 // NewMux creates a new Asynq ServeMux and registers all task handlers.
