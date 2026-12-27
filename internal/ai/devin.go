@@ -280,7 +280,7 @@ func (p *DevinProvider) Send(ctx context.Context, req Request) (Response, error)
 
 				if text, extractErr := p.extractOutput(pollCtx, current); extractErr == nil && strings.TrimSpace(text) != "" {
 					slog.Info("devin: session suspended after producing output", "session_id", current.SessionID, "detail", msg)
-					return p.buildSuccessResponse(pollCtx, current)
+					return p.buildSuccessResponseWithOutput(current, text)
 				}
 
 				slog.Warn("devin: session suspended without output", "session_id", current.SessionID, "detail", msg)
@@ -479,6 +479,28 @@ func (p *DevinProvider) buildSuccessResponse(ctx context.Context, session devinS
 	output, err := p.extractOutput(ctx, session)
 	if err != nil {
 		return Response{}, err
+	}
+
+	raw["generated_text"] = output
+	raw["reply"] = output
+
+	return Response{
+		ProviderRef: session.SessionID,
+		Status:      "success",
+		Raw:         raw,
+	}, nil
+}
+
+// buildSuccessResponseWithOutput is buildSuccessResponse for callers that
+// have already extracted the output — the suspended branch must test
+// extraction before deciding, and re-extracting would duplicate the
+// messages API call.
+func (p *DevinProvider) buildSuccessResponseWithOutput(session devinSessionResponse, output string) (Response, error) {
+	raw := map[string]any{
+		"session_id": session.SessionID,
+		"url":        session.URL,
+		"status":     session.Status,
+		"devin_mode": session.DevinMode,
 	}
 
 	raw["generated_text"] = output

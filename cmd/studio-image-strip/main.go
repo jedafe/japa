@@ -6,7 +6,7 @@
 // the canonical function so Rule 12 invariants hold. Operates only on rows
 // in a non-published review state — never on live content.
 //
-// Usage: go run ./cmd/studio-image-strip/ <content-uuid> <media-serve-path-fragment>
+// Usage: go run ./cmd/studio-image-strip/ <content-uuid> <media-serve-path-fragment> [--clear-featured]
 package main
 
 import (
@@ -30,7 +30,7 @@ func main() {
 
 func run() error {
 	if len(os.Args) < 3 {
-		return errors.New("usage: studio-image-strip <content-uuid> <media-serve-path-fragment>")
+		return errors.New("usage: studio-image-strip <content-uuid> <media-serve-path-fragment> [--clear-featured]")
 	}
 
 	ctx := context.Background()
@@ -65,16 +65,34 @@ func run() error {
 		return fmt.Errorf("no embed referencing %q found in body", fragment)
 	}
 
+	// featured_image_id is a separate editorial decision: the inline offender
+	// and the featured image are different assets, and the fragment says
+	// nothing about whether the featured one is also unfit. Clearing it
+	// requires the explicit --clear-featured flag so a surgical inline repair
+	// can never silently strip valid featured artwork.
+	clearFeatured := len(os.Args) > 3 && os.Args[3] == "--clear-featured"
+	featuredCleared := false
+
 	hash := content.ComputeContentHash(stripped)
 
-	if _, err := database.Writer.Exec(ctx,
-		`UPDATE contents SET body = $1, content_hash = $2, featured_image_id = NULL WHERE id = $3`,
-		stripped, hash, contentID); err != nil {
-		return fmt.Errorf("update content: %w", err)
+	if clearFeatured && featuredImageID != nil {
+		if _, err := database.Writer.Exec(ctx,
+			`UPDATE contents SET body = $1, content_hash = $2, featured_image_id = NULL WHERE id = $3`,
+			stripped, hash, contentID); err != nil {
+			return fmt.Errorf("update content: %w", err)
+		}
+
+		featuredCleared = true
+	} else {
+		if _, err := database.Writer.Exec(ctx,
+			`UPDATE contents SET body = $1, content_hash = $2 WHERE id = $3`,
+			stripped, hash, contentID); err != nil {
+			return fmt.Errorf("update content: %w", err)
+		}
 	}
 
 	fmt.Printf("STRIPPED content=%s embeds_removed=%d featured_cleared=%t new_len=%d\n",
-		contentID, removed, featuredImageID != nil, len(stripped))
+		contentID, removed, featuredCleared, len(stripped))
 
 	return nil
 }
@@ -98,13 +116,19 @@ func stripImageEmbed(body, fragment string) (string, int) {
 				i++
 			}
 
+			// The excision vacates one paragraph break: when the embed sat
+			// between blank lines, consume the trailing one so the join keeps
+			// exactly the original separation. Everything outside the excision
+			// stays byte-identical — no document-wide newline rewriting.
+			if i+1 < len(lines) && strings.TrimSpace(lines[i+1]) == "" && len(out) > 0 && strings.TrimSpace(out[len(out)-1]) == "" {
+				i++
+			}
+
 			continue
 		}
 
 		out = append(out, line)
 	}
 
-	collapsed := regexp.MustCompile(`\n{3,}`).ReplaceAllString(strings.Join(out, "\n"), "\n\n")
-
-	return collapsed, removed
+	return strings.Join(out, "\n"), removed
 }
