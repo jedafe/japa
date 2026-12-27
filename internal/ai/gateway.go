@@ -568,12 +568,28 @@ func (d *Dispatcher) DispatchSystemOne(ctx context.Context, category string, req
 // choices[0].message.content structure (OpenAIProvider, XiaomiProvider).
 // Use this instead of probing Raw keys directly so adapters work across
 // provider types.
+// extractText response-key constants: the flat Raw keys scanned before
+// structured choices. generated_text/reply are the platform-canonical keys
+// agent providers (Devin, Cursor) write in buildSuccessResponse and the API's
+// own AI handlers read back — omitting them silently emptied every
+// agent-provider generation for consumers of this helper (persona comments,
+// tool-guide services) even when the session produced output.
+const (
+	responseKeyText          = "text"
+	responseKeyContent       = "content"
+	responseKeyOutput        = "output"
+	responseKeyGeneratedText = "generated_text"
+	responseKeyReply         = "reply"
+)
+
+var extractTextSimpleKeys = []string{responseKeyText, responseKeyContent, responseKeyOutput, responseKeyGeneratedText, responseKeyReply}
+
 func ExtractText(resp Response) string {
 	if resp.Raw == nil {
 		return ""
 	}
 
-	for _, k := range []string{"text", "content", "output"} {
+	for _, k := range extractTextSimpleKeys {
 		if v, ok := resp.Raw[k].(string); ok && v != "" {
 			return v
 		}
