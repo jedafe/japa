@@ -136,7 +136,13 @@ var idempotentTasks = map[string]bool{
 }
 
 func taskDefaults(taskType string) []asynq.Option {
-	opts := []asynq.Option{}
+	// Platform retry ceiling (§11 DLQ Behaviour): the spec decides max 6
+	// retries as the default; asynq's own library default is 25, calibrated
+	// for zero-cost work. Retries on this platform are rarely free — and for
+	// metered-generation work they are never free. The ceiling is prepended
+	// so every per-task case below overrides it by append order (asynq
+	// applies options last-write-wins per field).
+	opts := []asynq.Option{asynq.MaxRetry(6)}
 
 	// Idempotency keys for high-risk tasks.
 	if idempotentTasks[taskType] {
@@ -180,6 +186,19 @@ func taskDefaults(taskType string) []asynq.Option {
 	// deterministic parse failure should not burn many retries.
 	case TypeIntelSourceMetadata, TypeIntelCurateChannel:
 		opts = append(opts, asynq.Timeout(2*time.Minute), asynq.MaxRetry(3))
+	// Metered generation (§11 DLQ amendment 2026-12-27): every retry of
+	// these tasks re-runs billable provider generation — agent-platform or
+	// API sessions are never free. Persistent generation failure modes are
+	// quasi-deterministic, so the 25/6-retry postures multiply spend
+	// without changing outcomes; three attempts cover the genuinely
+	// transient class, and deliberate regeneration has operator paths
+	// (studio:retry_failed, tool re-invocation, record re-approval). The
+	// 30-minute timeout only bounds worker-slot occupancy: generation turns
+	// are internally bounded well below it, so it never fires healthy.
+	case TypeContentGenerateDraft, TypeContentRegenerateFromSource, TypeContentRecompose,
+		TypeWikiRefreshPage, TypeIntelPromote, TypePersonaRunActivity, TypePersonaDispatchAction,
+		TypeAITaskProcessing, TypeDocsGeneratePage, TypeToolGenerateDraft, TypeSopGenerate, TypeCvFormatProcess:
+		opts = append(opts, asynq.Timeout(30*time.Minute), asynq.MaxRetry(2))
 	// Channel sync: external fetches (channel page + Atom feed + per-video
 	// oEmbed) across a batch of sources — generous timeout, few retries.
 	case TypeVideoSyncChannels:
