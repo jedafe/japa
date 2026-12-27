@@ -7,6 +7,7 @@ import (
 	"github.com/jedafe/japa/internal/db/gen"
 	"github.com/jedafe/japa/internal/intelligence/extractor/schemas"
 	"github.com/jedafe/japa/internal/intelligence/promoter"
+	"github.com/jedafe/japa/internal/stock"
 )
 
 func TestCanonicalContentRouteFamilies(t *testing.T) {
@@ -136,5 +137,99 @@ func TestComposeStockQueries_TruncationCascade(t *testing.T) {
 		if q == "ignored prose title" {
 			t.Fatalf("raw prose title must never re-enter the cascade: %v", queries)
 		}
+	}
+}
+
+// testStockProviderOpenverse mirrors the provider name the stock service
+// returns for Openverse hits.
+const testStockProviderOpenverse = "openverse"
+
+func TestSelectComposeStockPhotoRejectsArchival(t *testing.T) {
+	t.Parallel()
+
+	photos := []stock.StockPhoto{
+		{ID: "archival", Provider: testStockProviderOpenverse, Description: "ASC Leiden - Joe Skyscraper, President Nigerian Students and friends - Zaria, Northern Nigeria - January 18-21, 1962"},
+		{ID: "modern", Provider: testStockProviderOpenverse, Description: "Students walking through a snowy Toronto campus in winter coats"},
+	}
+
+	photo, ok := selectComposeStockPhoto(photos, map[string]bool{}, "seed", "nigerian students toronto winter clothing")
+	if !ok {
+		t.Fatal("expected a selection")
+	}
+
+	if photo.ID != "modern" {
+		t.Errorf("selected %q, want the modern non-archival photo", photo.ID)
+	}
+}
+
+func TestSelectComposeStockPhotoAllArchivalYieldsNone(t *testing.T) {
+	t.Parallel()
+
+	photos := []stock.StockPhoto{
+		{ID: "a", Provider: testStockProviderOpenverse, Description: "Lagos street scene, 1974"},
+		{ID: "b", Provider: testStockProviderOpenverse, Description: "Students at Zaria campus - 1962"},
+	}
+
+	if photo, ok := selectComposeStockPhoto(photos, map[string]bool{}, "seed", "nigerian students"); ok {
+		t.Errorf("expected no selection when every hit is archival, got %q", photo.ID)
+	}
+}
+
+func TestSelectComposeStockPhotoPrefersSubjectOverlap(t *testing.T) {
+	t.Parallel()
+
+	// Both hits satisfy the AND-matched query, but only one carries the
+	// visual subject terms from the untruncated distilled set.
+	photos := []stock.StockPhoto{
+		{ID: "audience-only", Provider: testStockProviderOpenverse, Description: "Nigerian students at a campus event"},
+		{ID: "subject-rich", Provider: testStockProviderOpenverse, Description: "Nigerian students wearing winter clothing in Toronto snow"},
+	}
+
+	for _, seed := range []string{"seed-a", "seed-b", "seed-c"} {
+		photo, ok := selectComposeStockPhoto(photos, map[string]bool{}, seed, "nigerian students toronto winter clothing")
+		if !ok {
+			t.Fatal("expected a selection")
+		}
+
+		if photo.ID != "subject-rich" {
+			t.Errorf("seed %q: selected %q, want the subject-overlapping hit regardless of rotation", seed, photo.ID)
+		}
+	}
+}
+
+func TestSelectComposeStockPhotoRotatesWithinTiedCohort(t *testing.T) {
+	t.Parallel()
+
+	photos := []stock.StockPhoto{
+		{ID: "one", Provider: testStockProviderOpenverse, Description: "Winter coat on a snowy street"},
+		{ID: "two", Provider: testStockProviderOpenverse, Description: "Winter boots near a frozen lake"},
+	}
+
+	seen := map[string]bool{}
+
+	for _, seed := range []string{"alpha", "beta", "gamma", "delta", "epsilon", "zeta", "eta", "theta"} {
+		photo, ok := selectComposeStockPhoto(photos, map[string]bool{}, seed, "winter clothing")
+		if !ok {
+			t.Fatal("expected a selection")
+		}
+
+		seen[photo.ID] = true
+	}
+
+	if len(seen) != 2 {
+		t.Errorf("rotation across tied cohort should reach both photos, got %v", seen)
+	}
+}
+
+func TestSelectComposeStockPhotoEmptyTermsPreservesRotation(t *testing.T) {
+	t.Parallel()
+
+	photos := []stock.StockPhoto{
+		{ID: "one", Provider: testStockProviderOpenverse, Description: "City skyline"},
+		{ID: "two", Provider: testStockProviderOpenverse, Description: "Campus walkway"},
+	}
+
+	if _, ok := selectComposeStockPhoto(photos, map[string]bool{}, "seed", ""); !ok {
+		t.Error("empty score terms must not disable selection")
 	}
 }

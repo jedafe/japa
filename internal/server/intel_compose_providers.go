@@ -6,6 +6,7 @@ import (
 	"log/slog"
 	"net/url"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -277,7 +278,7 @@ func (p *intelComposeStockImageProvider) ComposeImages(ctx context.Context, req 
 			break
 		}
 
-		image, ok := p.importComposeStockImage(ctx, query, req.Title, used)
+		image, ok := p.importComposeStockImage(ctx, query, req.Title, req.Query, used)
 		if ok {
 			images = append(images, image)
 		}
@@ -298,7 +299,7 @@ func composeImageLimit(count int) int {
 	return count
 }
 
-func (p *intelComposeStockImageProvider) importComposeStockImage(ctx context.Context, query, title string, used map[string]bool) (promoter.ComposeImage, bool) {
+func (p *intelComposeStockImageProvider) importComposeStockImage(ctx context.Context, query, title, scoreTerms string, used map[string]bool) (promoter.ComposeImage, bool) {
 	result, err := p.stock.Search(ctx, query, "", 1, 6)
 	if err != nil {
 		slog.Warn("intel composition: stock image search failed", "query", query, "error", err)
@@ -309,7 +310,7 @@ func (p *intelComposeStockImageProvider) importComposeStockImage(ctx context.Con
 		return promoter.ComposeImage{}, false
 	}
 
-	photo, ok := selectComposeStockPhoto(result.Photos, used, title+query)
+	photo, ok := selectComposeStockPhoto(result.Photos, used, title+query, scoreTerms)
 	if !ok {
 		return promoter.ComposeImage{}, false
 	}
@@ -408,28 +409,109 @@ func composeEntityVisualSubject(entityType string) string {
 	}
 }
 
-func selectComposeStockPhoto(photos []stock.StockPhoto, used map[string]bool, seed string) (stock.StockPhoto, bool) {
+func selectComposeStockPhoto(photos []stock.StockPhoto, used map[string]bool, seed, scoreTerms string) (stock.StockPhoto, bool) {
 	if len(photos) == 0 {
 		return stock.StockPhoto{}, false
 	}
 
-	// Rotate the first-hit deterministically by topic so repeated guides about
-	// the same broad subject do not all reuse one provider's top photo.
-	// #nosec G115 -- len(photos) is a tiny provider result-page length; the
-	// conversion cannot overflow in practice and only chooses a rotation offset.
-	start := int(fnv32(seed) % uint32(len(photos)))
-	for offset := range photos {
-		photo := photos[(start+offset)%len(photos)]
-
+	// Eligibility screen: archival photography is the dominant embarrassment
+	// class for practical guides — a 1962 street scene in a 2026 winter-
+	// clothing guide is editorially worse than no image. Provider titles carry
+	// capture dates for archival collections, so a dated-title token well
+	// before the contemporary stock era marks them cheaply.
+	eligible := make([]stock.StockPhoto, 0, len(photos))
+	for _, photo := range photos {
 		key := photo.Provider + ":" + photo.ID
-		if used[key] || photo.ID == "" || photo.Provider == "" {
+		if used[key] || photo.ID == "" || photo.Provider == "" || composeStockPhotoIsArchival(photo) {
 			continue
 		}
 
-		return photo, true
+		eligible = append(eligible, photo)
 	}
 
-	return stock.StockPhoto{}, false
+	if len(eligible) == 0 {
+		return stock.StockPhoto{}, false
+	}
+
+	// Score by overlap with the full distilled term set, not just the winning
+	// cascade query — strict AND-matching means every hit satisfies its query,
+	// but cascade truncation can drift to audience terms ("nigerian students")
+	// while the visual subject ("toronto winter") lives in the untruncated
+	// remainder. Hits whose titles carry more of the total subject matter are
+	// the better editorial match. Titles are the only metadata the providers
+	// guarantee, so this is a weak-but-positive signal layered under rotation.
+	cohort := composeStockTopCohort(eligible, strings.Fields(strings.ToLower(strings.TrimSpace(scoreTerms))))
+
+	// Rotate within the top-scoring cohort deterministically by topic so
+	// repeated guides about the same broad subject do not all reuse one
+	// provider's top photo.
+	// #nosec G115 -- len(cohort) is a tiny provider result-page length; the
+	// conversion cannot overflow in practice and only chooses a rotation offset.
+	pick := cohort[int(fnv32(seed)%uint32(len(cohort)))]
+
+	return eligible[pick], true
+}
+
+// composeStockTopCohort indexes the photos whose titles carry the most query
+// terms. Rotation for anti-repetition then applies within this top-scoring
+// cohort, so ties still vary but subject-poor hits never win on rotation alone.
+func composeStockTopCohort(photos []stock.StockPhoto, terms []string) []int {
+	best := 0
+
+	scored := make([]int, len(photos))
+
+	for i, photo := range photos {
+		title := strings.ToLower(photo.Description)
+		score := 0
+
+		for _, term := range terms {
+			if len(term) > 2 && strings.Contains(title, term) {
+				score++
+			}
+		}
+
+		scored[i] = score
+
+		if score > best {
+			best = score
+		}
+	}
+
+	cohort := make([]int, 0, len(photos))
+
+	for i, score := range scored {
+		if score == best {
+			cohort = append(cohort, i)
+		}
+	}
+
+	return cohort
+}
+
+// composeStockPhotoIsArchival reports whether the photo's title carries a
+// capture-year token predating the contemporary stock era. Archival
+// collections (museum scans, historical archives) dominate the embarrassment
+// class for practical guidance imagery; modern stock essentially never
+// titles photos with a bare year.
+func composeStockPhotoIsArchival(photo stock.StockPhoto) bool {
+	for _, token := range strings.FieldsFunc(photo.Description, func(r rune) bool {
+		return !unicode.IsLetter(r) && !unicode.IsDigit(r)
+	}) {
+		if len(token) != 4 {
+			continue
+		}
+
+		year, err := strconv.Atoi(token)
+		if err != nil {
+			continue
+		}
+
+		if year >= 1900 && year <= 2015 {
+			return true
+		}
+	}
+
+	return false
 }
 
 func fnv32(value string) uint32 {
