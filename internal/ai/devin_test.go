@@ -7,6 +7,7 @@ package ai
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -301,5 +302,66 @@ func TestDevinProvider_devinMode(t *testing.T) {
 				t.Errorf("devinMode() = %q, want %q", got, tc.want)
 			}
 		})
+	}
+}
+
+func TestDevinProvider_ChatWithTools_EmptyToolsDegrades(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v3/organizations/org-test/sessions":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"session_id": "sid-cwt",
+				"status":     "new",
+				"url":        "https://app.devin.ai/sessions/sid-cwt",
+			})
+		case "/v3/organizations/org-test/sessions/sid-cwt":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"session_id": "sid-cwt",
+				"status":     "exit",
+				"url":        "https://app.devin.ai/sessions/sid-cwt",
+				"structured_output": map[string]any{
+					"reply": "composed article text",
+				},
+			})
+		default:
+			t.Fatalf("unexpected path: %s", r.URL.Path)
+		}
+	}))
+	defer server.Close()
+
+	p := NewDevinProvider("devin-test", "cog_test", server.URL+"/v3/organizations/org-test", "")
+	p.httpClient.Timeout = 5 * time.Second
+	p.pollInterval = 10 * time.Millisecond
+	p.pollTimeout = 1 * time.Second
+
+	resp, err := p.ChatWithTools(t.Context(), ChatWithToolsRequest{
+		Messages: []ChatMessage{
+			{Role: "system", Content: "You write grounded articles."},
+			{Role: "user", Content: "Write the article."},
+		},
+		Model: "lite",
+	})
+	if err != nil {
+		t.Fatalf("empty-tools request must degrade to plain completion, got: %v", err)
+	}
+
+	if resp.Content != "composed article text" {
+		t.Fatalf("unexpected content: %q", resp.Content)
+	}
+
+	if resp.ProviderRef != "sid-cwt" {
+		t.Fatalf("provider ref must carry the session id, got %q", resp.ProviderRef)
+	}
+}
+
+func TestDevinProvider_ChatWithTools_NonEmptyToolsStillRejects(t *testing.T) {
+	p := NewDevinProvider("devin-test", "cog_test", "http://unused/v3/organizations/org-test", "")
+
+	_, err := p.ChatWithTools(t.Context(), ChatWithToolsRequest{
+		Messages: []ChatMessage{{Role: "user", Content: "hi"}},
+		Tools:    []LLMToolDefinition{{Name: "content.create"}},
+	})
+	if !errors.Is(err, ErrFunctionCallingUnsupported) {
+		t.Fatalf("non-empty tools must keep the hard rejection, got: %v", err)
 	}
 }

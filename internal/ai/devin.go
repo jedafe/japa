@@ -492,14 +492,55 @@ func (p *DevinProvider) extractOutput(ctx context.Context, session devinSessionR
 	return "", fmt.Errorf("devin: session %s finished but produced no output", session.SessionID)
 }
 
-// ChatWithTools is not supported by the Devin provider. Devin is an
-// agent-based platform (async sessions, not synchronous chat completions)
-// and does not expose a function-calling API. The gateway will fall back to
-// the next provider in the agent category.
+// ChatWithTools serves plain-completion turns through the one-shot session
+// path. Devin is an agent-based platform without a function-calling API, so
+// requests carrying a non-empty tools list still hard-reject with
+// ErrFunctionCallingUnsupported — but an EMPTY tools list never exercises
+// function calling, and rejecting it would close every agent provider to
+// the composition pipeline, whose turns are all plain completions
+// (spec 2026-12-23 amendment 3).
 //
 // Ref: japaconnect-engineering/sections/103-ai-agent-executor.md.
-func (p *DevinProvider) ChatWithTools(_ context.Context, _ ChatWithToolsRequest) (ChatWithToolsResponse, error) {
-	return ChatWithToolsResponse{}, ErrFunctionCallingUnsupported
+func (p *DevinProvider) ChatWithTools(ctx context.Context, req ChatWithToolsRequest) (ChatWithToolsResponse, error) {
+	if len(req.Tools) > 0 {
+		return ChatWithToolsResponse{}, ErrFunctionCallingUnsupported
+	}
+
+	system, prompt, preamble := extractCliTurnInput(req.Messages)
+	if prompt == "" {
+		return ChatWithToolsResponse{}, errors.New("devin: no user message in request")
+	}
+
+	if preamble != "" {
+		prompt = preamble + "\n\n" + prompt
+	}
+
+	resp, err := p.Send(ctx, Request{
+		Category: "content_generation",
+		Payload: map[string]any{
+			"prompt":  prompt,
+			"context": system,
+			"model":   req.Model,
+		},
+	})
+	if err != nil {
+		return ChatWithToolsResponse{}, err
+	}
+
+	text, _ := resp.Raw["generated_text"].(string)
+	if text == "" {
+		text, _ = resp.Raw["reply"].(string)
+	}
+
+	if strings.TrimSpace(text) == "" {
+		return ChatWithToolsResponse{}, errors.New("devin: session completed without generated text")
+	}
+
+	return ChatWithToolsResponse{
+		Content:     text,
+		Model:       req.Model,
+		ProviderRef: resp.ProviderRef,
+	}, nil
 }
 
 // VerifyWebhookSignature is a no-op for Devin.

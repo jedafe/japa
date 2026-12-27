@@ -14,6 +14,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 	"time"
 
@@ -131,13 +132,22 @@ func numericToFloat(v pgtype.Numeric) *float64 {
 }
 
 // floatToNumeric binds the domain's *float64 for a numeric column —
-// nil encodes NULL.
+// nil encodes NULL. pgtype.Numeric cannot scan a float64 directly
+// ("cannot scan float64"), so the value crosses as its string form —
+// scanning the float itself silently yields an invalid numeric and the
+// write binds NULL (data loss observed on visa_processing_stats.avg_days).
 func floatToNumeric(v *float64) pgtype.Numeric {
 	if v == nil {
 		return pgtype.Numeric{}
 	}
+
 	var n pgtype.Numeric
-	_ = n.Scan(*v)
+	if err := n.Scan(strconv.FormatFloat(*v, 'f', -1, 64)); err != nil {
+		// FormatFloat of a finite float64 always scans — NaN/Inf are the only
+		// failure shapes, and those must not persist either.
+		return pgtype.Numeric{}
+	}
+
 	return n
 }
 

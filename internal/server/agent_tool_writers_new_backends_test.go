@@ -112,7 +112,7 @@ func TestToolWriterNewBackendsFullCRUD(t *testing.T) {
 			create: map[string]any{
 				"slug":     "test-profession-" + suffix,
 				"name":     "Test Profession " + suffix,
-				"category": "healthcare",
+				"category": "medical",
 			},
 			update: map[string]any{
 				"category": "engineering",
