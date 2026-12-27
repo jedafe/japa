@@ -176,6 +176,7 @@ const (
 	// ---- Destination Wiki (§80, ADR-088) ----.
 
 	TypeWikiSeedStubPages   = "wiki:seed_stub_pages"
+	TypeWikiRefreshPage     = "wiki:refresh_page"
 	TypeWikiFieldsPropagate = "wiki:fields_propagate"
 	// TypeWikiSeedAttractions bulk-seeds attraction wiki spaces under a geo
 	// parent from Wikidata (§80 attractions amendment).
@@ -390,6 +391,7 @@ var handlerRegistry = []struct {
 	{TypeContentScanAffiliateLinks, HandleContentScanAffiliateLinks},
 	{TypeRedirectRecordHit, HandleRedirectRecordHit},
 	{TypeWikiSeedStubPages, HandleWikiSeedStubPages},
+	{TypeWikiRefreshPage, HandleWikiRefreshPage},
 	{TypeWikiFieldsPropagate, HandleWikiFieldsPropagate},
 	{TypeWikiSeedAttractions, HandleWikiSeedAttractions},
 	{TypeWikiPopulateFacts, HandleWikiPopulateFacts},

@@ -2012,6 +2012,10 @@ func NewServer(database *db.DB, cfg *config.Config) *chi.Mux {
 	// wiki:seed_stub_pages task (§80, ADR-088). Auto-seeds the 7 default
 	// wiki sub-pages for a Country Space when wiki.enabled is activated.
 	worker.RegisterWikiSeedStubPagesProcessor(wiki.NewWorkerAdapter(wikiService))
+	// Register the wiki refresh processor for the worker's wiki:refresh_page
+	// task (spec 2026-12-23 amendment 2) — batch space refresh composes one
+	// revision per page through the grounded pipeline.
+	worker.RegisterWikiRefreshProcessor(wiki.NewWorkerAdapter(wikiService))
 	// Register the wiki fields propagator for the worker's
 	// wiki:fields_propagate task (§80 Community Field Ops, §30 Sub-spec 5):
 	// busts JCE comparison caches when an approved fields revision changes
@@ -2273,9 +2277,20 @@ func NewServer(database *db.DB, cfg *config.Config) *chi.Mux {
 
 	// Phase 49 — V2 Functional Tools (§90–§97, §99–§101)
 	// Ref: japaconnect-engineering/sections/90-97,99-101
+	// Shared topic researcher (spec 2026-12-23 §5): one search-then-fetch
+	// pipeline for every tool-guide generator — provider search as discovery
+	// only, then SSRF-safe platform fetch of result pages into evidence
+	// passages. Same provider indirection and settings surface as the
+	// composer's search wiring below.
+	topicResearcher := promoter.NewTopicResearcher(func(ctx context.Context, query string, limit int) ([]ai.WebSearchResult, error) {
+		_, results, err := ai.SearchWeb(ctx, &http.Client{Timeout: composeFetchSearchTimeout}, settingsService, query, limit)
+		return results, err
+	})
+
 	visaRoutesStore := visaroutes.NewStore(database)
 	visaRoutesService := visaroutes.NewService(visaRoutesStore, settingsService)
 	visaRoutesService.SetFeatureChecker(featureChecker)
+	visaRoutesService.SetTopicResearcher(topicResearcher)
 	visaRoutesHandlers := visaroutes.NewHandlers(visaRoutesService, settingsService)
 	visaRoutesHandlers.SetLiteralResolver(literalsCatalog) // §14: resolve {...} in visaroutes responses
 
@@ -2299,6 +2314,7 @@ func NewServer(database *db.DB, cfg *config.Config) *chi.Mux {
 	arrivalChecklistStore := arrivalchecklist.NewStore(database)
 	arrivalChecklistService := arrivalchecklist.NewService(arrivalChecklistStore, settingsService)
 	arrivalChecklistService.SetFeatureChecker(featureChecker)
+	arrivalChecklistService.SetTopicResearcher(topicResearcher)
 	arrivalChecklistHandlers := arrivalchecklist.NewHandlers(arrivalChecklistService, settingsService)
 	arrivalChecklistHandlers.SetLiteralResolver(literalsCatalog) // §14: resolve {...} in arrivalchecklist responses
 
@@ -2306,6 +2322,7 @@ func NewServer(database *db.DB, cfg *config.Config) *chi.Mux {
 	credentialCheckerService := credentialchecker.NewService(credentialCheckerStore, settingsService)
 	credentialCheckerService.SetEnqueuer(taskEnqueuer)
 	credentialCheckerService.SetFeatureChecker(featureChecker)
+	credentialCheckerService.SetTopicResearcher(topicResearcher)
 	credentialCheckerHandlers := credentialchecker.NewHandlers(credentialCheckerService, settingsService)
 	credentialCheckerHandlers.SetLiteralResolver(literalsCatalog) // §14: resolve {...} in credentialchecker responses
 
@@ -2321,12 +2338,14 @@ func NewServer(database *db.DB, cfg *config.Config) *chi.Mux {
 	housingGuideStore := housingguide.NewStore(database)
 	housingGuideService := housingguide.NewService(housingGuideStore, settingsService)
 	housingGuideService.SetFeatureChecker(featureChecker)
+	housingGuideService.SetTopicResearcher(topicResearcher)
 	housingGuideService.SetEnqueuer(taskEnqueuer)
 	housingGuideHandlers := housingguide.NewHandlers(housingGuideService, settingsService)
 	housingGuideHandlers.SetLiteralResolver(literalsCatalog) // §14: resolve {...} in housingguide responses
 
 	attestationGuideStore := attestationguide.NewStore(database)
 	attestationGuideService := attestationguide.NewService(attestationGuideStore, settingsService)
+	attestationGuideService.SetTopicResearcher(topicResearcher)
 	attestationGuideService.SetFeatureChecker(featureChecker)
 	attestationGuideHandlers := attestationguide.NewHandlers(attestationGuideService, settingsService)
 	attestationGuideHandlers.SetLiteralResolver(literalsCatalog) // §14: resolve {...} in attestationguide responses
@@ -2345,6 +2364,7 @@ func NewServer(database *db.DB, cfg *config.Config) *chi.Mux {
 	communityLocatorStore := communitylocator.NewStore(database)
 	communityLocatorService := communitylocator.NewService(communityLocatorStore, settingsService)
 	communityLocatorService.SetFeatureChecker(featureChecker)
+	communityLocatorService.SetTopicResearcher(topicResearcher)
 	communityLocatorHandlers := communitylocator.NewHandlers(communityLocatorService, settingsService)
 	communityLocatorHandlers.SetLiteralResolver(literalsCatalog) // §14: resolve {...} in communitylocator responses
 

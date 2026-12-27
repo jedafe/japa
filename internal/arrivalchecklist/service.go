@@ -24,6 +24,7 @@ import (
 
 	"github.com/jedafe/japa/internal/ai"
 	"github.com/jedafe/japa/internal/config"
+	"github.com/jedafe/japa/internal/intelligence/promoter"
 )
 
 // ErrPublishViaUpdate is returned when UpdateGuide is called with
@@ -150,6 +151,11 @@ type Service struct {
 	httpClient *http.Client // nil = http.DefaultClient
 	researcher Researcher   // nil = use s.Research
 	checker    FeatureChecker
+	// topicResearcher is the shared search-then-fetch research pipeline
+	// (spec 2026-12-23 §5). When wired, runWebResearch grounds generation in
+	// fetched page passages instead of ranked search snippets; nil retains
+	// the legacy snippet path for tests and offline environments.
+	topicResearcher *promoter.TopicResearcher
 }
 
 // NewService creates an arrival checklist service.
@@ -167,6 +173,9 @@ func NewService(store *Store, settings *config.Settings) *Service {
 // (content_generation category). Optional: when nil or when the call
 // fails, the draft is still created so a reviewer can fill it manually.
 func (s *Service) SetDispatcher(d AIDispatcher) { s.dispatcher = d }
+
+// SetTopicResearcher injects the shared search-then-fetch research pipeline.
+func (s *Service) SetTopicResearcher(r *promoter.TopicResearcher) { s.topicResearcher = r }
 
 // SetHTTPClient sets the HTTP client used for external web research. When
 // nil, http.DefaultClient is used.
@@ -241,6 +250,10 @@ func (s *Service) Research(ctx context.Context, destSpaceID, citySpaceID pgtype.
 // prompt. It returns the full grounded research section and a deduplicated
 // list of citation URLs.
 func (s *Service) runWebResearch(ctx context.Context, client *http.Client, queries []string) (string, []string, error) {
+	if s.topicResearcher != nil {
+		return s.topicResearcher.ResearchQueries(ctx, queries, "GROUNDED RESEARCH (use the fetched source passages below for factual, time-sensitive sub-fields such as arrival requirements, documents required at immigration, and official links; cite the source URLs when you include factual claims):\n\n")
+	}
+
 	var sections []string
 
 	seenCitations := make(map[string]bool)

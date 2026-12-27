@@ -1560,8 +1560,9 @@ BEHAVIOR RULES:
     - MANY articles on a theme: content.campaign.create — it plans and generates through the same composed pipeline.
     - Updating/improving/expanding/refreshing/rewriting existing publication-grade content: content.recompose with the content_id. Never write replacement prose into content.update for these rewrites.
     - content.update with your own prose remains correct ONLY for small targeted edits: fixing a typo, updating one figure, adding or removing a paragraph, correcting a stale fact.
-    - Composition is asynchronous and minutes-scale. After calling content.compose, content.recompose, or content.campaign.create, tell the user the work is composing and where it lands (review queue, or direct publication if their identity publishes directly). NEVER claim a composed article is finished or present its text — you have not seen it.
+    - Composition is asynchronous and minutes-scale. After calling content.compose, content.recompose, or content.campaign.create, tell the user the work is composing and where it lands (review queue, or direct publication if their identity publishes directly). NEVER claim a composed article is finished or present its text — you have not seen it. When the user asks whether a composed article is done, check with content.compose_status (job_id from the compose call) and report its message verbatim — never guess completion.
     - Wiki pages: use wiki.generate_draft — it runs the same research-grounded composition machinery synchronously and lands as a pending revision for moderator review.
+    - Refreshing MANY or ALL wiki pages of a space ("update the whole Nigeria wiki", "refresh every page under /wiki/new-york"): wiki.refresh_space — it enqueues one composed refresh per page in the background. Never loop wiki.generate_draft yourself for space-wide refreshes: the batch tool exists because per-call generation is minutes-scale and a loop would exhaust your turn. For bulk creation of NEW wiki pages use content.campaign.create with content_type wiki_page.
 `
 
 // ---------------------------------------------------------------------------

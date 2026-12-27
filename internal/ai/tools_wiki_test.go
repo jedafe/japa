@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"strings"
 	"testing"
 
 	"github.com/jackc/pgx/v5/pgtype"
@@ -32,12 +33,13 @@ type stubWikiService struct {
 	spaceID            pgtype.UUID
 	spaceErr           error
 
-	pages       []WikiPageListItem
-	pagesTotal  int64
-	detail      *WikiPageDetail
-	revs        []WikiRevisionInfo
-	revsTotal   int64
-	entitySpecs *WikiEntityFields
+	pages            []WikiPageListItem
+	pagesTotal       int64
+	refreshablePages []WikiRefreshablePage
+	detail           *WikiPageDetail
+	revs             []WikiRevisionInfo
+	revsTotal        int64
+	entitySpecs      *WikiEntityFields
 
 	genResult   *WikiGenerateDraftResult
 	genErr      error
@@ -152,6 +154,14 @@ func (s *stubWikiService) GenerateDraft(ctx context.Context, userID pgtype.UUID,
 		PageSlug:   in.PageSlug,
 		RevisionID: s.revID,
 	}, nil
+}
+
+func (s *stubWikiService) ListRefreshablePages(_ context.Context, _ string) ([]WikiRefreshablePage, error) {
+	if s.spaceErr != nil {
+		return nil, s.spaceErr
+	}
+
+	return s.refreshablePages, nil
 }
 
 func (s *stubWikiService) ListPages(ctx context.Context, filter WikiPageListFilter) ([]WikiPageListItem, int64, error) {
@@ -1021,5 +1031,194 @@ func TestWikiGenerateDraftHandler_WikiUnwired(t *testing.T) {
 
 	if got := resultErrorCode(t, res); got != "wiki_unavailable" {
 		t.Fatalf("want wiki_unavailable, got %q", got)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// wiki.refresh_space tests (spec 2026-12-23 amendment 2)
+// ---------------------------------------------------------------------------
+
+const (
+	testSpaceNigeria = "nigeria"
+	testCatCities    = "cities"
+	testPageLagos    = "lagos"
+)
+
+type stubBatchEnqueuer struct {
+	types    []string
+	payloads [][]byte
+	err      error
+}
+
+func (s *stubBatchEnqueuer) Enqueue(taskType string, payload []byte, _ ...any) error {
+	if s.err != nil {
+		return s.err
+	}
+
+	s.types = append(s.types, taskType)
+	s.payloads = append(s.payloads, payload)
+
+	return nil
+}
+
+func refreshSpaceArgs(t *testing.T, a wikiRefreshSpaceArgs) json.RawMessage {
+	t.Helper()
+
+	raw, err := json.Marshal(a)
+	if err != nil {
+		t.Fatalf("marshal args: %v", err)
+	}
+
+	return raw
+}
+
+func TestWikiRefreshSpaceEnqueuesPerPage(t *testing.T) {
+	t.Parallel()
+
+	stub := &stubWikiService{
+		refreshablePages: []WikiRefreshablePage{
+			{Slug: testPageLagos, Category: testCatCities},
+			{Slug: "abuja", Category: testCatCities},
+			{Slug: "visa-types", Category: "visa"},
+		},
+	}
+	enq := &stubBatchEnqueuer{}
+	handler := WikiRefreshSpaceHandler(&ToolDeps{Wiki: stub, TaskEnqueuer: enq})
+
+	res, err := handler(t.Context(), refreshSpaceArgs(t, wikiRefreshSpaceArgs{
+		SpaceSlug: testSpaceNigeria,
+		Direction: "refresh all cost figures to current prices",
+	}), pgtype.UUID{Bytes: [16]byte{1}, Valid: true})
+	if err != nil {
+		t.Fatalf("handler error: %v", err)
+	}
+
+	if res.Status == ToolCallStatusError {
+		t.Fatalf("unexpected tool error: %s", res.Content)
+	}
+
+	if len(enq.types) != 3 {
+		t.Fatalf("expected 3 enqueues, got %d", len(enq.types))
+	}
+
+	if enq.types[0] != "wiki:refresh_page" {
+		t.Fatalf("wrong task type: %s", enq.types[0])
+	}
+
+	var payload map[string]string
+	if err := json.Unmarshal(enq.payloads[0], &payload); err != nil {
+		t.Fatalf("payload unmarshal: %v", err)
+	}
+
+	if payload["space_slug"] != testSpaceNigeria || payload["page_slug"] != testPageLagos {
+		t.Fatalf("wrong payload targeting: %v", payload)
+	}
+
+	if payload["direction"] != "refresh all cost figures to current prices" {
+		t.Fatalf("direction not propagated: %v", payload)
+	}
+
+	if payload["actor_user_id"] == "" {
+		t.Fatal("actor_user_id missing from payload")
+	}
+}
+
+func TestWikiRefreshSpaceSkipsLockedAndFiltersCategory(t *testing.T) {
+	t.Parallel()
+
+	stub := &stubWikiService{
+		refreshablePages: []WikiRefreshablePage{
+			{Slug: testPageLagos, Category: testCatCities},
+			{Slug: "locked-page", Category: testCatCities, IsLocked: true},
+			{Slug: "visa-types", Category: "visa"},
+		},
+	}
+	enq := &stubBatchEnqueuer{}
+	handler := WikiRefreshSpaceHandler(&ToolDeps{Wiki: stub, TaskEnqueuer: enq})
+
+	res, err := handler(t.Context(), refreshSpaceArgs(t, wikiRefreshSpaceArgs{
+		SpaceSlug: testSpaceNigeria,
+		Category:  testCatCities,
+	}), pgtype.UUID{Bytes: [16]byte{1}, Valid: true})
+	if err != nil {
+		t.Fatalf("handler error: %v", err)
+	}
+
+	if res.Status == ToolCallStatusError {
+		t.Fatalf("unexpected tool error: %s", res.Content)
+	}
+
+	// Category filter drops visa-types; locked page skipped — only lagos enqueued.
+	if len(enq.types) != 1 {
+		t.Fatalf("expected 1 enqueue, got %d", len(enq.types))
+	}
+}
+
+func TestWikiRefreshSpaceHonorsLimitAndReportsTruncation(t *testing.T) {
+	t.Parallel()
+
+	pages := make([]WikiRefreshablePage, 0, 5)
+	for _, slug := range []string{"a", "b", "c", "d", "e"} {
+		pages = append(pages, WikiRefreshablePage{Slug: slug, Category: testCatCities})
+	}
+
+	stub := &stubWikiService{refreshablePages: pages}
+	enq := &stubBatchEnqueuer{}
+	handler := WikiRefreshSpaceHandler(&ToolDeps{Wiki: stub, TaskEnqueuer: enq})
+
+	res, err := handler(t.Context(), refreshSpaceArgs(t, wikiRefreshSpaceArgs{
+		SpaceSlug: testSpaceNigeria,
+		Limit:     2,
+	}), pgtype.UUID{Bytes: [16]byte{1}, Valid: true})
+	if err != nil {
+		t.Fatalf("handler error: %v", err)
+	}
+
+	if len(enq.types) != 2 {
+		t.Fatalf("expected 2 enqueues at limit, got %d", len(enq.types))
+	}
+
+	if !strings.Contains(res.Content, `"truncated":true`) {
+		t.Fatalf("truncation must be reported in the result: %s", res.Content)
+	}
+}
+
+func TestWikiRefreshSpaceSpaceNotFound(t *testing.T) {
+	t.Parallel()
+
+	stub := &stubWikiService{spaceErr: ErrWikiGenerationSpaceMissing}
+	enq := &stubBatchEnqueuer{}
+	handler := WikiRefreshSpaceHandler(&ToolDeps{Wiki: stub, TaskEnqueuer: enq})
+
+	res, err := handler(t.Context(), refreshSpaceArgs(t, wikiRefreshSpaceArgs{SpaceSlug: "nowhere"}), pgtype.UUID{Bytes: [16]byte{1}, Valid: true})
+	if err != nil {
+		t.Fatalf("handler error: %v", err)
+	}
+
+	if res.Status != ToolCallStatusError {
+		t.Fatal("unknown space must error")
+	}
+
+	if len(enq.types) != 0 {
+		t.Fatal("no tasks may enqueue for a missing space")
+	}
+}
+
+func TestWikiRefreshSpaceNeverClaimsCompletion(t *testing.T) {
+	t.Parallel()
+
+	stub := &stubWikiService{
+		refreshablePages: []WikiRefreshablePage{{Slug: testPageLagos, Category: testCatCities}},
+	}
+	enq := &stubBatchEnqueuer{}
+	handler := WikiRefreshSpaceHandler(&ToolDeps{Wiki: stub, TaskEnqueuer: enq})
+
+	res, err := handler(t.Context(), refreshSpaceArgs(t, wikiRefreshSpaceArgs{SpaceSlug: testSpaceNigeria}), pgtype.UUID{Bytes: [16]byte{1}, Valid: true})
+	if err != nil {
+		t.Fatalf("handler error: %v", err)
+	}
+
+	if !strings.Contains(res.Content, "Do not report the refresh as complete") {
+		t.Fatalf("honest async posture missing from the result: %s", res.Content)
 	}
 }

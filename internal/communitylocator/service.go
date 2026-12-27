@@ -25,6 +25,7 @@ import (
 	"github.com/jedafe/japa/internal/ai"
 	"github.com/jedafe/japa/internal/config"
 	"github.com/jedafe/japa/internal/httpx"
+	"github.com/jedafe/japa/internal/intelligence/promoter"
 )
 
 // OrgDTO is the API response shape for a single community organisation.
@@ -112,6 +113,11 @@ type Service struct {
 	settings   *config.Settings
 	dispatcher AIDispatcher
 	checker    FeatureChecker
+	// topicResearcher is the shared search-then-fetch research pipeline
+	// (spec 2026-12-23 §5) — grounding for real organisation details so
+	// generated contact/meeting information is sourced rather than invented;
+	// nil retains the legacy memory-only behavior.
+	topicResearcher *promoter.TopicResearcher
 }
 
 // NewService creates a community locator service.
@@ -126,6 +132,9 @@ func NewService(store *Store, settings *config.Settings) *Service {
 // (ADR-088). Optional: when nil, Generate falls back to placeholder
 // content so a reviewer can fill it manually (graceful degradation).
 func (s *Service) SetDispatcher(d AIDispatcher) { s.dispatcher = d }
+
+// SetTopicResearcher injects the shared search-then-fetch research pipeline.
+func (s *Service) SetTopicResearcher(r *promoter.TopicResearcher) { s.topicResearcher = r }
 
 // FeatureChecker resolves feature flag state from the feature_flags table —
 // the single source of truth for reachability (Ref: internal/features/features.go).
@@ -423,6 +432,23 @@ func (s *Service) Generate(ctx context.Context, generatedBy pgtype.UUID, input G
 			"Generate a diaspora community organisation entry for destination_space_id=%s, org_type=%s, origin_community=%s, name=%s. Include description, meeting frequency, contact info, and website URL.",
 			input.DestinationSpaceID, input.OrgType, input.OriginCommunity, input.Name,
 		)
+	}
+
+	// Ground the enrichment in fetched research before hashing — a real
+	// organisation's contact details, meeting cadence, and web presence are
+	// exactly what training memory invents. Degradation is graceful.
+	if s.topicResearcher != nil && strings.TrimSpace(input.Name) != "" {
+		queries := []string{
+			fmt.Sprintf("%s %s %s community organisation", input.Name, input.OriginCommunity, input.OrgType),
+			fmt.Sprintf("%s diaspora association %s contact meetings", input.OriginCommunity, input.Name),
+		}
+
+		researchText, _, researchErr := s.topicResearcher.ResearchQueries(ctx, queries, "GROUNDED RESEARCH (use the fetched source passages below for real organisation details — website, contact information, meeting frequency; prefer these facts over general knowledge and never invent contact details the sources do not support):\n\n")
+		if researchErr != nil {
+			slog.Warn("communitylocator: research failed, continuing with unresearched prompt", "error", researchErr)
+		} else if researchText != "" {
+			prompt = prompt + "\n\n" + researchText
+		}
 	}
 
 	// ai_prompt_hash = SHA256(prompt) for audit traceability (ADR-088).

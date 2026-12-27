@@ -8141,6 +8141,44 @@ func HandleAffiliateExpireCheck(ctx context.Context, _ *asynq.Task) error {
 	return nil
 }
 
+// HandleWikiRefreshPage composes one wiki page revision through the grounded
+// pipeline (spec 2026-12-23 amendment 2). Enqueued in batches by the
+// wiki.refresh_space agent tool — one task per page so per-page failures
+// retry independently and never block the batch.
+func HandleWikiRefreshPage(ctx context.Context, t *asynq.Task) error {
+	slog.Info("task:wiki:refresh_page")
+
+	if wikiRefreshProcessor == nil {
+		slog.Warn("task:wiki:refresh_page: no wiki refresh processor registered, skipping")
+		return nil
+	}
+
+	var payload struct {
+		SpaceSlug   string `json:"space_slug"`
+		PageSlug    string `json:"page_slug"`
+		Direction   string `json:"direction"`
+		ActorUserID string `json:"actor_user_id"`
+	}
+
+	if err := parsePayload(t, &payload); err != nil {
+		slog.Error("task:wiki:refresh_page: invalid payload", "error", err)
+		return errors.Join(fmt.Errorf("wiki:refresh_page: %w", err), asynq.SkipRetry)
+	}
+
+	if payload.SpaceSlug == "" || payload.PageSlug == "" {
+		return fmt.Errorf("wiki:refresh_page: space_slug and page_slug are required: %w", asynq.SkipRetry)
+	}
+
+	if err := wikiRefreshProcessor.RefreshPage(ctx, payload.SpaceSlug, payload.PageSlug, payload.Direction, payload.ActorUserID); err != nil {
+		slog.Error("task:wiki:refresh_page: failed", "space", payload.SpaceSlug, "page", payload.PageSlug, "error", err)
+		return err
+	}
+
+	slog.Info("task:wiki:refresh_page: completed", "space", payload.SpaceSlug, "page", payload.PageSlug)
+
+	return nil
+}
+
 // HandleWikiSeedStubPages auto-seeds the 7 default wiki sub-pages for a
 // Country Space when wiki.enabled is activated (§80, ADR-088).
 // The task is idempotent: if the stub pages already exist (matched by

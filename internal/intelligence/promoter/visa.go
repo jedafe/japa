@@ -15,7 +15,7 @@ import (
 	"github.com/jedafe/japa/internal/db/gen"
 	"github.com/jedafe/japa/internal/intelligence/extractor"
 	"github.com/jedafe/japa/internal/intelligence/reviewerctx"
-	"github.com/jedafe/japa/internal/visaroutes"
+	"github.com/jedafe/japa/internal/visaroutes/govurl"
 )
 
 // VisaStore is the persistence surface the VisaPromoter needs.
@@ -232,11 +232,11 @@ func buildVisaCreateParams(ctx context.Context, record gen.IntelRecord, source g
 	// Sanitize through the shared visa-routes validator — extraction output
 	// is untrusted and the weekly check_links sweep HEAD-fetches whatever
 	// lands in this column.
-	if _, ok := visaroutes.SanitizeGovSourceURL(govSourceURL); !ok {
+	if _, ok := govurl.Sanitize(govSourceURL); !ok {
 		govSourceURL = ""
 	}
 	if govSourceURL == "" {
-		if v, ok := visaroutes.SanitizeGovSourceURL(source.SourceUrl); ok {
+		if v, ok := govurl.Sanitize(source.SourceUrl); ok {
 			govSourceURL = v // satisfy NOT NULL via the crawled source URL
 		}
 	}
@@ -336,7 +336,8 @@ func buildVisaUpdateParams(ctx context.Context, existing gen.VisaRoute, ext extr
 	// gov_source_url — same sanitize as the create path: an unsafe
 	// extracted value never overwrites a previously-valid one.
 	applyStrField(overrides, ext, "gov_source_url", &params.GovSourceUrl, existing.GovSourceUrl, &changed)
-	if _, ok := visaroutes.SanitizeGovSourceURL(params.GovSourceUrl); !ok {
+
+	if _, ok := govurl.Sanitize(params.GovSourceUrl); !ok {
 		params.GovSourceUrl = existing.GovSourceUrl
 		changed = slices.DeleteFunc(changed, func(c string) bool { return c == "gov_source_url" })
 	}

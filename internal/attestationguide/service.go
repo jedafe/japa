@@ -27,6 +27,7 @@ import (
 	"github.com/jedafe/japa/internal/config"
 	"github.com/jedafe/japa/internal/customfields"
 	"github.com/jedafe/japa/internal/db"
+	"github.com/jedafe/japa/internal/intelligence/promoter"
 	"github.com/jedafe/japa/internal/repeater"
 )
 
@@ -240,6 +241,9 @@ type Service struct {
 	httpClient *http.Client // nil = http.DefaultClient
 	researcher Researcher   // nil = use s.Research
 	checker    FeatureChecker
+	// topicResearcher is the shared search-then-fetch research pipeline
+	// (spec 2026-12-23 §5); nil retains the legacy snippet path.
+	topicResearcher *promoter.TopicResearcher
 }
 
 // NewService creates an attestation guide service.
@@ -256,6 +260,9 @@ func NewService(store *Store, settings *config.Settings) *Service {
 // SetDispatcher injects the AI Gateway dispatcher for draft generation
 // (called at server wiring time).
 func (s *Service) SetDispatcher(d AIDispatcher) { s.dispatcher = d }
+
+// SetTopicResearcher injects the shared search-then-fetch research pipeline.
+func (s *Service) SetTopicResearcher(r *promoter.TopicResearcher) { s.topicResearcher = r }
 
 // SetHTTPClient sets the HTTP client used for external web research. When
 // nil, http.DefaultClient is used.
@@ -336,6 +343,10 @@ func (s *Service) Research(ctx context.Context, destSpaceID, issuingSpaceID pgty
 // prompt. It returns the full grounded research section and a deduplicated
 // list of citation URLs.
 func (s *Service) runWebResearch(ctx context.Context, client *http.Client, queries []string) (string, []string, error) {
+	if s.topicResearcher != nil {
+		return s.topicResearcher.ResearchQueries(ctx, queries, "GROUNDED RESEARCH (use the fetched source passages below for current, factual sub-fields such as attestation steps, agencies, fees, and official links; cite the source URLs when you include factual claims):\n\n")
+	}
+
 	var sections []string
 
 	seenCitations := make(map[string]bool)

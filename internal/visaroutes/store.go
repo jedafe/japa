@@ -82,6 +82,26 @@ func NewStore(database *db.DB) *Store {
 	return &Store{pool: database}
 }
 
+// GetSpaceName resolves a space UUID to its display name for research query
+// construction. Missing rows return an empty string — the caller falls back
+// to the raw ID rather than failing generation over a cosmetic lookup.
+func (s *Store) GetSpaceName(ctx context.Context, spaceID pgtype.UUID) (string, error) {
+	if !spaceID.Valid {
+		return "", nil
+	}
+
+	name, err := gen.New(s.pool.Reader).ArrivalSpaceName(ctx, spaceID)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return "", nil
+		}
+
+		return "", err
+	}
+
+	return name, nil
+}
+
 // ListFieldValuesByRouteIDs returns community field values keyed by route ID
 // (entity_type='visa_route') in one batched custom_field_values read — the
 // canonical source for the §80 Tool Surface Hydration merge.

@@ -109,6 +109,11 @@ const agentWriteScope = "agent.write"
 var apiKeyToolGates = map[string]toolGate{
 	"content.read":       {scope: "api.read.content"},
 	"content.search":     {scope: "api.read.content"},
+	// content.compose_status closes the async composition loop for
+	// lane-scoped editorial keys (ADR-144): without it a key that may
+	// content.compose cannot check whether the job finished. Read-only;
+	// per-user ownership scoping lives in the handler itself.
+	"content.compose_status": {scope: "api.read.content"},
 	"spaces.find":        {scope: "api.read.spaces"},
 	"spaces.read":        {scope: "api.read.spaces"},
 	"spaces.list":        {scope: "api.read.spaces"},
@@ -291,6 +296,7 @@ var apiKeyWriteScopes = map[string]string{
 
 	// agent.write.wiki — destination wiki surface.
 	"wiki.generate_draft":       "agent.write.wiki",
+	"wiki.refresh_space":        "agent.write.wiki",
 	"wiki_page.create":          "agent.write.wiki",
 	"wiki_page.delete":          "agent.write.wiki",
 	"wiki_page.review_revision": "agent.write.wiki",

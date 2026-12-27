@@ -23,6 +23,11 @@ const (
 
 const badUUIDLiteral = "not-a-uuid"
 
+const (
+	testJobIDLiteral = "00000000-0000-0000-0000-0000000000ff"
+	argJobID         = "job_id"
+)
+
 // stubStudioCompose records the create input and returns a fixed job result.
 type stubStudioCompose struct {
 	gotInput   *StudioComposeJobInput
@@ -42,6 +47,10 @@ func (s *stubStudioCompose) CreateJob(_ context.Context, createdBy pgtype.UUID, 
 
 func (s *stubStudioCompose) DefaultPersonaID(_ context.Context) (pgtype.UUID, error) {
 	return s.defaultID, nil
+}
+
+func (s *stubStudioCompose) GetJob(_ context.Context, _ pgtype.UUID) (StudioComposeJobStatus, error) {
+	return StudioComposeJobStatus{}, nil
 }
 
 type stubComposeEnqueuer struct {
@@ -279,5 +288,129 @@ func TestContentRecomposeEnqueuesCorrectly(t *testing.T) {
 	// The honest async contract applies here too.
 	if !strings.Contains(res.Content, "composing") {
 		t.Fatalf("result missing honest async posture: %q", res.Content)
+	}
+}
+
+// --- content.compose_status ---
+
+type stubComposeStatusReader struct {
+	stubStudioCompose
+	job    StudioComposeJobStatus
+	jobErr error
+}
+
+func (s *stubComposeStatusReader) GetJob(_ context.Context, _ pgtype.UUID) (StudioComposeJobStatus, error) {
+	return s.job, s.jobErr
+}
+
+type stubPermissionChecker struct {
+	allowed bool
+}
+
+func (s stubPermissionChecker) HasPermission(_ context.Context, _ pgtype.UUID, _ string) bool {
+	return s.allowed
+}
+
+func TestComposeStatusRequiresJobID(t *testing.T) {
+	t.Parallel()
+
+	handler := ContentComposeStatusHandler(&ToolDeps{StudioCompose: &stubComposeStatusReader{}})
+
+	res, err := handler(context.Background(), runToolArgs(t, map[string]any{}), validUUID(t, "00000000-0000-0000-0000-0000000000a1"))
+	if err != nil {
+		t.Fatalf("handler error: %v", err)
+	}
+
+	if !strings.Contains(res.Content, "job_id is required") {
+		t.Fatalf("expected missing job error, got %q", res.Content)
+	}
+}
+
+func TestComposeStatusOwnershipEnforced(t *testing.T) {
+	t.Parallel()
+
+	creator := validUUID(t, "00000000-0000-0000-0000-0000000000ee")
+	stranger := validUUID(t, "00000000-0000-0000-0000-0000000000a1")
+
+	stub := &stubComposeStatusReader{job: StudioComposeJobStatus{
+		JobID:     testJobIDLiteral,
+		Status:    studioJobGenerating,
+		CreatedBy: creator,
+	}}
+	handler := ContentComposeStatusHandler(&ToolDeps{StudioCompose: stub})
+
+	// Stranger without studio.view is refused.
+	res, err := handler(context.Background(), runToolArgs(t, map[string]any{
+		argJobID: testJobIDLiteral,
+	}), stranger)
+	if err != nil {
+		t.Fatalf("handler error: %v", err)
+	}
+
+	if !strings.Contains(res.Content, "you can only read composition jobs you created") {
+		t.Fatalf("expected ownership refusal, got %q", res.Content)
+	}
+
+	// The creator reads their own job.
+	res, err = handler(context.Background(), runToolArgs(t, map[string]any{
+		argJobID: testJobIDLiteral,
+	}), creator)
+	if err != nil {
+		t.Fatalf("handler error: %v", err)
+	}
+
+	if !strings.Contains(res.Content, "Still composing") {
+		t.Fatalf("creator should read status, got %q", res.Content)
+	}
+}
+
+func TestComposeStatusStudioViewOverride(t *testing.T) {
+	t.Parallel()
+
+	creator := validUUID(t, "00000000-0000-0000-0000-0000000000ee")
+	operator := validUUID(t, "00000000-0000-0000-0000-0000000000a2")
+
+	stub := &stubComposeStatusReader{job: StudioComposeJobStatus{
+		JobID:          testJobIDLiteral,
+		Status:         studioJobInReview,
+		CreatedBy:      creator,
+		DraftContentID: "00000000-0000-0000-0000-0000000000dd",
+	}}
+	deps := &ToolDeps{StudioCompose: stub, Permission: stubPermissionChecker{allowed: true}}
+	handler := ContentComposeStatusHandler(deps)
+
+	res, err := handler(context.Background(), runToolArgs(t, map[string]any{
+		argJobID: testJobIDLiteral,
+	}), operator)
+	if err != nil {
+		t.Fatalf("handler error: %v", err)
+	}
+
+	if !strings.Contains(res.Content, studioJobInReview) || !strings.Contains(res.Content, "review queue") {
+		t.Fatalf("operator with studio.view should read full status, got %q", res.Content)
+	}
+}
+
+func TestComposeStatusFailedJobCarriesGuidance(t *testing.T) {
+	t.Parallel()
+
+	creator := validUUID(t, "00000000-0000-0000-0000-0000000000a1")
+	stub := &stubComposeStatusReader{job: StudioComposeJobStatus{
+		JobID:        testJobIDLiteral,
+		Status:       studioJobFailed,
+		CreatedBy:    creator,
+		ErrorMessage: "compose: provider timeout",
+	}}
+	handler := ContentComposeStatusHandler(&ToolDeps{StudioCompose: stub})
+
+	res, err := handler(context.Background(), runToolArgs(t, map[string]any{
+		argJobID: testJobIDLiteral,
+	}), creator)
+	if err != nil {
+		t.Fatalf("handler error: %v", err)
+	}
+
+	if !strings.Contains(res.Content, "provider timeout") || !strings.Contains(res.Content, "never") && !strings.Contains(res.Content, "report the failure") {
+		t.Fatalf("failed job should carry error + honest guidance, got %q", res.Content)
 	}
 }

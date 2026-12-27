@@ -17,8 +17,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 
 	"github.com/jackc/pgx/v5/pgtype"
+
+	"github.com/jedafe/japa/internal/worker"
 )
 
 // ---------------------------------------------------------------------------
@@ -625,6 +628,131 @@ func WikiGenerateDraftHandler(deps *ToolDeps) ToolHandler {
 			"status":       "pending_review",
 		}), nil
 	}
+}
+
+// ---------------------------------------------------------------------------
+// wiki.refresh_space — batch-refresh the existing wiki pages of one space
+// through grounded composition (spec 2026-12-23 amendment 2). One
+// wiki:refresh_page task per page: asynchronous, minutes-scale per page,
+// each landing as a pending revision under the standard wiki review gate.
+// Bulk *creation* is the campaign path — this tool never creates pages.
+// ---------------------------------------------------------------------------
+
+type wikiRefreshSpaceArgs struct {
+	SpaceSlug string `json:"space_slug"`
+	Category  string `json:"category"`
+	Direction string `json:"direction"`
+	Limit     int    `json:"limit"`
+}
+
+// wikiRefreshSpaceDefaultLimit bounds an unbounded fan-out; the hard cap
+// keeps a single call honest about truncation rather than silently
+// dropping pages.
+const (
+	wikiRefreshSpaceDefaultLimit = 100
+	wikiRefreshSpaceMaxLimit     = 200
+)
+
+// WikiRefreshSpaceHandler returns a ToolHandler for wiki.refresh_space.
+func WikiRefreshSpaceHandler(deps *ToolDeps) ToolHandler {
+	return func(ctx context.Context, args json.RawMessage, userID pgtype.UUID) (*ToolResult, error) {
+		if deps == nil || deps.Wiki == nil {
+			return errorToolResultWriteFree("wiki_unavailable", "wiki service is not configured"), nil
+		}
+
+		if deps.TaskEnqueuer == nil {
+			return errorToolResult("refresh_unavailable", "background task enqueuer is not configured"), nil
+		}
+
+		var a wikiRefreshSpaceArgs
+		if err := json.Unmarshal(args, &a); err != nil {
+			return errorToolResultWriteFree("invalid_arguments", fmt.Sprintf("invalid arguments: %v", err)), nil
+		}
+
+		if a.SpaceSlug == "" {
+			return errorToolResultWriteFree("missing_space", "space_slug is required"), nil
+		}
+
+		pages, err := deps.Wiki.ListRefreshablePages(ctx, a.SpaceSlug)
+		if err != nil {
+			if errors.Is(err, ErrWikiGenerationSpaceMissing) {
+				return errorToolResultWriteFree("space_not_found", "destination space not found"), nil
+			}
+
+			return errorToolResult("wiki_refresh_failed", err.Error()), nil
+		}
+
+		enqueued, eligible, skippedLocked, limit, batchErr := enqueueWikiRefreshBatch(deps, a, pages, userID)
+		if batchErr != nil {
+			return errorToolResult("wiki_refresh_failed", batchErr.Error()), nil
+		}
+
+		return successToolResult(map[string]any{
+			"space_slug":            a.SpaceSlug,
+			"enqueued":              enqueued,
+			"eligible":              eligible,
+			"skipped_locked":        skippedLocked,
+			"truncated":             eligible > enqueued,
+			"limit":                 limit,
+			"status":                "enqueued",
+			"note":                  "Refresh tasks are composing in the background — minutes-scale per page. Each lands as a pending revision under the wiki review gate; none is live yet. Do not report the refresh as complete.",
+			"creation_is_elsewhere": "This tool refreshes existing pages only. Bulk creation of new wiki pages routes through content.campaign.create with content_type wiki_page.",
+		}), nil
+	}
+}
+
+// enqueueWikiRefreshBatch fans one wiki:refresh_page task out per eligible
+// page, honoring the category filter, the locked-page skip, and the batch
+// limit. Per-page enqueue failures degrade to a warn-and-continue: the batch
+// is best-effort fan-out, and the truncated/eligible counts in the result
+// keep the caller honest about coverage.
+func enqueueWikiRefreshBatch(deps *ToolDeps, a wikiRefreshSpaceArgs, pages []WikiRefreshablePage, userID pgtype.UUID) (enqueued, eligible, skippedLocked, limit int, err error) {
+	limit = a.Limit
+	if limit <= 0 {
+		limit = wikiRefreshSpaceDefaultLimit
+	}
+
+	if limit > wikiRefreshSpaceMaxLimit {
+		limit = wikiRefreshSpaceMaxLimit
+	}
+
+	for _, page := range pages {
+		if a.Category != "" && page.Category != a.Category {
+			continue
+		}
+
+		if page.IsLocked {
+			skippedLocked++
+
+			continue
+		}
+
+		eligible++
+
+		if enqueued >= limit {
+			continue
+		}
+
+		payload, marshalErr := json.Marshal(map[string]string{
+			"space_slug":    a.SpaceSlug,
+			"page_slug":     page.Slug,
+			"direction":     a.Direction,
+			"actor_user_id": userID.String(),
+		})
+		if marshalErr != nil {
+			return 0, 0, 0, 0, marshalErr
+		}
+
+		if enqErr := deps.TaskEnqueuer.Enqueue(worker.TypeWikiRefreshPage, payload); enqErr != nil {
+			slog.Warn("wiki.refresh_space: enqueue failed", "space", a.SpaceSlug, "page", page.Slug, "error", enqErr)
+
+			continue
+		}
+
+		enqueued++
+	}
+
+	return enqueued, eligible, skippedLocked, limit, nil
 }
 
 // rawContent converts a payload `content` value to json.RawMessage. The

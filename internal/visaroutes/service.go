@@ -14,8 +14,6 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"net"
-	"net/url"
 	"strings"
 	"time"
 
@@ -26,9 +24,10 @@ import (
 	"github.com/jedafe/japa/internal/config"
 	"github.com/jedafe/japa/internal/content"
 	"github.com/jedafe/japa/internal/db/gen"
+	"github.com/jedafe/japa/internal/intelligence/promoter"
 	"github.com/jedafe/japa/internal/slugredirect"
-	"github.com/jedafe/japa/internal/ssrfguard"
 	"github.com/jedafe/japa/internal/timeparse"
+	"github.com/jedafe/japa/internal/visaroutes/govurl"
 )
 
 // RouteDTO is the API response shape for a single visa route.
@@ -189,6 +188,12 @@ type Service struct {
 	settings   *config.Settings
 	dispatcher AIDispatcher
 	checker    FeatureChecker
+	// topicResearcher is the shared search-then-fetch research pipeline
+	// (spec 2026-12-23 §5). Visa route generation is high-stakes factual
+	// content — fees, eligibility, PR pathways — and must not write from
+	// training memory when research is available; nil retains the legacy
+	// memory-only behavior for tests and offline environments.
+	topicResearcher *promoter.TopicResearcher
 }
 
 // NewService creates a visa routes service.
@@ -198,6 +203,9 @@ func NewService(store *Store, settings *config.Settings) *Service {
 
 // SetDispatcher injects the AI Gateway dispatcher for draft generation.
 func (s *Service) SetDispatcher(d AIDispatcher) { s.dispatcher = d }
+
+// SetTopicResearcher injects the shared search-then-fetch research pipeline.
+func (s *Service) SetTopicResearcher(r *promoter.TopicResearcher) { s.topicResearcher = r }
 
 // FeatureChecker resolves feature flag state from the feature_flags table —
 // the single source of truth for reachability (Ref: internal/features/features.go).
@@ -474,33 +482,14 @@ var ErrInvalidGuide = errors.New("guide_id must reference a visa guide")
 // hostname-resolution checks happen at fetch time in the worker's
 // SSRF-safe client (dial-time private-IP block).
 func sanitizeVisaGovURL(raw string) (string, bool) {
-	v := strings.TrimSpace(raw)
-	if v == "" {
-		return "", false
-	}
-
-	lower := strings.ToLower(v)
-	if !strings.HasPrefix(lower, "http://") && !strings.HasPrefix(lower, "https://") {
-		return "", false
-	}
-
-	u, err := url.Parse(v)
-	if err != nil || u.Hostname() == "" {
-		return "", false
-	}
-
-	if ip := net.ParseIP(u.Hostname()); ip != nil && ssrfguard.IsPrivateIP(ip) {
-		return "", false
-	}
-
-	return v, true
+	return govurl.Sanitize(raw)
 }
 
-// SanitizeGovSourceURL exposes sanitizeVisaGovURL for the non-admin write
-// paths (intel promoter, wiki entity create) so every gov_source_url
+// SanitizeGovSourceURL exposes the shared govurl validation for the
+// non-admin write paths (wiki entity create) so every gov_source_url
 // stored in the table meets the same validation the admin API enforces.
 func SanitizeGovSourceURL(raw string) (string, bool) {
-	return sanitizeVisaGovURL(raw)
+	return govurl.Sanitize(raw)
 }
 
 // resolveGuideID validates an admin-supplied guide_id against the §70
@@ -953,6 +942,30 @@ func (s *Service) GenerateDraft(ctx context.Context, input GenerateRouteRequest)
 			"Generate a visa route guide for destination_space_id=%s, visa_category=%s. Include eligibility summary, requirements, typical fees, path to permanent residency, renewal terms, restrictions, and government source URL.",
 			input.DestinationSpaceID, visaCategory,
 		)
+	}
+
+	// Ground the generation in fetched research before hashing the prompt —
+	// the hash must cover the exact payload the model sees, research
+	// included. Degradation is graceful: research failure logs and continues
+	// with the unresearched prompt rather than failing generation.
+	if s.topicResearcher != nil {
+		destName, _ := s.store.GetSpaceName(ctx, destSpaceID)
+		if destName == "" {
+			destName = input.DestinationSpaceID
+		}
+
+		visa := strings.ReplaceAll(visaCategory, "_", " ")
+		queries := []string{
+			fmt.Sprintf("%s %s visa requirements fees application 2026", destName, visa),
+			fmt.Sprintf("%s %s visa pathway to permanent residency official", destName, visa),
+		}
+
+		researchText, _, researchErr := s.topicResearcher.ResearchQueries(ctx, queries, "GROUNDED RESEARCH (use the fetched source passages below for current fees, eligibility requirements, and pathway rules; cite the source URLs when you include factual claims):\n\n")
+		if researchErr != nil {
+			slog.Warn("visaroutes: research failed, continuing with unresearched prompt", "error", researchErr)
+		} else if researchText != "" {
+			prompt = prompt + "\n\n" + researchText
+		}
 	}
 
 	// ai_prompt_hash = SHA256(prompt) for audit traceability.

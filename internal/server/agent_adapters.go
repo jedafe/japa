@@ -3627,6 +3627,39 @@ func (a *agentStudioComposeAdapter) DefaultPersonaID(ctx context.Context) (pgtyp
 	return a.svc.DefaultPersonaID(ctx)
 }
 
+func (a *agentStudioComposeAdapter) GetJob(ctx context.Context, id pgtype.UUID) (ai.StudioComposeJobStatus, error) {
+	job, err := a.svc.GetJob(ctx, id)
+	if err != nil {
+		return ai.StudioComposeJobStatus{}, err
+	}
+
+	out := ai.StudioComposeJobStatus{
+		JobID:       job.ID.String(),
+		Status:      job.Status,
+		ContentType: job.ContentType,
+		TopicPrompt: job.TopicPrompt,
+		CreatedBy:   job.CreatedBy,
+	}
+
+	if job.DraftContentID.Valid {
+		out.DraftContentID = job.DraftContentID.String()
+	}
+
+	if job.ReviewID.Valid {
+		out.ReviewID = job.ReviewID.String()
+	}
+
+	if job.ErrorMessage != nil {
+		out.ErrorMessage = *job.ErrorMessage
+	}
+
+	if job.PublishedAt.Valid {
+		out.PublishedAt = job.PublishedAt.Time.Format("2006-01-02T15:04:05Z07:00")
+	}
+
+	return out, nil
+}
+
 type agentCampaignAdapter struct {
 	svc *campaign.Service
 }
@@ -4714,6 +4747,27 @@ func (a *agentWikiAdapter) GenerateDraft(ctx context.Context, userID pgtype.UUID
 		RevisionID:  resp.RevisionID,
 		PageCreated: resp.PageCreated,
 	}, nil
+}
+
+// ListRefreshablePages enumerates active wiki pages for the batch refresh
+// tool. Space resolution errors translate to the ai-package sentinel so the
+// handler returns a clean tool error.
+func (a *agentWikiAdapter) ListRefreshablePages(ctx context.Context, spaceSlug string) ([]ai.WikiRefreshablePage, error) {
+	pages, err := a.svc.ListRefreshablePages(ctx, spaceSlug)
+	if err != nil {
+		if errors.Is(err, wiki.ErrSpaceNotFound) {
+			return nil, ai.ErrWikiGenerationSpaceMissing
+		}
+
+		return nil, err
+	}
+
+	out := make([]ai.WikiRefreshablePage, 0, len(pages))
+	for _, p := range pages {
+		out = append(out, ai.WikiRefreshablePage{Slug: p.Slug, Category: p.Category, IsLocked: p.IsLocked})
+	}
+
+	return out, nil
 }
 
 func (a *agentWikiAdapter) SubmitFieldOps(ctx context.Context, userID pgtype.UUID, spaceSlug, pageSlug string, content, opsRaw json.RawMessage, summary string, canManage bool) (string, bool, error) {

@@ -19,6 +19,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"log/slog"
 
 	"github.com/jackc/pgx/v5/pgtype"
 
@@ -31,6 +32,19 @@ import (
 
 // composeStatusQueued is the honest async posture both tools report.
 const composeStatusQueued = "queued"
+
+// Studio job pipeline states — the studio_jobs CHECK constraint vocabulary,
+// mirrored here because the ai package must not import internal/studio.
+const (
+	studioJobQueued     = "queued"
+	studioJobGenerating = "generating"
+	studioJobDraftReady = "draft_ready"
+	studioJobInReview   = "in_review"
+	studioJobApproved   = "approved"
+	studioJobPublished  = "published"
+	studioJobRejected   = "rejected"
+	studioJobFailed     = "failed"
+)
 
 // Payload keys for the recompose task envelope — shared with the worker
 // handler contract.
@@ -223,5 +237,102 @@ func ContentRecomposeHandler(deps *ToolDeps) ToolHandler {
 			ContentID: a.ContentID,
 			Message:   "Recomposition queued — the article will be rewritten with fresh research-grounded composition in the background (minutes-scale). If the content is published and review is required, the rewrite lands as a new draft for review rather than overwriting the live article. Do not tell the user the update is already applied — report it as composing.",
 		}), nil
+	}
+}
+
+// ---------------------------------------------------------------------------
+// content.compose_status
+// ---------------------------------------------------------------------------
+
+type composeStatusArgs struct {
+	JobID string `json:"job_id"`
+}
+
+type composeStatusResult struct {
+	JobID          string `json:"job_id"`
+	Status         string `json:"status"`
+	ContentType    string `json:"content_type"`
+	DraftContentID string `json:"draft_content_id,omitempty"`
+	ReviewID       string `json:"review_id,omitempty"`
+	ErrorMessage   string `json:"error_message,omitempty"`
+	Message        string `json:"message"`
+}
+
+// ContentComposeStatusHandler returns a ToolHandler for
+// content.compose_status — the completion-observability half of the async
+// composition contract (§103 spec 2026-12-23). The tool is a read: no lane
+// scoping, but callers may only read jobs they created unless they hold
+// studio.view — composition prompts are internal editorial data.
+func ContentComposeStatusHandler(deps *ToolDeps) ToolHandler {
+	return func(ctx context.Context, args json.RawMessage, userID pgtype.UUID) (*ToolResult, error) {
+		if deps == nil || deps.StudioCompose == nil {
+			return errorToolResultWriteFree("composition_not_configured", "composition service is not configured"), nil
+		}
+
+		var a composeStatusArgs
+		if err := json.Unmarshal(args, &a); err != nil {
+			return errorToolResultWriteFree("invalid_arguments", fmt.Sprintf("invalid arguments: %v", err)), nil
+		}
+
+		if a.JobID == "" {
+			return errorToolResultWriteFree("missing_job_id", "job_id is required — the handle returned by content.compose"), nil
+		}
+
+		jobID, toolErr := scanOptionalUUID(a.JobID, "invalid_job_id", "job_id is not a valid UUID")
+		if toolErr != nil {
+			return toolErr, nil
+		}
+
+		job, err := deps.StudioCompose.GetJob(ctx, jobID)
+		if err != nil {
+			slog.Warn("content.compose_status: job lookup failed", "job_id", a.JobID, "error", err)
+
+			return errorToolResult("job_not_found", "no studio job with that ID — verify the job_id returned by content.compose"), nil
+		}
+
+		// Ownership scoping: creators read their own jobs; studio.view
+		// holders (studio operators) read any. Composition prompts are
+		// internal editorial data — no cross-user visibility by default.
+		if job.CreatedBy != userID {
+			allowed := deps.Permission != nil && deps.Permission.HasPermission(ctx, userID, "studio.view")
+			if !allowed {
+				return errorToolResultWriteFree("unauthorized", "you can only read composition jobs you created"), nil
+			}
+		}
+
+		return successToolResult(composeStatusResult{
+			JobID:          job.JobID,
+			Status:         job.Status,
+			ContentType:    job.ContentType,
+			DraftContentID: job.DraftContentID,
+			ReviewID:       job.ReviewID,
+			ErrorMessage:   job.ErrorMessage,
+			Message:        composeStatusMessage(job),
+		}), nil
+	}
+}
+
+// composeStatusMessage renders the honest user-facing meaning of each
+// pipeline state — the agent repeats this rather than improvising.
+func composeStatusMessage(job StudioComposeJobStatus) string {
+	// The vocabulary is the studio_jobs CHECK constraint: queued, generating,
+	// draft_ready, in_review, approved, published, rejected, failed.
+	switch job.Status {
+	case studioJobQueued, studioJobGenerating:
+		return "Still composing — research, outline, and writing are in progress. Do not present the article as finished yet."
+	case studioJobDraftReady:
+		return "Composition finished — the draft exists (draft_content_id) but has not entered review yet. Do not claim it is published."
+	case studioJobInReview:
+		return "Composition finished and the draft is in the review queue (review_id). Do not claim it is published — a reviewer decides."
+	case studioJobApproved:
+		return "Composition approved — publication is imminent or complete. Verify before presenting as live."
+	case studioJobPublished:
+		return "Composition finished and published. You may present the article as live."
+	case studioJobRejected:
+		return "Composition was rejected in review — report this honestly rather than retrying silently; the reviewer found it unfit."
+	case studioJobFailed:
+		return "Composition failed — the error_message carries why. Honest options: retry with content.compose, or report the failure rather than writing substitute prose yourself."
+	default:
+		return "Job is in state '" + job.Status + "' — report it verbatim rather than guessing what it means."
 	}
 }

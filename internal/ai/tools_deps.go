@@ -1146,6 +1146,13 @@ type WikiCreatePageInput struct {
 
 // WikiGenerateDraftInput mirrors wiki.GenerateDraftRequest (ADR-088 Content
 // Agent pipeline) for the wiki.generate_draft tool.
+// WikiRefreshablePage is one page row in the space-refresh enumeration.
+type WikiRefreshablePage struct {
+	Slug     string
+	Category string
+	IsLocked bool
+}
+
 type WikiGenerateDraftInput struct {
 	SpaceSlug string
 	PageSlug  string
@@ -1295,6 +1302,10 @@ type WikiAgentService interface {
 	// the draft lands as a pending ai_generated revision whether the page
 	// pre-exists (stub filling) or is provisioned by the call.
 	GenerateDraft(ctx context.Context, userID pgtype.UUID, in WikiGenerateDraftInput) (*WikiGenerateDraftResult, error)
+	// ListRefreshablePages enumerates active wiki pages in a space for the
+	// wiki.refresh_space batch path (spec 2026-12-23 amendment 2). Locked
+	// pages are reported so the handler can count-and-skip them honestly.
+	ListRefreshablePages(ctx context.Context, spaceSlug string) ([]WikiRefreshablePage, error)
 	// SubmitRevision submits a prose body edit. autoApproved reports the
 	// §80 Super-Admin Direct Publish outcome — the service approves
 	// super-admin submissions in-line, and the tool result must reflect
@@ -1393,6 +1404,24 @@ type PersonaProvisioner interface {
 type StudioComposeService interface {
 	CreateJob(ctx context.Context, createdBy pgtype.UUID, in StudioComposeJobInput) (StudioComposeJobResult, error)
 	DefaultPersonaID(ctx context.Context) (pgtype.UUID, error)
+	// GetJob reads one studio job for the content.compose_status
+	// completion-observability tool (§103 spec 2026-12-23).
+	GetJob(ctx context.Context, id pgtype.UUID) (StudioComposeJobStatus, error)
+}
+
+// StudioComposeJobStatus is the agent-facing completion state of one
+// composition job: where it is in the pipeline, what it produced, and why
+// it failed when it did.
+type StudioComposeJobStatus struct {
+	JobID          string
+	Status         string
+	ContentType    string
+	TopicPrompt    string
+	DraftContentID string
+	ReviewID       string
+	ErrorMessage   string
+	CreatedBy      pgtype.UUID
+	PublishedAt    string
 }
 
 // StudioComposeJobInput mirrors studio.CreateJobInput without importing the

@@ -10,6 +10,7 @@ package wiki
 
 import (
 	"context"
+	"fmt"
 
 	"github.com/jackc/pgx/v5/pgtype"
 )
@@ -35,6 +36,25 @@ func (a *WorkerAdapter) SeedStubPages(ctx context.Context, spaceID string) error
 	}
 
 	return a.svc.SeedStubPages(ctx, sid)
+}
+
+// RefreshPage implements worker.WikiRefreshProcessor — exact-slug page
+// targeting into the grounded composition pipeline. The pending-revision
+// review gate is intrinsic to GenerateDraft: nothing in this path
+// auto-publishes.
+func (a *WorkerAdapter) RefreshPage(ctx context.Context, spaceSlug, pageSlug, direction, actorUserID string) error {
+	var actor pgtype.UUID
+	if err := actor.Scan(actorUserID); err != nil {
+		return fmt.Errorf("wiki: refresh page: invalid actor_user_id: %w", err)
+	}
+
+	_, err := a.svc.GenerateDraft(ctx, actor, GenerateDraftRequest{
+		SpaceSlug: spaceSlug,
+		PageSlug:  pageSlug,
+		Prompt:    direction,
+	})
+
+	return err
 }
 
 // PropagateFields implements worker.WikiFieldsPropagator — the

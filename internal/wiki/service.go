@@ -1133,6 +1133,40 @@ type WikiIndexDTO struct {
 	EntityChildren map[string][]EntityChild `json:"entity_children,omitempty"`
 }
 
+// RefreshablePage is the per-page enumeration row the space-refresh batch
+// path (spec 2026-12-23 amendment 2) enqueues work for.
+type RefreshablePage struct {
+	Slug     string
+	Category string
+	IsLocked bool
+}
+
+// ListRefreshablePages enumerates active pages in a space for the batch
+// refresh path. Active-only by query construction; locked pages are
+// reported so the caller can count and skip them honestly. Returns
+// ErrSpaceNotFound for unknown slugs.
+func (s *Service) ListRefreshablePages(ctx context.Context, spaceSlug string) ([]RefreshablePage, error) {
+	if _, _, err := s.store.GetSpaceBySlug(ctx, spaceSlug); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil, ErrSpaceNotFound
+		}
+
+		return nil, fmt.Errorf("wiki: list refreshable: resolve space: %w", err)
+	}
+
+	pages, err := s.store.ListWikiPagesBySpace(ctx, spaceSlug)
+	if err != nil {
+		return nil, fmt.Errorf("wiki: list refreshable: %w", err)
+	}
+
+	out := make([]RefreshablePage, 0, len(pages))
+	for _, p := range pages {
+		out = append(out, RefreshablePage{Slug: p.Slug, Category: p.Category, IsLocked: p.IsLocked})
+	}
+
+	return out, nil
+}
+
 func (s *Service) GetWikiIndex(ctx context.Context, spaceSlug string) (*WikiIndexDTO, error) {
 	spaceID, _, err := s.store.GetSpaceBySlug(ctx, spaceSlug)
 	if err != nil {

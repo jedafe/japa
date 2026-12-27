@@ -27,6 +27,7 @@ import (
 	"github.com/jedafe/japa/internal/customfields"
 	"github.com/jedafe/japa/internal/db"
 	errpkg "github.com/jedafe/japa/internal/errors"
+	"github.com/jedafe/japa/internal/intelligence/promoter"
 )
 
 // ProfessionDTO is the API response shape for a single profession.
@@ -206,6 +207,12 @@ type Service struct {
 	aiDispatcher AIDispatcher
 	enqueuer     TaskEnqueuer
 	checker      FeatureChecker
+	// topicResearcher is the shared search-then-fetch research pipeline
+	// (spec 2026-12-23 §5). Credential recognition pathways are high-stakes
+	// factual content — regulatory bodies, fees, timelines — and must not
+	// write from training memory when research is available; nil retains
+	// the legacy memory-only behavior for tests and offline environments.
+	topicResearcher *promoter.TopicResearcher
 }
 
 // FeatureChecker is the feature_flags reachability read (§42) — the
@@ -250,6 +257,9 @@ func (s *Service) SetEnqueuer(e TaskEnqueuer) { s.enqueuer = e }
 // GeneratePathwayDraft to call the Content Agent (§20, ADR-088).
 // Called after NewService once the dispatcher is available.
 func (s *Service) SetAIDispatcher(d AIDispatcher) { s.aiDispatcher = d }
+
+// SetTopicResearcher injects the shared search-then-fetch research pipeline.
+func (s *Service) SetTopicResearcher(r *promoter.TopicResearcher) { s.topicResearcher = r }
 
 // AIDispatcher is the subset of *ai.Dispatcher the credential checker
 // service calls to generate pathway drafts. Local interface to avoid
@@ -975,6 +985,24 @@ Respond with ONLY a JSON object (no markdown fences) in this format:
 		"Profession: %s\nIssuing country: %s\nDestination country: %s\n\nGenerate the credential recognition pathway.",
 		prof.Name, issuingName, destName,
 	)
+
+	// Ground the pathway in fetched research before hashing — regulatory
+	// bodies, recognition procedures, and fees are exactly the facts that
+	// drift. Degradation is graceful: research failure logs and continues
+	// with the unresearched prompt rather than failing generation.
+	if s.topicResearcher != nil {
+		queries := []string{
+			fmt.Sprintf("%s credential recognition %s %s regulatory body", prof.Name, destName, issuingName),
+			fmt.Sprintf("%s license recognition %s requirements fees process official", prof.Name, destName),
+		}
+
+		researchText, _, researchErr := s.topicResearcher.ResearchQueries(ctx, queries, "GROUNDED RESEARCH (use the fetched source passages below for the correct regulatory body, current process, fees, and timeline; prefer these facts over general knowledge and include source URLs in step details where they support a claim):\n\n")
+		if researchErr != nil {
+			slog.Warn("credentialchecker: research failed, continuing with unresearched prompt", "error", researchErr)
+		} else if researchText != "" {
+			userPrompt = userPrompt + "\n\n" + researchText
+		}
+	}
 
 	// Compute ai_prompt_hash = SHA256(prompt) for audit reproducibility (ADR-088).
 	promptForHash := systemPrompt + "\n" + userPrompt
