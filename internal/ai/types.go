@@ -83,6 +83,14 @@ type ToolCall struct {
 	Arguments json.RawMessage `json:"arguments"`
 }
 
+// Chat role vocabulary for ChatMessage.Role.
+const (
+	chatRoleSystem    = "system"
+	chatRoleUser      = "user"
+	chatRoleAssistant = "assistant"
+	chatRoleTool      = "tool"
+)
+
 // ChatMessage is the unified, provider-agnostic message type for
 // function-calling conversations. Each provider translates these to its
 // native wire format:

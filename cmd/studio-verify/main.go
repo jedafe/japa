@@ -74,8 +74,11 @@ func run() error {
 
 	fmt.Printf("JOB_CREATED id=%s status=%s\n", job.ID.String(), job.Status)
 
-	// Poll for up to 8 minutes — composition is minutes-scale.
-	deadline := time.Now().Add(8 * time.Minute)
+	// Poll for up to 35 minutes — composition through agent providers is
+	// tens-of-minutes-scale end to end (multiple minutes-scale sessions per
+	// turn; spec 2026-12-23 amendment 3). The studio staleness ceiling
+	// (default 30m) means a job still generating past that is dead anyway.
+	deadline := time.Now().Add(35 * time.Minute)
 	for time.Now().Before(deadline) {
 		time.Sleep(20 * time.Second)
 
@@ -94,12 +97,12 @@ func run() error {
 
 		switch current.Status {
 		case "draft_ready", "in_review", "approved", "published":
-			fmt.Printf("COMPLETED status=%s draft_content_id=%s\n", current.Status, current.DraftContentID.String())
+			fmt.Printf("COMPLETED status=%s draft_content_id=%v\n", current.Status, current.DraftContentID)
 			return nil
 		case "failed":
 			return fmt.Errorf("job failed: %s", errMsg)
 		}
 	}
 
-	return errors.New("timeout: still composing after 8 minutes")
+	return errors.New("timeout: still composing after 35 minutes")
 }

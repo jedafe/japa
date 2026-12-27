@@ -268,25 +268,33 @@ func (p *DevinProvider) Send(ctx context.Context, req Request) (Response, error)
 				}
 
 				// Suspended for a non-quota reason (e.g. inactivity, user request).
-				// If the agent has already provided structured output, treat it as a
-				// usable result; otherwise report pending.
+				// Inactivity suspension is the NATURAL terminal state of one-shot
+				// generation sessions: the agent finishes its answer, goes idle,
+				// and the platform suspends the session — it never reaches a
+				// deliberate "exit" (spec 2026-12-23 amendment 3). Extract whatever
+				// the agent produced before deciding.
 				if len(current.StructuredOutput) > 0 {
 					slog.Info("devin: session suspended with output", "session_id", current.SessionID, "detail", msg)
 					return p.buildSuccessResponse(pollCtx, current)
 				}
 
-				slog.Warn("devin: session suspended", "session_id", current.SessionID, "detail", msg)
+				if text, extractErr := p.extractOutput(pollCtx, current); extractErr == nil && strings.TrimSpace(text) != "" {
+					slog.Info("devin: session suspended after producing output", "session_id", current.SessionID, "detail", msg)
+					return p.buildSuccessResponse(pollCtx, current)
+				}
+
+				slog.Warn("devin: session suspended without output", "session_id", current.SessionID, "detail", msg)
 
 				return Response{
 					ProviderRef: current.SessionID,
-					Status:      "pending",
+					Status:      "failed",
 					Raw: map[string]any{
 						"session_id": current.SessionID,
 						"url":        current.URL,
 						"status":     current.Status,
 						"detail":     msg,
 					},
-				}, nil
+				}, fmt.Errorf("devin: session %s suspended without producing output: %s", current.SessionID, msg)
 			default:
 				// "new", "claimed", "running", "resuming", or "exit".
 				// Devin may produce validated structured output before the session
@@ -506,7 +514,9 @@ func (p *DevinProvider) extractOutput(ctx context.Context, session devinSessionR
 	}
 
 	for i := len(messages) - 1; i >= 0; i-- {
-		if messages[i].Source == "devin" {
+		// Event-type entries share the stream with substantive replies — a
+		// trailing empty message is not the deliverable, keep scanning.
+		if messages[i].Source == "devin" && strings.TrimSpace(messages[i].Message) != "" {
 			return messages[i].Message, nil
 		}
 	}
@@ -538,7 +548,7 @@ func (p *DevinProvider) ChatWithTools(ctx context.Context, req ChatWithToolsRequ
 	}
 
 	resp, err := p.Send(ctx, Request{
-		Category: "content_generation",
+		Category: assistCategory,
 		Payload: map[string]any{
 			"prompt":  prompt,
 			"context": system,

@@ -24,6 +24,8 @@ import (
 // toOpenAIToolsMessages — Wire Format Translation
 // ---------------------------------------------------------------------------
 
+const toolNameContentCreate = "content.create"
+
 func TestToOpenAIToolsMessagesSystemRole(t *testing.T) {
 	t.Parallel()
 
@@ -1108,8 +1110,12 @@ func TestCursorChatWithToolsUnsupported(t *testing.T) {
 
 	p := NewCursorProvider("test", "key", "", "")
 
+	// Only requests carrying actual tools may reject — an empty tools list is
+	// a plain completion and degrades to the one-shot path (spec 2026-12-23
+	// amendment 3).
 	_, err := p.ChatWithTools(t.Context(), ChatWithToolsRequest{
 		Messages: []ChatMessage{{Role: "user", Content: "hi"}},
+		Tools:    []LLMToolDefinition{{Name: toolNameContentCreate}},
 	})
 	if !errors.Is(err, ErrFunctionCallingUnsupported) {
 		t.Errorf("error = %v, want ErrFunctionCallingUnsupported", err)
@@ -1121,8 +1127,12 @@ func TestDevinChatWithToolsUnsupported(t *testing.T) {
 
 	p := NewDevinProvider("test", "key", "", "")
 
+	// Only requests carrying actual tools may reject — an empty tools list is
+	// a plain completion and degrades to the one-shot path (spec 2026-12-23
+	// amendment 3).
 	_, err := p.ChatWithTools(t.Context(), ChatWithToolsRequest{
 		Messages: []ChatMessage{{Role: "user", Content: "hi"}},
+		Tools:    []LLMToolDefinition{{Name: toolNameContentCreate}},
 	})
 	if !errors.Is(err, ErrFunctionCallingUnsupported) {
 		t.Errorf("error = %v, want ErrFunctionCallingUnsupported", err)

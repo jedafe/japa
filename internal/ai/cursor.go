@@ -39,6 +39,9 @@ const (
 	CursorDefaultBase  = "https://api.cursor.com/v1"
 	CursorPollInterval = 5 * time.Second
 	CursorPollTimeout  = 10 * time.Minute // Cursor agents can take longer
+
+	// cursorPayloadKeyPrompt is the Request.Payload key carrying the prompt text.
+	cursorPayloadKeyPrompt = "prompt"
 	CursorDefaultModel = "composer-2.5"
 )
 
@@ -147,7 +150,7 @@ func (p *CursorProvider) Send(ctx context.Context, req Request) (Response, error
 		return Response{}, errors.New("cursor: API key not configured")
 	}
 
-	prompt, _ := req.Payload["prompt"].(string)
+	prompt, _ := req.Payload[cursorPayloadKeyPrompt].(string)
 	if prompt == "" {
 		return Response{}, errors.New("cursor: prompt is required in payload")
 	}
@@ -345,14 +348,50 @@ func (p *CursorProvider) getRun(ctx context.Context, agentID, runID string) (cur
 	return run, nil
 }
 
-// ChatWithTools is not supported by the Cursor provider. Cursor is an
-// agent-based platform (async agent runs, not synchronous chat completions)
-// and does not expose a function-calling API. The gateway will fall back to
-// the next provider in the agent category.
+// ChatWithTools serves plain-completion turns through the one-shot agent-run
+// path. Cursor is an agent-based platform without a function-calling API, so
+// requests carrying a non-empty tools list still hard-reject with
+// ErrFunctionCallingUnsupported — but an EMPTY tools list never exercises
+// function calling, and rejecting it would close every agent provider to
+// the composition pipeline, whose turns are all plain completions
+// (spec 2026-12-23 amendment 3).
 //
 // Ref: japaconnect-engineering/sections/103-ai-agent-executor.md.
-func (p *CursorProvider) ChatWithTools(_ context.Context, _ ChatWithToolsRequest) (ChatWithToolsResponse, error) {
-	return ChatWithToolsResponse{}, ErrFunctionCallingUnsupported
+func (p *CursorProvider) ChatWithTools(ctx context.Context, req ChatWithToolsRequest) (ChatWithToolsResponse, error) {
+	if len(req.Tools) > 0 {
+		return ChatWithToolsResponse{}, ErrFunctionCallingUnsupported
+	}
+
+	system, prompt, preamble := extractCliTurnInput(req.Messages)
+	if prompt == "" {
+		return ChatWithToolsResponse{}, errors.New("cursor: no user message in request")
+	}
+
+	if preamble != "" {
+		prompt = preamble + "\n\n" + prompt
+	}
+
+	resp, err := p.Send(ctx, Request{
+		Category: assistCategory,
+		Payload: map[string]any{
+			cursorPayloadKeyPrompt: prompt,
+			"context":              system,
+		},
+	})
+	if err != nil {
+		return ChatWithToolsResponse{}, err
+	}
+
+	text, _ := resp.Raw["result"].(string)
+	if strings.TrimSpace(text) == "" {
+		return ChatWithToolsResponse{}, errors.New("cursor: run completed without result text")
+	}
+
+	return ChatWithToolsResponse{
+		Content:     text,
+		Model:       req.Model,
+		ProviderRef: resp.ProviderRef,
+	}, nil
 }
 
 // VerifyWebhookSignature is a no-op for Cursor.

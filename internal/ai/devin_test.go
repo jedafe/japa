@@ -387,3 +387,74 @@ func TestResolvePollTimeout_DefaultAndInvalid(t *testing.T) {
 		t.Fatalf("invalid env must fall back to default, got %s", got)
 	}
 }
+
+func TestDevinProvider_SuspendedInactivityExtractsMessages(t *testing.T) {
+	t.Parallel()
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+
+		switch {
+		case r.Method == http.MethodPost:
+			_, _ = w.Write([]byte(`{"session_id":"sid-susp","status":"new","url":"https://app.devin.ai/sessions/sid-susp"}`))
+		case r.Method == http.MethodGet && strings.Contains(r.URL.Path, "/messages"):
+			_, _ = w.Write([]byte(`{"items":[{"event_id":"e1","source":"user","message":"write it"},{"event_id":"e2","source":"devin","message":"the finished article body"},{"event_id":"e3","source":"devin","message":""}],"has_next_page":false}`))
+		default:
+			_, _ = w.Write([]byte(`{"session_id":"sid-susp","status":"suspended","status_detail":"inactivity","url":"https://app.devin.ai/sessions/sid-susp"}`))
+		}
+	}))
+	defer server.Close()
+
+	p := NewDevinProvider("devin-test", "cog_test", server.URL+"/v3/organizations/org-test", "")
+	p.httpClient.Timeout = 5 * time.Second
+	p.pollInterval = 10 * time.Millisecond
+	p.pollTimeout = 1 * time.Second
+
+	resp, err := p.Send(t.Context(), Request{
+		Category: assistCategory,
+		Payload:  map[string]any{"prompt": "write it"},
+	})
+	if err != nil {
+		t.Fatalf("inactivity suspension with substantive output must succeed, got: %v", err)
+	}
+
+	text, _ := resp.Raw["generated_text"].(string)
+	if text != "the finished article body" {
+		t.Fatalf("extraction must skip trailing empty messages, got %q", text)
+	}
+}
+
+func TestDevinProvider_SuspendedWithoutOutputFails(t *testing.T) {
+	t.Parallel()
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+
+		switch {
+		case r.Method == http.MethodPost:
+			_, _ = w.Write([]byte(`{"session_id":"sid-empty","status":"new"}`))
+		case r.Method == http.MethodGet && strings.Contains(r.URL.Path, "/messages"):
+			_, _ = w.Write([]byte(`{"items":[{"event_id":"e1","source":"user","message":"write it"}],"has_next_page":false}`))
+		default:
+			_, _ = w.Write([]byte(`{"session_id":"sid-empty","status":"suspended","status_detail":"inactivity"}`))
+		}
+	}))
+	defer server.Close()
+
+	p := NewDevinProvider("devin-test", "cog_test", server.URL+"/v3/organizations/org-test", "")
+	p.httpClient.Timeout = 5 * time.Second
+	p.pollInterval = 10 * time.Millisecond
+	p.pollTimeout = 1 * time.Second
+
+	_, err := p.Send(t.Context(), Request{
+		Category: assistCategory,
+		Payload:  map[string]any{"prompt": "write it"},
+	})
+	if err == nil {
+		t.Fatal("suspension without any output must fail honestly, not report pending with nil error")
+	}
+
+	if !strings.Contains(err.Error(), "suspended without producing output") {
+		t.Fatalf("error must name the cause, got: %v", err)
+	}
+}
