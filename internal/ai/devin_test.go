@@ -365,3 +365,25 @@ func TestDevinProvider_ChatWithTools_NonEmptyToolsStillRejects(t *testing.T) {
 		t.Fatalf("non-empty tools must keep the hard rejection, got: %v", err)
 	}
 }
+
+func TestResolvePollTimeout_EnvOverride(t *testing.T) {
+	t.Setenv("JC_DEVIN_POLL_TIMEOUT", "25m")
+
+	if got := resolvePollTimeout(); got != 25*time.Minute {
+		t.Fatalf("env override must win, got %s", got)
+	}
+}
+
+func TestResolvePollTimeout_DefaultAndInvalid(t *testing.T) {
+	t.Setenv("JC_DEVIN_POLL_TIMEOUT", "")
+
+	if got := resolvePollTimeout(); got != DevinPollTimeout {
+		t.Fatalf("empty env must fall back to default, got %s", got)
+	}
+
+	t.Setenv("JC_DEVIN_POLL_TIMEOUT", "not-a-duration")
+
+	if got := resolvePollTimeout(); got != DevinPollTimeout {
+		t.Fatalf("invalid env must fall back to default, got %s", got)
+	}
+}

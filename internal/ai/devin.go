@@ -32,6 +32,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/url"
+	"os"
 	"strings"
 	"time"
 )
@@ -41,7 +42,13 @@ const (
 	DevinProviderName = "devin"
 	DevinDefaultBase  = "https://api.devin.ai/v3/organizations"
 	DevinPollInterval = 5 * time.Second
-	DevinPollTimeout  = 3 * time.Minute // max time to wait for session completion
+	// DevinPollTimeout is the fallback max wait for session completion.
+	// Devin sessions are minutes-scale by design — the agent boots an
+	// environment, plans, then works — so anything under ~10 minutes makes
+	// the provider unusable for real generation tasks (observed: an outline
+	// turn still running at the 3-minute mark, orphaned mid-work while the
+	// meter ran). Override per deployment with JC_DEVIN_POLL_TIMEOUT.
+	DevinPollTimeout = 15 * time.Minute
 )
 
 // DevinProvider implements the Provider interface for the Devin agent API.
@@ -80,8 +87,23 @@ func NewDevinProvider(name, apiKey, baseURL, model string) *DevinProvider {
 		model:        model,
 		httpClient:   guardedHTTPClient(30 * time.Second),
 		pollInterval: DevinPollInterval,
-		pollTimeout:  DevinPollTimeout,
+		pollTimeout:  resolvePollTimeout(),
 	}
+}
+
+// resolvePollTimeout applies the JC_DEVIN_POLL_TIMEOUT override (Go duration
+// syntax, e.g. "20m") over the DevinPollTimeout default — Rule 3: operational
+// ceilings belong in configuration, not constants.
+func resolvePollTimeout() time.Duration {
+	if raw := os.Getenv("JC_DEVIN_POLL_TIMEOUT"); raw != "" {
+		if d, err := time.ParseDuration(raw); err == nil && d > 0 {
+			return d
+		}
+
+		slog.Warn("devin: ignoring unparseable JC_DEVIN_POLL_TIMEOUT", "value", raw)
+	}
+
+	return DevinPollTimeout
 }
 
 // Name returns the provider identifier for logs and dashboards.
