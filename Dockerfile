@@ -25,12 +25,19 @@ COPY . .
 # Alpine image without needing gcc or libc-dev. The deployment version is
 # injected as 1.0.<commit-count> so each new commit produces an incremental
 # version in the control panel.
+# GIT_SHA may be passed explicitly by CI; when absent the build derives it
+# from .git in context so the GlitchTip release reflects the exact commit
+# the image carries (sections/27 amendment 2026-12-28).
+ARG GIT_SHA=""
+
 RUN VERSION="1.0.0"; \
+    SHA="$GIT_SHA"; \
     if [ -d .git ]; then \
         COUNT=$(git rev-list --count HEAD 2>/dev/null || echo 0); \
         if [ "$COUNT" -gt 0 ]; then VERSION="1.0.$COUNT"; fi; \
+        if [ -z "$SHA" ]; then SHA=$(git rev-parse HEAD 2>/dev/null || true); fi; \
     fi; \
-    CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags "-s -w -X github.com/jedafe/japa/internal/control.BuildVersion=$VERSION" -o /japa-api ./cmd/api/
+    CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags "-s -w -X github.com/jedafe/japa/internal/control.BuildVersion=$VERSION -X github.com/jedafe/japa/internal/config.BuildSHA=$SHA" -o /japa-api ./cmd/api/
 
 # Ops binaries for one-off execs on the deployed container — the api image
 # has no Go toolchain, so these must be prebuilt: migrations on every

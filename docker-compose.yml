@@ -248,7 +248,9 @@ services:
       JC_MEILISEARCH_URL: http://meilisearch:7700
       JC_MEILISEARCH_KEY: ${JC_MEILISEARCH_KEY}
       JC_IMGPROXY_BASE_URL: http://imgproxy:8080
-      JC_RELEASE_SHA: dev
+      # JC_RELEASE_SHA is deliberately unset: the image build stamps the commit
+      # SHA via ldflags and config resolution falls through to it. Pinning a
+      # value here would defeat build-accurate release tracking.
       JC_ENV: development
       # Deployed dev hostname — required for WebSocket CheckOrigin and CORS
       # when this stack is served on a real domain (e.g. dev.japa.to behind

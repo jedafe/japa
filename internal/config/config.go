@@ -133,6 +133,13 @@ type Config struct {
 // cookiePrefixPattern constrains environment cookie prefixes (§02) to a
 // conservative charset — lowercase alphanumerics only, so minted cookie
 // names are always valid RFC 6265 tokens and visually distinguishable.
+// BuildSHA is the commit SHA injected at image build time via
+// -ldflags "-X github.com/jedafe/japa/internal/config.BuildSHA=<sha>". It
+// is the middle precedence for ReleaseSHA resolution: JC_RELEASE_SHA env
+// override, then this build stamp, then "dev" (sections/27 amendment
+// 2026-12-28). Empty in bare `go run` builds, which correctly fall to "dev".
+var BuildSHA = ""
+
 var cookiePrefixPattern = regexp.MustCompile(`^[a-z0-9]{2,16}$`)
 
 func Load() (Config, error) {
@@ -288,6 +295,11 @@ func applyDefaults(cfg *Config) error {
 
 	setStringIfEmpty(&cfg.HonchoURL, "http://localhost:8001")
 	setStringIfEmpty(&cfg.ClamAVAddr, "localhost:3310")
+
+	if cfg.ReleaseSHA == "" {
+		cfg.ReleaseSHA = BuildSHA
+	}
+
 	setStringIfEmpty(&cfg.ReleaseSHA, "dev")
 	setStringIfEmpty(&cfg.Env, "development")
 	setStringIfEmpty(&cfg.Port, "8080")

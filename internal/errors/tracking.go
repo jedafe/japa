@@ -13,11 +13,12 @@ import (
 	glitchtip "github.com/getsentry/sentry-go"
 )
 
-// InitGlitchTip initializes the GlitchTip SDK with the provided DSN and
-// release identifier. If dsn is empty the function returns immediately — the
-// rest of the application continues without error tracking. AttachStacktrace
-// is enabled so every captured exception includes a full call stack.
-func InitGlitchTip(dsn, release string) {
+// InitGlitchTip initializes the GlitchTip SDK with the provided DSN,
+// release identifier, and environment tag. If dsn is empty the function
+// returns immediately — the rest of the application continues without error
+// tracking. AttachStacktrace is enabled so every captured exception includes
+// a full call stack.
+func InitGlitchTip(dsn, release, environment string) {
 	if dsn == "" {
 		slog.Info("error tracking disabled — no DSN configured")
 		return
@@ -26,6 +27,7 @@ func InitGlitchTip(dsn, release string) {
 	if err := glitchtip.Init(glitchtip.ClientOptions{
 		Dsn:              dsn,
 		Release:          release,
+		Environment:      environment,
 		AttachStacktrace: true,
 	}); err != nil {
 		slog.Error("failed to initialize error tracking", "error", err)

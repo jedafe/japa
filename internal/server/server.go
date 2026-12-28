@@ -289,7 +289,7 @@ const composeFetchSearchTimeout = 20 * time.Second
 
 func NewServer(database *db.DB, cfg *config.Config) *chi.Mux {
 	// Initialize error tracking (Section 27 — GlitchTip).
-	errtracking.InitGlitchTip(cfg.GlitchtipDSN, cfg.ReleaseSHA)
+	errtracking.InitGlitchTip(cfg.GlitchtipDSN, cfg.ReleaseSHA, cfg.Env)
 
 	r := chi.NewRouter()
 	RegisterMiddleware(r)

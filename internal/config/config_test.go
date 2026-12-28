@@ -391,3 +391,51 @@ func TestSpecCorpusRootList(t *testing.T) {
 		})
 	}
 }
+
+func TestReleaseSHAResolutionPrecedence(t *testing.T) {
+	// Not parallel — mutates the package-level BuildSHA stamp.
+	original := BuildSHA
+
+	t.Cleanup(func() { BuildSHA = original })
+
+	// Middle precedence: the build-injected stamp wins over the dev fallback
+	// when the operator has not set the explicit env override.
+	clearAllJCEnv(t)
+
+	BuildSHA = "buildinjectedsha"
+
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+
+	if cfg.ReleaseSHA != "buildinjectedsha" {
+		t.Errorf("ReleaseSHA = %q, want the build-injected stamp when env is unset", cfg.ReleaseSHA)
+	}
+
+	// Top precedence: the explicit env override beats the build stamp.
+	t.Setenv("JC_RELEASE_SHA", "operator-override")
+
+	cfg, err = Load()
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+
+	if cfg.ReleaseSHA != "operator-override" {
+		t.Errorf("ReleaseSHA = %q, want the explicit env override to win", cfg.ReleaseSHA)
+	}
+
+	// Bottom precedence: neither source means dev.
+	clearAllJCEnv(t)
+
+	BuildSHA = ""
+
+	cfg, err = Load()
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+
+	if cfg.ReleaseSHA != "dev" {
+		t.Errorf("ReleaseSHA = %q, want the dev fallback", cfg.ReleaseSHA)
+	}
+}

@@ -76,7 +76,7 @@ func TestTrackingNoopsWithoutDSN(t *testing.T) {
 	t.Parallel()
 
 	// With no DSN configured every tracking call must be a safe no-op.
-	InitGlitchTip("", "test-release")
+	InitGlitchTip("", "test-release", "test")
 	CaptureException(nil)
 	CaptureException(stderrors.New("boom"))
 	CaptureMessage("hello")
