@@ -828,8 +828,9 @@ type agentDraftProcessorAdapter struct {
 // generate the draft body from the topic prompt + external results.
 type agentDraftDispatcher interface {
 	// GenerateDraftBody synthesizes a draft body from the topic prompt +
-	// external search results. Returns markdown body text.
-	GenerateDraftBody(ctx context.Context, contentType, topicPrompt, externalResults string) (string, error)
+	// external search results, voiced by the persona's voice prompt.
+	// Returns markdown body text.
+	GenerateDraftBody(ctx context.Context, contentType, topicPrompt, externalResults, voicePrompt string) (string, error)
 }
 
 type personaRAGRetriever struct{ svc *rag.Service }
@@ -937,17 +938,22 @@ type aiDispatcherPort interface {
 }
 
 // GenerateDraftBody synthesizes a draft body via the AI gateway.
-func (a *agentDraftDispatcherAdapter) GenerateDraftBody(ctx context.Context, contentType, topicPrompt, externalResults string) (string, error) {
+func (a *agentDraftDispatcherAdapter) GenerateDraftBody(ctx context.Context, contentType, topicPrompt, externalResults, voicePrompt string) (string, error) {
 	prompt := fmt.Sprintf("Generate a %s draft about: %s", contentType, topicPrompt)
 	if externalResults != "" {
 		prompt += "\n\nExternal reference material:\n" + externalResults
 	}
 
+	payload := map[string]any{
+		"prompt": prompt,
+	}
+	if voicePrompt != "" {
+		payload["voice_prompt"] = voicePrompt
+	}
+
 	resp, err := a.dispatcher.Dispatch(ctx, "content_generation", ai.Request{
 		Category: "content_generation",
-		Payload: map[string]any{
-			"prompt": prompt,
-		},
+		Payload:  payload,
 	})
 	if err != nil {
 		return "", err
@@ -956,9 +962,12 @@ func (a *agentDraftDispatcherAdapter) GenerateDraftBody(ctx context.Context, con
 	if text := ai.ExtractText(resp); text != "" {
 		return text, nil
 	}
-	// Fallback: no recognized text field; return the topic prompt as the
-	// body so the draft is still created with meaningful content.
-	return topicPrompt, nil
+
+	// Extraction failure must fail the generation — the pre-fix fallback
+	// shipped the topic prompt itself as the draft body, publishing
+	// instructions-to-the-model as though they were content (the same
+	// defect class the wiki legacy path carried).
+	return "", errors.New("agent draft: content generation gateway returned empty text")
 }
 
 // CreateAgentDraft implements worker.AgentDraftProcessor. It:
@@ -995,18 +1004,22 @@ func (a *agentDraftProcessorAdapter) CreateAgentDraft(ctx context.Context, paylo
 		return errors.New("content_type is required")
 	}
 
-	// 2. Generate the draft body via the AI dispatcher.
-	body := payload.TopicPrompt
+	// 2. Generate the draft body via the AI dispatcher, voiced by the
+	// persona — the draft is published under the persona's byline, so an
+	// unvoiced body contradicts the persona-continuity premise.
+	var body string
 
 	if a.dispatcher != nil {
-		generated, gerr := a.dispatcher.GenerateDraftBody(ctx, payload.ContentType, payload.TopicPrompt, payload.ExternalResults)
+		generated, gerr := a.dispatcher.GenerateDraftBody(ctx, payload.ContentType, payload.TopicPrompt, payload.ExternalResults, persona.VoicePrompt)
 		if gerr != nil {
 			return fmt.Errorf("generating draft body: %w", gerr)
 		}
 
-		if generated != "" {
-			body = generated
-		}
+		body = generated
+	}
+
+	if body == "" {
+		return errors.New("agent draft: no draft body generated — dispatcher missing or generation empty")
 	}
 
 	// 3. Build field_values JSONB with _ai_provenance.
