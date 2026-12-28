@@ -197,7 +197,8 @@ func taskDefaults(taskType string) []asynq.Option {
 	// are internally bounded well below it, so it never fires healthy.
 	case TypeContentGenerateDraft, TypeContentRegenerateFromSource, TypeContentRecompose,
 		TypeWikiRefreshPage, TypeIntelPromote, TypePersonaRunActivity, TypePersonaDispatchAction,
-		TypeAITaskProcessing, TypeDocsGeneratePage, TypeToolGenerateDraft, TypeSopGenerate, TypeCvFormatProcess:
+		TypeAITaskProcessing, TypeDocsGeneratePage, TypeToolGenerateDraft, TypeSopGenerate, TypeCvFormatProcess,
+		TypeVideoGenerateSummary:
 		opts = append(opts, asynq.Timeout(30*time.Minute), asynq.MaxRetry(2))
 	// Channel sync: external fetches (channel page + Atom feed + per-video
 	// oEmbed) across a batch of sources — generous timeout, few retries.

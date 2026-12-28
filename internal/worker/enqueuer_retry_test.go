@@ -101,6 +101,7 @@ func TestTaskDefaultsMeteredGenerationBounded(t *testing.T) {
 		TypeToolGenerateDraft,
 		TypeSopGenerate,
 		TypeCvFormatProcess,
+		TypeVideoGenerateSummary,
 	}
 
 	for _, taskType := range metered {
