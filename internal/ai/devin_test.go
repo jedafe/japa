@@ -18,6 +18,7 @@ import (
 
 func TestDevinProvider_Send_StructuredOutput(t *testing.T) {
 	pollCount := new(atomic.Int32)
+	deleted := new(atomic.Bool)
 
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
@@ -32,6 +33,14 @@ func TestDevinProvider_Send_StructuredOutput(t *testing.T) {
 				"url":        "https://app.devin.ai/sessions/sid-123",
 			})
 		case "/v3/organizations/org-test/sessions/sid-123":
+			if r.Method == http.MethodDelete {
+				// Harvest terminates the session (amendment 8).
+				deleted.Store(true)
+				w.WriteHeader(http.StatusOK)
+
+				return
+			}
+
 			if r.Method != http.MethodGet {
 				t.Fatalf("unexpected method for poll: %s", r.Method)
 			}
@@ -104,6 +113,10 @@ func TestDevinProvider_Send_StructuredOutput(t *testing.T) {
 
 	if pollCount.Load() < 2 {
 		t.Errorf("poll count = %d, want at least 2", pollCount.Load())
+	}
+
+	if !deleted.Load() {
+		t.Error("harvested session was not terminated — the meter keeps running on captured output (amendment 8)")
 	}
 }
 
@@ -507,5 +520,85 @@ func TestDevinProvider_TerminatesAbandonedSession(t *testing.T) {
 
 	if !deleted.Load() {
 		t.Fatal("abandoned session was not terminated — the meter keeps running on output nobody will read")
+	}
+}
+
+func TestDevinProvider_VoicePromptPrecedesContext(t *testing.T) {
+	t.Parallel()
+
+	var capturedPrompt string
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v3/organizations/org-test/sessions":
+			if r.Method == http.MethodPost {
+				var body map[string]any
+
+				_ = json.NewDecoder(r.Body).Decode(&body)
+				capturedPrompt, _ = body["prompt"].(string)
+
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"session_id": "sid-voice",
+					"status":     "exit",
+					"url":        "https://app.devin.ai/sessions/sid-voice",
+					"structured_output": map[string]any{
+						"reply": "voice probe complete",
+					},
+				})
+
+				return
+			}
+
+			w.WriteHeader(http.StatusOK)
+		default:
+			if r.Method == http.MethodDelete {
+				w.WriteHeader(http.StatusOK)
+
+				return
+			}
+
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"session_id": "sid-voice",
+				"status":     "exit",
+				"url":        "https://app.devin.ai/sessions/sid-voice",
+				"structured_output": map[string]any{
+					"reply": "voice probe complete",
+				},
+			})
+		}
+	}))
+	defer server.Close()
+
+	p := NewDevinProvider("devin-test", "cog_test", server.URL+"/v3/organizations/org-test", "")
+	p.httpClient.Timeout = 5 * time.Second
+	p.pollInterval = 10 * time.Millisecond
+	p.pollTimeout = 2 * time.Second
+
+	_, err := p.Send(t.Context(), Request{
+		Category: assistCategory,
+		Payload: map[string]any{
+			"prompt":          "write the comment — voice ordering probe",
+			payloadKeyContext: "platform grounding",
+			"voice_prompt":    "You are Adaeze, a warm but precise nurse who relocated to Winnipeg.",
+		},
+	})
+	if err != nil {
+		t.Fatalf("Send failed: %v", err)
+	}
+
+	voiceIdx := strings.Index(capturedPrompt, "You are Adaeze")
+	ctxIdx := strings.Index(capturedPrompt, "platform grounding")
+	promptIdx := strings.Index(capturedPrompt, "write the comment")
+
+	if voiceIdx < 0 {
+		t.Fatalf("voice prompt missing from session prompt: %q", capturedPrompt)
+	}
+
+	if ctxIdx < 0 || promptIdx < 0 {
+		t.Fatalf("context or prompt missing: %q", capturedPrompt)
+	}
+
+	if voiceIdx >= ctxIdx || ctxIdx >= promptIdx {
+		t.Errorf("expected voice before context before prompt, got ordering voice=%d ctx=%d prompt=%d", voiceIdx, ctxIdx, promptIdx)
 	}
 }

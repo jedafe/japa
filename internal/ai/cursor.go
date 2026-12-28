@@ -171,6 +171,19 @@ func (p *CursorProvider) Send(ctx context.Context, req Request) (Response, error
 		ctxStr = c
 	}
 
+	// Shared persona voice prompt (ADR-114): the voice is the outer system
+	// context — ahead of any caller context — exactly as the API providers
+	// inject it. Without this the metered-agent half of the failover chain
+	// silently dropped persona voice, flattening every persona into the
+	// same generic register.
+	if voice, ok := req.Payload["voice_prompt"].(string); ok && voice != "" {
+		if ctxStr != "" {
+			ctxStr = voice + "\n\n" + ctxStr
+		} else {
+			ctxStr = voice
+		}
+	}
+
 	// Apply humanization (provider-layer injection covers every generation surface).
 	if level, requested := PayloadHumanize(req.Payload); requested {
 		ctxStr = ApplyHumanization(ctxStr, level)

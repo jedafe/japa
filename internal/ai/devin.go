@@ -54,6 +54,10 @@ const (
 	// agent providers use on the pending/timeout surface.
 	rawKeyMessage = "message"
 	rawKeyStatus  = "status"
+
+	// payloadKeyContext is the shared Request.Payload key carrying caller
+	// grounding context across every provider.
+	payloadKeyContext = "context"
 )
 
 // DevinProvider implements the Provider interface for the Devin agent API.
@@ -179,6 +183,19 @@ func (p *DevinProvider) Send(ctx context.Context, req Request) (Response, error)
 	var ctxStr string
 	if c, ok := req.Payload["context"].(string); ok && c != "" {
 		ctxStr = c
+	}
+
+	// Shared persona voice prompt (ADR-114): the voice is the outer system
+	// context — ahead of any caller context — exactly as the API providers
+	// inject it. Without this the metered-agent half of the failover chain
+	// silently dropped persona voice, flattening every persona into the
+	// same generic register.
+	if voice, ok := req.Payload["voice_prompt"].(string); ok && voice != "" {
+		if ctxStr != "" {
+			ctxStr = voice + "\n\n" + ctxStr
+		} else {
+			ctxStr = voice
+		}
 	}
 
 	// Apply humanization (provider-layer injection covers every generation surface).
@@ -526,6 +543,11 @@ func (p *DevinProvider) buildSuccessResponse(ctx context.Context, session devinS
 	raw["generated_text"] = output
 	raw["reply"] = output
 
+	// Harvest completes the session's purpose (spec 2026-12-23 amendment 8):
+	// nothing re-polls or resumes it, so every further second on the
+	// provider's meter is waste — terminal-state DELETEs are benign no-ops.
+	p.terminateSession(session.SessionID)
+
 	return Response{
 		ProviderRef: session.SessionID,
 		Status:      "success",
@@ -547,6 +569,9 @@ func (p *DevinProvider) buildSuccessResponseWithOutput(session devinSessionRespo
 
 	raw["generated_text"] = output
 	raw["reply"] = output
+
+	// Harvest completes the session's purpose — see buildSuccessResponse.
+	p.terminateSession(session.SessionID)
 
 	return Response{
 		ProviderRef: session.SessionID,
