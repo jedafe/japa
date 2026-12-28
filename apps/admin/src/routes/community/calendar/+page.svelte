@@ -275,7 +275,7 @@
 		{ value: 'yearly', label: t('app.calendar.recurrence_yearly', 'Yearly') }
 	]);
 
-		const fields: FieldDef[] = [
+		const fields = $derived<FieldDef[]>([
 		{ key: 'title', label: t('app.calendar.col_title', 'Title'), type: 'text' },
 		{
 			key: 'occurs_at',
@@ -294,7 +294,7 @@
 		{ key: 'description', label: t('app.calendar.detail_description', 'Description'), type: 'textarea' },
 		{ key: 'is_recurring', label: t('app.calendar.col_recurring', 'Recurring'), type: 'checkbox' },
 		{ key: 'recurrence_pattern', label: t('app.calendar.col_recurrence_pattern', 'Recurrence pattern'), type: 'select', options: recurrenceOptions }
-	];
+	]);
 
 	const filters = $derived.by<FilterDef[]>(() => {
 		countryUtils.ready;
