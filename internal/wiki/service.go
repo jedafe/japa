@@ -2940,9 +2940,13 @@ func (s *Service) GenerateDraft(ctx context.Context, userID pgtype.UUID, input G
 		tiptapJSON = proseToTipTapDoc(generatedMarkdown)
 	}
 
-	summary := fmt.Sprintf("AI-generated draft (model: %s)", aiModel)
+	// Revision summaries are visible in page history — public copy, so they
+	// carry no machine-authorship attribution (editorial truthfulness rules).
+	// Provenance is not lost: the model stamps the revision's own ai_model
+	// field, where platform metadata belongs.
+	summary := "Draft revision"
 	if composed {
-		summary = fmt.Sprintf("AI-composed draft (model: %s, %d source passages)", aiModel, passageCount)
+		summary = fmt.Sprintf("Draft revision (%d source passages)", passageCount)
 	}
 
 	revID, err := s.store.SubmitAIRevision(ctx, pageID, userID, tiptapJSON, summary, aiModel, promptHash)

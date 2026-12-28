@@ -35,15 +35,34 @@ func TestRetryDelayRateLimitedUnchanged(t *testing.T) {
 	}
 }
 
-func TestRetryDelayDefaultUnchanged(t *testing.T) {
+func TestRetryDelayFollowsSpecSchedule(t *testing.T) {
 	t.Parallel()
 
-	task := asynq.NewTask("intel:extract", nil)
-	got := retryDelay(0, errors.New("some ordinary failure"), task)
-	want := asynq.DefaultRetryDelayFunc(0, errors.New("some ordinary failure"), task)
-	// The default func includes jitter — compare within a wide band rather
-	// than exactly.
-	if got > 5*time.Minute {
-		t.Errorf("ordinary failure should keep default seconds-scale backoff, got %v (default %v)", got, want)
+	// Section 11 backoff schedule: 1min → 5min → 20min → 1hr → 4hr → 24hr.
+	// Jitter is ±20%, so assert each delay lands within a band around the
+	// spec'd base rather than exact equality.
+	expected := []time.Duration{
+		1 * time.Minute,
+		5 * time.Minute,
+		20 * time.Minute,
+		1 * time.Hour,
+		4 * time.Hour,
+		24 * time.Hour,
+	}
+
+	for n, base := range expected {
+		got := retryDelay(n, errors.New("some ordinary failure"), asynq.NewTask("intel:extract", nil))
+		lo := time.Duration(float64(base) * 0.75)
+		hi := time.Duration(float64(base) * 1.25)
+
+		if got < lo || got > hi {
+			t.Errorf("retry %d: delay %v outside ±20%% band of spec base %v", n, got, base)
+		}
+	}
+
+	// Beyond the schedule the tail clamps at 24hr (±10% jitter) — never
+	// asynq's unbounded exponential growth.
+	if got := retryDelay(9, errors.New("boom"), asynq.NewTask("intel:extract", nil)); got > 27*time.Hour {
+		t.Errorf("deep-retry delay %v must clamp near 24hr", got)
 	}
 }

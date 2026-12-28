@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"time"
 )
 
 func TestCursorProvider_ChatWithTools_EmptyToolsDegrades(t *testing.T) {
@@ -74,5 +75,46 @@ func TestCursorProvider_SendExtractableByExtractText(t *testing.T) {
 	// through ai.ExtractText — the response must carry the canonical keys.
 	if got := ExtractText(resp); got != "the persona comment body" {
 		t.Errorf("ExtractText(Send response) = %q, want the run result", got)
+	}
+}
+
+func TestCursorProvider_CancelsAbandonedRun(t *testing.T) {
+	t.Parallel()
+
+	cancelled := make(chan bool, 1)
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/agents":
+			_, _ = w.Write([]byte(`{"agent":{"id":"agent-1","url":"https://cursor.test/agent-1"},"run":{"id":"run-1","status":"RUNNING"}}`))
+		case r.Method == http.MethodPost && r.URL.Path == "/agents/agent-1/runs/run-1/cancel":
+			cancelled <- true
+
+			_, _ = w.Write([]byte(`{"id":"run-1"}`))
+		default:
+			// The run never finishes on its own — the poll must time out.
+			_, _ = w.Write([]byte(`{"id":"run-1","status":"RUNNING"}`))
+		}
+	}))
+	defer server.Close()
+
+	p := NewCursorProvider("test", "key", server.URL, "")
+	p.pollInterval = 10 * time.Millisecond
+	p.pollTimeout = 50 * time.Millisecond
+
+	_, err := p.Send(t.Context(), Request{
+		Category: assistCategory,
+		Payload:  map[string]any{cursorPayloadKeyPrompt: "compose the orphan-cancellation probe article"},
+	})
+	if err == nil {
+		t.Fatal("expected a poll-timeout error")
+	}
+
+	select {
+	case <-cancelled:
+	case <-time.After(2 * time.Second):
+		t.Fatal("abandoned run was not cancelled — the meter keeps running on output nobody will read")
 	}
 }

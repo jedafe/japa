@@ -49,6 +49,11 @@ const (
 	// turn still running at the 3-minute mark, orphaned mid-work while the
 	// meter ran). Override per deployment with JC_DEVIN_POLL_TIMEOUT.
 	DevinPollTimeout = 15 * time.Minute
+
+	// rawKeyMessage and rawKeyStatus are the shared Raw-response keys both
+	// agent providers use on the pending/timeout surface.
+	rawKeyMessage = "message"
+	rawKeyStatus  = "status"
 )
 
 // DevinProvider implements the Provider interface for the Devin agent API.
@@ -203,30 +208,12 @@ func (p *DevinProvider) Send(ctx context.Context, req Request) (Response, error)
 	for {
 		select {
 		case <-pollCtx.Done():
-			return Response{
-				ProviderRef: session.SessionID,
-				Status:      "pending",
-				Raw: map[string]any{
-					"session_id": session.SessionID,
-					"url":        session.URL,
-					"status":     session.Status,
-					"message":    "session still running — poll timed out",
-				},
-			}, fmt.Errorf("devin: session %s did not complete within %s", session.SessionID, p.pollTimeout)
+			return p.abandonSession(session)
 		case <-ticker.C:
 			if err := pollCtx.Err(); err != nil {
 				// pollCtx expired at the same moment the ticker fired; don't
 				// start another request with an already-cancelled context.
-				return Response{
-					ProviderRef: session.SessionID,
-					Status:      "pending",
-					Raw: map[string]any{
-						"session_id": session.SessionID,
-						"url":        session.URL,
-						"status":     session.Status,
-						"message":    "session still running — poll timed out",
-					},
-				}, fmt.Errorf("devin: session %s did not complete within %s", session.SessionID, p.pollTimeout)
+				return p.abandonSession(session)
 			}
 
 			current, err := p.getSession(pollCtx, session.SessionID)
@@ -315,6 +302,61 @@ func (p *DevinProvider) Send(ctx context.Context, req Request) (Response, error)
 			}
 		}
 	}
+}
+
+// abandonSession terminates an unreachable-in-time session and reports the
+// timeout. The work product of an abandoned session is unrecoverable by
+// construction — nothing in the platform re-polls a session by ID — so a
+// session left running is pure metered waste: the agent may work for minutes
+// more on output nobody will read. Best-effort termination is the honest
+// cost posture (spec 2026-12-23 amendment 7).
+func (p *DevinProvider) abandonSession(session devinSessionResponse) (Response, error) {
+	p.terminateSession(session.SessionID)
+
+	return Response{
+		ProviderRef: session.SessionID,
+		Status:      ToolCallStatusPending,
+		Raw: map[string]any{
+			"session_id":  session.SessionID,
+			"url":         session.URL,
+			rawKeyStatus:  session.Status,
+			rawKeyMessage: "session still running — poll timed out",
+		},
+	}, fmt.Errorf("devin: session %s did not complete within %s", session.SessionID, p.pollTimeout)
+}
+
+// terminateSession best-effort DELETEs the session through the v3 control
+// API in a detached short-timeout context — the polling context is already
+// expired at abandonment time. Failures log and never block the return
+// path; a race with natural completion is benign.
+func (p *DevinProvider) terminateSession(sessionID string) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	endpoint := p.baseURL + "/sessions/" + sessionID
+
+	httpReq, err := newValidatedHTTPRequest(ctx, http.MethodDelete, endpoint, nil)
+	if err != nil {
+		slog.Warn("devin: terminate session request construction failed", "session_id", sessionID, "error", err)
+		return
+	}
+
+	httpReq.Header.Set("Authorization", "Bearer "+p.apiKey)
+
+	resp, err := p.httpClient.Do(httpReq) // #nosec G704 -- endpoint validated by newValidatedHTTPRequest
+	if err != nil {
+		slog.Warn("devin: terminate session failed — meter may continue briefly", "session_id", sessionID, "error", err)
+		return
+	}
+
+	defer func() { _ = resp.Body.Close() }()
+
+	if resp.StatusCode == http.StatusOK || resp.StatusCode == http.StatusNoContent || resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusConflict || resp.StatusCode == http.StatusGone {
+		slog.Info("devin: abandoned session terminated", "session_id", sessionID, "status", resp.StatusCode)
+		return
+	}
+
+	slog.Warn("devin: terminate session unexpected status", "session_id", sessionID, "status", resp.StatusCode)
 }
 
 // createSession sends POST /sessions to create a new Devin session.

@@ -43,15 +43,23 @@ const (
 	// cursorPayloadKeyPrompt is the Request.Payload key carrying the prompt text.
 	cursorPayloadKeyPrompt = "prompt"
 	CursorDefaultModel     = "composer-2.5"
+
+	// Raw-response keys for the pending/timeout surface.
+	cursorRawKeyAgentID = "agent_id"
+	cursorRawKeyRunID   = "run_id"
+	cursorRawKeyURL     = "url"
+	cursorStatusRunning = "running"
 )
 
 // CursorProvider implements the Provider interface for the Cursor Cloud Agents API.
 type CursorProvider struct {
-	name       string
-	baseURL    string // e.g. "https://api.cursor.com/v1"
-	apiKey     string // Cursor API key from dashboard
-	model      string // e.g. "composer-2.5", "claude-4-sonnet"
-	httpClient *http.Client
+	name         string
+	baseURL      string // e.g. "https://api.cursor.com/v1"
+	apiKey       string // Cursor API key from dashboard
+	model        string // e.g. "composer-2.5", "claude-4-sonnet"
+	httpClient   *http.Client
+	pollInterval time.Duration
+	pollTimeout  time.Duration
 }
 
 // NewCursorProvider creates a Cursor Cloud Agents provider.
@@ -76,11 +84,13 @@ func NewCursorProvider(name, apiKey, baseURL, model string) *CursorProvider {
 	}
 
 	return &CursorProvider{
-		name:       name,
-		baseURL:    baseURL,
-		apiKey:     apiKey,
-		model:      model,
-		httpClient: guardedHTTPClient(30 * time.Second),
+		name:         name,
+		baseURL:      baseURL,
+		apiKey:       apiKey,
+		model:        model,
+		httpClient:   guardedHTTPClient(30 * time.Second),
+		pollInterval: CursorPollInterval,
+		pollTimeout:  CursorPollTimeout,
 	}
 }
 
@@ -188,26 +198,32 @@ func (p *CursorProvider) Send(ctx context.Context, req Request) (Response, error
 	)
 
 	// Step 2: Poll the run until it reaches a terminal state.
-	pollCtx, cancel := context.WithTimeout(ctx, CursorPollTimeout)
+	pollCtx, cancel := context.WithTimeout(ctx, p.pollTimeout)
 	defer cancel()
 
-	ticker := time.NewTicker(CursorPollInterval)
+	ticker := time.NewTicker(p.pollInterval)
 	defer ticker.Stop()
 
 	for {
 		select {
 		case <-pollCtx.Done():
+			// Abandonment without cancellation leaves the metered run working
+			// on output nobody will read — nothing in the platform re-polls a
+			// run by ID. Best-effort cancel is the honest cost posture
+			// (spec 2026-12-23 amendment 7).
+			p.cancelRun(agentID, runID)
+
 			return Response{
 				ProviderRef: agentID,
 				Status:      "pending",
 				Raw: map[string]any{
-					"agent_id": agentID,
-					"run_id":   runID,
-					"status":   "running",
-					"message":  "agent still running — poll timed out",
-					"url":      createResp.Agent.URL,
+					cursorRawKeyAgentID: agentID,
+					cursorRawKeyRunID:   runID,
+					rawKeyStatus:        cursorStatusRunning,
+					rawKeyMessage:       "agent still running — poll timed out",
+					cursorRawKeyURL:     createResp.Agent.URL,
 				},
-			}, fmt.Errorf("cursor: run %s did not complete within %s", runID, CursorPollTimeout)
+			}, fmt.Errorf("cursor: run %s did not complete within %s", runID, p.pollTimeout)
 		case <-ticker.C:
 			current, err := p.getRun(pollCtx, agentID, runID)
 			if err != nil {
@@ -272,6 +288,42 @@ func (p *CursorProvider) Send(ctx context.Context, req Request) (Response, error
 			}
 		}
 	}
+}
+
+// cancelRun best-effort cancels an abandoned run through the control API in
+// a detached short-timeout context — the polling context is already expired
+// at abandonment time. A race with natural completion returns the API's 409
+// run_not_cancellable, which is benign by design; failures log and never
+// block the return path.
+func (p *CursorProvider) cancelRun(agentID, runID string) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	endpoint := p.baseURL + "/agents/" + agentID + "/runs/" + runID + "/cancel"
+
+	httpReq, err := newValidatedHTTPRequest(ctx, http.MethodPost, endpoint, nil)
+	if err != nil {
+		slog.Warn("cursor: cancel run request construction failed", "agent_id", agentID, "run_id", runID, "error", err)
+		return
+	}
+
+	httpReq.Header.Set("Content-Type", "application/json")
+	httpReq.SetBasicAuth(p.apiKey, "")
+
+	resp, err := p.httpClient.Do(httpReq) // #nosec G704 -- endpoint validated by newValidatedHTTPRequest
+	if err != nil {
+		slog.Warn("cursor: cancel run failed — meter may continue briefly", "agent_id", agentID, "run_id", runID, "error", err)
+		return
+	}
+
+	defer func() { _ = resp.Body.Close() }()
+
+	if resp.StatusCode == http.StatusOK || resp.StatusCode == http.StatusConflict {
+		slog.Info("cursor: abandoned run cancelled", "agent_id", agentID, "run_id", runID, "status", resp.StatusCode)
+		return
+	}
+
+	slog.Warn("cursor: cancel run unexpected status", "agent_id", agentID, "run_id", runID, "status", resp.StatusCode)
 }
 
 // createAgent sends POST /v1/agents to create a new Cursor agent.

@@ -14,6 +14,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgtype"
+	"golang.org/x/sync/singleflight"
 
 	"github.com/jedafe/japa/internal/ai"
 	"github.com/jedafe/japa/internal/config"
@@ -39,6 +40,7 @@ type intelComposeInternalLinkProvider struct {
 	cacheRows   []gen.ListInternalLinkCandidatesRow
 	cacheUntil  time.Time
 	cacheLoaded bool
+	loadGroup   singleflight.Group
 }
 
 const (
@@ -119,16 +121,32 @@ func (p *intelComposeInternalLinkProvider) corpus(ctx context.Context) ([]gen.Li
 	}
 	p.mu.Unlock()
 
-	rows, err := p.queries.ListInternalLinkCandidates(ctx, intelLinkCorpusLimit)
+	// Expired-cache misses singleflight: concurrent compositions share one
+	// corpus reload instead of stampeding the same bounded query. The key is
+	// fixed — there is exactly one corpus. The flight only populates the
+	// cache; every caller still reads out through the copy path below, so
+	// no caller ever shares backing arrays with the cache or each other.
+	_, err, _ := p.loadGroup.Do("corpus", func() (any, error) {
+		rows, qerr := p.queries.ListInternalLinkCandidates(ctx, intelLinkCorpusLimit)
+		if qerr != nil {
+			return nil, fmt.Errorf("list internal-link candidates: %w", qerr)
+		}
+
+		p.mu.Lock()
+
+		p.cacheRows = append([]gen.ListInternalLinkCandidatesRow(nil), rows...)
+		p.cacheUntil = time.Now().Add(intelLinkCorpusTTL)
+		p.cacheLoaded = true
+		p.mu.Unlock()
+
+		return nil, nil
+	})
 	if err != nil {
-		return nil, fmt.Errorf("list internal-link candidates: %w", err)
+		return nil, err
 	}
 
 	p.mu.Lock()
-
-	p.cacheRows = append([]gen.ListInternalLinkCandidatesRow(nil), rows...)
-	p.cacheUntil = now.Add(intelLinkCorpusTTL)
-	p.cacheLoaded = true
+	rows := append([]gen.ListInternalLinkCandidatesRow(nil), p.cacheRows...)
 	p.mu.Unlock()
 
 	return rows, nil

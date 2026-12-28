@@ -458,3 +458,54 @@ func TestDevinProvider_SuspendedWithoutOutputFails(t *testing.T) {
 		t.Fatalf("error must name the cause, got: %v", err)
 	}
 }
+
+func TestDevinProvider_TerminatesAbandonedSession(t *testing.T) {
+	t.Parallel()
+
+	deleted := new(atomic.Bool)
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v3/organizations/org-test/sessions":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"session_id": "sid-orphan",
+				"status":     "new",
+				"url":        "https://app.devin.ai/sessions/sid-orphan",
+			})
+		case "/v3/organizations/org-test/sessions/sid-orphan":
+			if r.Method == http.MethodDelete {
+				deleted.Store(true)
+				w.WriteHeader(http.StatusOK)
+
+				return
+			}
+
+			// The session never terminates on its own — the poll must time out.
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"session_id": "sid-orphan",
+				"status":     "running",
+				"url":        "https://app.devin.ai/sessions/sid-orphan",
+			})
+		default:
+			t.Fatalf("unexpected path: %s", r.URL.Path)
+		}
+	}))
+	defer server.Close()
+
+	p := NewDevinProvider("devin-test", "cog_test", server.URL+"/v3/organizations/org-test", "")
+	p.httpClient.Timeout = 5 * time.Second
+	p.pollInterval = 10 * time.Millisecond
+	p.pollTimeout = 50 * time.Millisecond
+
+	_, err := p.Send(t.Context(), Request{
+		Category: assistCategory,
+		Payload:  map[string]any{"prompt": "write a blog post"},
+	})
+	if err == nil {
+		t.Fatal("expected a poll-timeout error")
+	}
+
+	if !deleted.Load() {
+		t.Fatal("abandoned session was not terminated — the meter keeps running on output nobody will read")
+	}
+}

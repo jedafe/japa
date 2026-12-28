@@ -2896,7 +2896,7 @@ func NewServer(database *db.DB, cfg *config.Config) *chi.Mux {
 	// degrades every promoter to pre-composition stub behavior with zero spend.
 	studioGuideComposer := promoter.NewGuideComposer(
 		&intelMeteredAIGateway{inner: aiDispatcher, usage: intelAIUsage},
-		time.Duration(settingsService.GetIntOr(context.Background(), "intel.composition_timeout_seconds", 780))*time.Second,
+		time.Duration(settingsService.GetIntOr(context.Background(), "intel.composition_timeout_seconds", 960))*time.Second,
 		promoter.WithComposerModel(settingsService.GetStringOr(context.Background(), "ai.model.default.content_generation", "")),
 		promoter.WithComposerInternalLinkProvider(&intelComposeInternalLinkProvider{queries: gen.New(database.Reader)}),
 		promoter.WithComposerImageProvider(&intelComposeStockImageProvider{stock: stockService, media: mediaService, uploaderID: intelDefaultAuthorID}),

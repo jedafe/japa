@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"math/rand/v2"
 	"os"
 	"strconv"
 	"strings"
@@ -21,11 +22,25 @@ import (
 // instead of letting exponential retries keep the rate limit hot.
 var ErrUpstreamRateLimited = errors.New("worker: upstream rate limited")
 
+// specBackoffSchedule is the platform retry backoff schedule decided in
+// JEOS sections/11-job-queue-asynq.md — indexed by completed-retry count
+// (asynq passes n=0 for the first retry). The 24hr tail bounds worst-case
+// redelivery under the 6-retry ceiling.
+var specBackoffSchedule = []time.Duration{
+	1 * time.Minute,
+	5 * time.Minute,
+	20 * time.Minute,
+	1 * time.Hour,
+	4 * time.Hour,
+	24 * time.Hour,
+}
+
 // retryDelay backs off hard on upstream rate-limit errors — default
 // exponential retries restart within seconds and keep the provider's
 // rate limit saturated (a 76k-task enrichment backlog can otherwise
-// re-ban the egress IP indefinitely). Other errors keep the standard
-// exponential backoff.
+// re-ban the egress IP indefinitely). Other errors follow the Section 11
+// schedule — asynq's seconds-scale exponential default re-collides with
+// minute-scale generation turns and was never the spec'd behavior.
 func retryDelay(n int, e error, t *asynq.Task) time.Duration {
 	if errors.Is(e, ErrUpstreamRateLimited) {
 		return 10 * time.Minute
@@ -42,7 +57,12 @@ func retryDelay(n int, e error, t *asynq.Task) time.Duration {
 		return 2 * time.Minute
 	}
 
-	return asynq.DefaultRetryDelayFunc(n, e, t)
+	delay := specBackoffSchedule[min(n, len(specBackoffSchedule)-1)]
+
+	// ±10% jitter smooths herd retries after a shared dependency blip.
+	jitter := time.Duration(float64(delay) * 0.2 * (rand.Float64() - 0.5)) // #nosec G404 -- retry jitter is not security-sensitive
+
+	return delay + jitter
 }
 
 // permanentTaskError is a ServeMux middleware that downgrades
