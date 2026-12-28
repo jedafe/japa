@@ -6,6 +6,11 @@ on:
       sha:
         description: 'Commit SHA to promote (blank = last staging build)'
         required: false
+      api_only:
+        description: 'Skip frontend rebuilds — promote and deploy only the api'
+        type: boolean
+        required: false
+        default: false
 
 # Manual production deploy — the dispatch click is the promotion gate.
 #
@@ -51,6 +56,7 @@ jobs:
             registry-ci.japa.to:5443/japa-api:${{ inputs.sha || 'staging' }}
 
   build-frontends:
+    if: ${{ !inputs.api_only }}
     runs-on: ubuntu-latest
     environment: production
     steps:
@@ -72,6 +78,7 @@ jobs:
           PUBLIC_JC_ENV: ${{ vars.PUBLIC_JC_ENV }}
           PUBLIC_JC_SITE_URL: ${{ vars.PUBLIC_JC_SITE_URL }}
           PUBLIC_JC_GLITCHTIP_DSN: ${{ vars.PUBLIC_JC_GLITCHTIP_DSN }}
+          PUBLIC_JC_RELEASE_SHA: ${{ inputs.sha || github.sha }}
           PUBLIC_MAIN_ORIGIN: ${{ vars.PUBLIC_MAIN_ORIGIN }}
           PUBLIC_ADMIN_ORIGIN: ${{ vars.PUBLIC_ADMIN_ORIGIN }}
           PUBLIC_DOCS_ORIGIN: ${{ vars.PUBLIC_DOCS_ORIGIN }}
@@ -86,7 +93,7 @@ jobs:
           set -u
           ARGS=""
           for V in PUBLIC_JC_API_URL PUBLIC_JC_COOKIE_PREFIX PUBLIC_JC_WS_URL PUBLIC_JC_ENV \
-                   PUBLIC_JC_SITE_URL PUBLIC_JC_GLITCHTIP_DSN \
+                   PUBLIC_JC_SITE_URL PUBLIC_JC_GLITCHTIP_DSN PUBLIC_JC_RELEASE_SHA \
                    PUBLIC_MAIN_ORIGIN PUBLIC_ADMIN_ORIGIN PUBLIC_DOCS_ORIGIN \
                    PUBLIC_JC_ACADEMY_ORIGIN PUBLIC_JC_UMAMI_URL \
                    PUBLIC_JC_UMAMI_SITE_ID PUBLIC_JC_UMAMI_SITE_ID_ADMIN \
@@ -140,7 +147,9 @@ jobs:
 
   deploy-production:
     needs: [promote-api, build-frontends]
-    if: needs.promote-api.result == 'success' && needs.build-frontends.result == 'success'
+    # always(): in api_only mode build-frontends is *skipped*, and GitHub skips
+    # downstream jobs whose needs did not run unless the condition opts out.
+    if: always() && needs.promote-api.result == 'success' && (inputs.api_only || needs.build-frontends.result == 'success')
     runs-on: ubuntu-latest
     environment: production
     steps:
@@ -148,16 +157,21 @@ jobs:
         run: 'curl -fsS -X POST -H "Authorization: Bearer ${{ secrets.COOLIFY_TOKEN }}" "${{ secrets.COOLIFY_WEBHOOK_API }}"'
 
       - name: Deploy main
+        if: ${{ !inputs.api_only }}
         run: 'curl -fsS -X POST -H "Authorization: Bearer ${{ secrets.COOLIFY_TOKEN }}" "${{ secrets.COOLIFY_WEBHOOK_MAIN }}"'
 
       - name: Deploy admin
+        if: ${{ !inputs.api_only }}
         run: 'curl -fsS -X POST -H "Authorization: Bearer ${{ secrets.COOLIFY_TOKEN }}" "${{ secrets.COOLIFY_WEBHOOK_ADMIN }}"'
 
       - name: Deploy control
+        if: ${{ !inputs.api_only }}
         run: 'curl -fsS -X POST -H "Authorization: Bearer ${{ secrets.COOLIFY_TOKEN }}" "${{ secrets.COOLIFY_WEBHOOK_CONTROL }}"'
 
       - name: Deploy academy
+        if: ${{ !inputs.api_only }}
         run: 'curl -fsS -X POST -H "Authorization: Bearer ${{ secrets.COOLIFY_TOKEN }}" "${{ secrets.COOLIFY_WEBHOOK_ACADEMY }}"'
 
       - name: Deploy docs
+        if: ${{ !inputs.api_only }}
         run: 'curl -fsS -X POST -H "Authorization: Bearer ${{ secrets.COOLIFY_TOKEN }}" "${{ secrets.COOLIFY_WEBHOOK_DOCS }}"'
