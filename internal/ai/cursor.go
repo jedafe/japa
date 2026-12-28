@@ -224,7 +224,10 @@ func (p *CursorProvider) Send(ctx context.Context, req Request) (Response, error
 			// on output nobody will read — nothing in the platform re-polls a
 			// run by ID. Best-effort cancel is the honest cost posture
 			// (spec 2026-12-23 amendment 7).
-			p.cancelRun(agentID, runID)
+			// Async: cleanup never delays the return path — the detached
+			// context inside cancelRun bounds the attempt, and loss on
+			// shutdown is already part of the best-effort contract.
+			go p.cancelRun(agentID, runID) // #nosec G118 -- detached cleanup must outlive the request context, which is already expired at abandonment time
 
 			return Response{
 				ProviderRef: agentID,

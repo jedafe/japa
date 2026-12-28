@@ -341,7 +341,10 @@ func (p *DevinProvider) Send(ctx context.Context, req Request) (Response, error)
 // more on output nobody will read. Best-effort termination is the honest
 // cost posture (spec 2026-12-23 amendment 7).
 func (p *DevinProvider) abandonSession(session devinSessionResponse) (Response, error) {
-	p.terminateSession(session.SessionID)
+	// Async: cleanup never delays the return path — the detached context
+	// inside terminateSession bounds the attempt, and loss on shutdown is
+	// already part of the best-effort contract.
+	go p.terminateSession(session.SessionID) // #nosec G118 -- detached cleanup must outlive the request context, which is already expired at abandonment/harvest time
 
 	return Response{
 		ProviderRef: session.SessionID,
@@ -559,7 +562,9 @@ func (p *DevinProvider) buildSuccessResponse(ctx context.Context, session devinS
 	// Harvest completes the session's purpose (spec 2026-12-23 amendment 8):
 	// nothing re-polls or resumes it, so every further second on the
 	// provider's meter is waste — terminal-state DELETEs are benign no-ops.
-	p.terminateSession(session.SessionID)
+	// Async: the harvest is the latency-sensitive success path and the
+	// cleanup is best-effort by design, so it must not block the return.
+	go p.terminateSession(session.SessionID) // #nosec G118 -- detached cleanup must outlive the request context, which is already expired at abandonment/harvest time
 
 	return Response{
 		ProviderRef: session.SessionID,
@@ -584,7 +589,7 @@ func (p *DevinProvider) buildSuccessResponseWithOutput(session devinSessionRespo
 	raw["reply"] = output
 
 	// Harvest completes the session's purpose — see buildSuccessResponse.
-	p.terminateSession(session.SessionID)
+	go p.terminateSession(session.SessionID) // #nosec G118 -- detached cleanup must outlive the request context, which is already expired at abandonment/harvest time
 
 	return Response{
 		ProviderRef: session.SessionID,

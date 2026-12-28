@@ -1,6 +1,7 @@
 package worker
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"testing"
@@ -64,5 +65,48 @@ func TestRetryDelayFollowsSpecSchedule(t *testing.T) {
 	// asynq's unbounded exponential growth.
 	if got := retryDelay(9, errors.New("boom"), asynq.NewTask("intel:extract", nil)); got > 27*time.Hour {
 		t.Errorf("deep-retry delay %v must clamp near 24hr", got)
+	}
+}
+
+func TestPermanentTaskErrorDowngradesConfigurationFailures(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name string
+		err  error
+	}{
+		{"no providers registered", errors.New("ai: no providers registered for category \"content_generation\"")},
+		{"chain-wide auth rejection", errors.New("ai: all providers for category \"content_generation\" failed: devin: 401: ai: all providers rejected their credentials")},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			handler := permanentTaskError(asynq.HandlerFunc(func(_ context.Context, _ *asynq.Task) error {
+				return tc.err
+			}))
+
+			err := handler.ProcessTask(t.Context(), asynq.NewTask("test:permanent", nil))
+			if !errors.Is(err, asynq.SkipRetry) {
+				t.Errorf("%v not downgraded to SkipRetry — dead-configuration tasks would burn the full retry budget", tc.err)
+			}
+		})
+	}
+
+	// Transient failures must pass through untouched — the middleware is a
+	// narrow channel, not a blanket archiver.
+	transient := errors.New("connection reset by peer")
+	handler := permanentTaskError(asynq.HandlerFunc(func(_ context.Context, _ *asynq.Task) error {
+		return transient
+	}))
+
+	err := handler.ProcessTask(t.Context(), asynq.NewTask("test:transient", nil))
+	if errors.Is(err, asynq.SkipRetry) {
+		t.Error("transient error wrongly downgraded to SkipRetry")
+	}
+
+	if !errors.Is(err, transient) {
+		t.Errorf("transient error mutated: %v", err)
 	}
 }

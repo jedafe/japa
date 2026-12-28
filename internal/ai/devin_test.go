@@ -16,6 +16,22 @@ import (
 	"time"
 )
 
+// waitForCondition polls cond until it holds or the deadline passes — the
+// termination/cancellation regression assertions need this because cleanup
+// is deliberately async so it never blocks the harvest return path.
+func waitForCondition(cond func() bool, timeout time.Duration) bool {
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		if cond() {
+			return true
+		}
+
+		time.Sleep(2 * time.Millisecond)
+	}
+
+	return cond()
+}
+
 func TestDevinProvider_Send_StructuredOutput(t *testing.T) {
 	pollCount := new(atomic.Int32)
 	deleted := new(atomic.Bool)
@@ -115,7 +131,7 @@ func TestDevinProvider_Send_StructuredOutput(t *testing.T) {
 		t.Errorf("poll count = %d, want at least 2", pollCount.Load())
 	}
 
-	if !deleted.Load() {
+	if !waitForCondition(deleted.Load, 2*time.Second) {
 		t.Error("harvested session was not terminated — the meter keeps running on captured output (amendment 8)")
 	}
 }
@@ -518,7 +534,7 @@ func TestDevinProvider_TerminatesAbandonedSession(t *testing.T) {
 		t.Fatal("expected a poll-timeout error")
 	}
 
-	if !deleted.Load() {
+	if !waitForCondition(deleted.Load, 2*time.Second) {
 		t.Fatal("abandoned session was not terminated — the meter keeps running on output nobody will read")
 	}
 }

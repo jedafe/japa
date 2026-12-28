@@ -13,6 +13,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -803,5 +804,19 @@ func TestBreakerBillingErrorCoolsLongAndConcurrencyShort(t *testing.T) {
 
 	if remaining <= 0 {
 		t.Error("concurrency cap did not cool at all")
+	}
+}
+
+func TestAuthRejectedSentinelMessageIsStable(t *testing.T) {
+	t.Parallel()
+
+	// worker.permanentTaskError matches this message by substring across the
+	// package boundary — errors.Is cannot cross it (internal/ai imports
+	// worker, the reverse would cycle). Rewording the sentinel without
+	// updating the middleware silently re-enables 6-retry × 29h burn loops
+	// for dead credentials. If this test fails after a deliberate rewording,
+	// update internal/worker/server.go in the same commit.
+	if !strings.Contains(ErrProvidersAuthRejected.Error(), "all providers rejected their credentials") {
+		t.Errorf("sentinel message drifted from the worker middleware contract: %q", ErrProvidersAuthRejected.Error())
 	}
 }
