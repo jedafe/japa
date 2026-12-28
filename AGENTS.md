@@ -26,7 +26,7 @@ Start per app: `cd apps/<app> && bunx vite dev --port <port>`. Backend API targe
 
 ## VPS disk hygiene (shared dev VPS)
 
-The dev VPS disk filled to 100% once (2026-12-18) primarily from `~/.cache/go-build` (45GB). Remediation in place: a user-level Devin `SessionEnd` hook (`~/.config/devin/scripts/clean-go-cache.sh`) trims the cache when it exceeds 2GB, plus a pre-existing weekly cron (`crontab -l`) as a backstop. If disk pressure recurs, check `docker system df` and `du -sh ~/.cache/go-build` first; `go clean -cache` is always safe to run manually.
+The dev VPS disk filled to 100% twice — once (2026-12-18) primarily from `~/.cache/go-build` (45GB), and again (2026-12-28) mid-session from go-build cache regrowth (16GB — the hook only fires at session end) plus docker build cache (12.7GB), which broke Coolify deployments with errno=28. Remediation in place: a user-level Devin `SessionEnd` hook (`~/.config/devin/scripts/clean-go-cache.sh`) trims the go cache when it exceeds 2GB, plus a pre-existing weekly cron (`crontab -l`) as a backstop. If disk pressure recurs, check `docker system df` and `du -sh ~/.cache/go-build` first; `go clean -cache` and `docker builder prune -f` are always safe to run manually — the build cache is regenerable, it only slows the next build. Do NOT prune docker volumes blindly: they hold the live dev/production databases.
 
 ## Integration test hygiene (DB-backed tests)
 
