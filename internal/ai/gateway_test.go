@@ -15,6 +15,7 @@ import (
 	"net/http/httptest"
 	"sync/atomic"
 	"testing"
+	"time"
 )
 
 const (
@@ -552,5 +553,255 @@ func TestDispatcherCategoryCacheVersionUsesSuppliedRevision(t *testing.T) {
 
 	if got := d.CategoryCacheVersion(systemOneTestClassificationCategory); got != "revision-b" {
 		t.Fatalf("CategoryCacheVersion after replacement = %q, want revision-b", got)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Circuit breaker (sections/20-ai-core.md 2026-12-28 amendment)
+// ---------------------------------------------------------------------------
+
+const (
+	breakerTestDeadProvider   = "dead"
+	breakerTestBackupProvider = "backup"
+)
+
+func TestBreakerAuthRejectionCoolsImmediately(t *testing.T) {
+	t.Parallel()
+
+	d := NewDispatcher()
+
+	authErr := &HTTPStatusError{Provider: breakerTestDeadProvider, Status: 401, Body: "invalid token"}
+	dead := &mockProvider{
+		name: breakerTestDeadProvider,
+		sendFn: func(_ context.Context, _ Request) (Response, error) {
+			return Response{}, authErr
+		},
+	}
+	healthy := &mockProvider{name: "healthy"}
+
+	d.RegisterProvider("content_generation", dead)
+	d.RegisterProvider("content_generation", healthy)
+
+	// First dispatch: dead fails auth, failover succeeds.
+	if _, err := d.Dispatch(t.Context(), "content_generation", Request{Payload: map[string]any{cursorPayloadKeyPrompt: "x"}}); err != nil {
+		t.Fatalf("first dispatch: %v", err)
+	}
+
+	if dead.sendCallCount != 1 {
+		t.Fatalf("dead provider calls = %d, want 1", dead.sendCallCount)
+	}
+
+	// Second dispatch: the dead provider must be skipped entirely — cooled.
+	if _, err := d.Dispatch(t.Context(), "content_generation", Request{Payload: map[string]any{cursorPayloadKeyPrompt: "x"}}); err != nil {
+		t.Fatalf("second dispatch: %v", err)
+	}
+
+	if dead.sendCallCount != 1 {
+		t.Errorf("auth-dead provider was retried inside its cooldown: calls = %d", dead.sendCallCount)
+	}
+
+	if healthy.sendCallCount != 2 {
+		t.Errorf("healthy provider calls = %d, want 2", healthy.sendCallCount)
+	}
+}
+
+func TestBreakerConsecutiveFailureThreshold(t *testing.T) {
+	t.Parallel()
+
+	d := NewDispatcher()
+
+	flaky := &mockProvider{
+		name: "flaky",
+		sendFn: func(_ context.Context, _ Request) (Response, error) {
+			return Response{}, errors.New("transport reset")
+		},
+	}
+	backup := &mockProvider{name: breakerTestBackupProvider}
+
+	d.RegisterProvider("cat", flaky)
+	d.RegisterProvider("cat", backup)
+
+	// Three failing dispatches cross the threshold.
+	for i := range 3 {
+		if _, err := d.Dispatch(t.Context(), "cat", Request{Payload: map[string]any{cursorPayloadKeyPrompt: "x"}}); err != nil {
+			t.Fatalf("dispatch %d: %v", i, err)
+		}
+	}
+
+	if flaky.sendCallCount != 3 {
+		t.Fatalf("flaky calls = %d, want 3", flaky.sendCallCount)
+	}
+
+	// Fourth: flaky is cooled and must not be tried.
+	if _, err := d.Dispatch(t.Context(), "cat", Request{Payload: map[string]any{cursorPayloadKeyPrompt: "x"}}); err != nil {
+		t.Fatalf("fourth dispatch: %v", err)
+	}
+
+	if flaky.sendCallCount != 3 {
+		t.Errorf("cooled provider retried: calls = %d", flaky.sendCallCount)
+	}
+}
+
+func TestBreakerRequestShaped4xxNeverCools(t *testing.T) {
+	t.Parallel()
+
+	d := NewDispatcher()
+
+	picky := &mockProvider{
+		name: "picky",
+		sendFn: func(_ context.Context, _ Request) (Response, error) {
+			return Response{}, &HTTPStatusError{Provider: "picky", Status: 422, Body: "bad request shape"}
+		},
+	}
+
+	d.RegisterProvider("cat", picky)
+
+	for range 5 {
+		_, _ = d.Dispatch(t.Context(), "cat", Request{Payload: map[string]any{cursorPayloadKeyPrompt: "x"}})
+	}
+
+	// A request-shaped rejection says nothing about provider health — every
+	// dispatch still reaches the provider.
+	if picky.sendCallCount != 5 {
+		t.Errorf("422s must never cool the provider: calls = %d, want 5", picky.sendCallCount)
+	}
+}
+
+func TestBreakerAllCooledHalfOpenProbe(t *testing.T) {
+	t.Parallel()
+
+	d := NewDispatcher()
+
+	dead := &mockProvider{
+		name: breakerTestDeadProvider,
+		sendFn: func(_ context.Context, _ Request) (Response, error) {
+			return Response{}, &HTTPStatusError{Provider: breakerTestDeadProvider, Status: 401, Body: "invalid"}
+		},
+	}
+
+	d.RegisterProvider("cat", dead)
+
+	// First dispatch cools the only provider.
+	_, _ = d.Dispatch(t.Context(), "cat", Request{Payload: map[string]any{cursorPayloadKeyPrompt: "x"}})
+
+	if dead.sendCallCount != 1 {
+		t.Fatalf("dead calls = %d, want 1", dead.sendCallCount)
+	}
+
+	// With every chain member cooled, the half-open probe still tries —
+	// guaranteed failure is never the correct answer to recovery uncertainty.
+	_, _ = d.Dispatch(t.Context(), "cat", Request{Payload: map[string]any{cursorPayloadKeyPrompt: "x"}})
+
+	if dead.sendCallCount != 2 {
+		t.Errorf("half-open probe did not fire: calls = %d, want 2", dead.sendCallCount)
+	}
+}
+
+func TestBreakerSuccessResetsFailureMemory(t *testing.T) {
+	t.Parallel()
+
+	d := NewDispatcher()
+
+	calls := 0
+
+	flaky := &mockProvider{
+		name: "flaky",
+		sendFn: func(_ context.Context, _ Request) (Response, error) {
+			calls++
+			if calls == 2 {
+				return Response{Status: ToolCallStatusSuccess}, nil
+			}
+
+			return Response{}, errors.New("transport reset")
+		},
+	}
+
+	d.RegisterProvider("cat", flaky)
+
+	// fail, success, fail, fail — the success must reset the counter so two
+	// post-success failures alone cannot reach the threshold.
+	for range 4 {
+		_, _ = d.Dispatch(t.Context(), "cat", Request{Payload: map[string]any{cursorPayloadKeyPrompt: "x"}})
+	}
+
+	if flaky.sendCallCount != 4 {
+		t.Errorf("provider cooled despite intervening success: calls = %d, want 4", flaky.sendCallCount)
+	}
+}
+
+func TestDispatchAllAuthFailuresCarrySentinel(t *testing.T) {
+	t.Parallel()
+
+	d := NewDispatcher()
+
+	dead := &mockProvider{
+		name: breakerTestDeadProvider,
+		sendFn: func(_ context.Context, _ Request) (Response, error) {
+			return Response{}, &HTTPStatusError{Provider: breakerTestDeadProvider, Status: 401, Body: "invalid"}
+		},
+	}
+
+	d.RegisterProvider("cat", dead)
+
+	_, err := d.Dispatch(t.Context(), "cat", Request{Payload: map[string]any{cursorPayloadKeyPrompt: "x"}})
+	if !errors.Is(err, ErrProvidersAuthRejected) {
+		t.Errorf("auth-universal failure must carry the permanent sentinel, got: %v", err)
+	}
+}
+
+func TestBreakerBillingErrorCoolsLongAndConcurrencyShort(t *testing.T) {
+	t.Parallel()
+
+	d := NewDispatcher()
+
+	billingDead := &mockProvider{
+		name: "billing-dead",
+		sendFn: func(_ context.Context, _ Request) (Response, error) {
+			return Response{}, &BillingStateError{Provider: "billing-dead", Detail: "out_of_credits"}
+		},
+	}
+	backup := &mockProvider{name: breakerTestBackupProvider}
+
+	d.RegisterProvider("cat", billingDead)
+	d.RegisterProvider("cat", backup)
+
+	// One billing rejection must cool immediately — no threshold counting.
+	if _, err := d.Dispatch(t.Context(), "cat", Request{Payload: map[string]any{cursorPayloadKeyPrompt: "x"}}); err != nil {
+		t.Fatalf("first dispatch: %v", err)
+	}
+
+	if _, err := d.Dispatch(t.Context(), "cat", Request{Payload: map[string]any{cursorPayloadKeyPrompt: "x"}}); err != nil {
+		t.Fatalf("second dispatch: %v", err)
+	}
+
+	if billingDead.sendCallCount != 1 {
+		t.Errorf("billing-dead provider retried inside cooldown: calls = %d, want 1", billingDead.sendCallCount)
+	}
+
+	// A concurrency-cap error must cool rate-limit-class, not auth-class:
+	// the cap heals as in-flight sessions finish.
+	d2 := NewDispatcher()
+
+	capped := &mockProvider{
+		name: "capped",
+		sendFn: func(_ context.Context, _ Request) (Response, error) {
+			return Response{}, &ConcurrencyLimitError{Provider: "capped", Detail: "total_session_limit_exceeded"}
+		},
+	}
+
+	d2.RegisterProvider("cat", capped)
+	_, _ = d2.Dispatch(t.Context(), "cat", Request{Payload: map[string]any{cursorPayloadKeyPrompt: "x"}})
+
+	d2.breakerMu.Lock()
+	until := d2.breakerFor("capped").cooledUntil
+	d2.breakerMu.Unlock()
+
+	remaining := time.Until(until)
+	if remaining > breakerRateLimitCooldown+time.Second {
+		t.Errorf("concurrency cap cooled %v — beyond the rate-limit-class window", remaining)
+	}
+
+	if remaining <= 0 {
+		t.Error("concurrency cap did not cool at all")
 	}
 }

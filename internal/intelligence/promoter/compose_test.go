@@ -749,3 +749,103 @@ func TestComposeSourceGroundedTopicDoesNotUseWebSearch(t *testing.T) {
 		t.Fatal("source-grounded composition must not broaden into web search")
 	}
 }
+
+// sequenceComposerGateway scripts a different response per call — the
+// feedback-retry tests need first-defective-then-corrected sequencing.
+type sequenceComposerGateway struct {
+	responses []string
+	calls     []ai.ChatWithToolsRequest
+}
+
+func (s *sequenceComposerGateway) ChatWithTools(_ context.Context, _ string, req ai.ChatWithToolsRequest) (ai.ChatWithToolsResponse, error) {
+	s.calls = append(s.calls, req)
+
+	idx := len(s.calls) - 1
+	if idx >= len(s.responses) {
+		idx = len(s.responses) - 1
+	}
+
+	return ai.ChatWithToolsResponse{Content: s.responses[idx]}, nil
+}
+
+func TestComposeFeedbackRetryConvertsThinDraft(t *testing.T) {
+	t.Parallel()
+
+	thin := "A short thin body.\n" + supplementDelimiter + "\n{}"
+	corrected := comprehensiveBody() + "\n" + supplementDelimiter + "\n{}"
+
+	gw := &sequenceComposerGateway{responses: []string{thin, corrected}}
+
+	c := NewGuideComposer(gw, time.Minute)
+	c.contexts = nil
+
+	result, err := c.Compose(context.Background(), ComposeInput{
+		EntityType: testEntityScholarship,
+		Title:      "Chevening Scholarships",
+		Extraction: extractor.Extraction{},
+		SourceURL:  "https://www.chevening.org/",
+		Schema:     schemas.Scholarship,
+	})
+	if err != nil {
+		t.Fatalf("feedback retry should convert the thin draft: %v", err)
+	}
+
+	if !strings.Contains(result.Body, "## Eligibility") {
+		t.Error("corrected body missing sections")
+	}
+
+	if len(gw.calls) != 2 {
+		t.Fatalf("gateway calls = %d, want exactly 2 (initial + one feedback retry)", len(gw.calls))
+	}
+
+	// The retry carries the defective output as the assistant turn and the
+	// feedback as the final user turn — the edit-not-rewrite contract.
+	retry := gw.calls[1]
+
+	var assistantSeen bool
+
+	for _, msg := range retry.Messages {
+		if msg.Role == "assistant" && strings.Contains(msg.Content, "short thin body") {
+			assistantSeen = true
+		}
+	}
+
+	if !assistantSeen {
+		t.Error("retry messages missing the defective output as assistant turn")
+	}
+
+	last := retry.Messages[len(retry.Messages)-1]
+	if last.Role != "user" || !strings.Contains(last.Content, "failed validation") {
+		t.Errorf("final retry message should be the validation feedback, got role=%q", last.Role)
+	}
+
+	if !strings.Contains(last.Content, "words") {
+		t.Error("feedback should name the substance floor failure")
+	}
+}
+
+func TestComposeFeedbackRetryFailsAfterOneAttempt(t *testing.T) {
+	t.Parallel()
+
+	thin := "A short thin body.\n" + supplementDelimiter + "\n{}"
+
+	gw := &sequenceComposerGateway{responses: []string{thin, thin}}
+
+	c := NewGuideComposer(gw, time.Minute)
+	c.contexts = nil
+
+	_, err := c.Compose(context.Background(), ComposeInput{
+		EntityType: testEntityScholarship,
+		Title:      "Chevening Scholarships",
+		Extraction: extractor.Extraction{},
+		SourceURL:  "https://www.chevening.org/",
+		Schema:     schemas.Scholarship,
+	})
+	if err == nil {
+		t.Fatal("persistently thin output must fail after the single feedback retry")
+	}
+
+	if len(gw.calls) != 2 {
+		t.Errorf("gateway calls = %d, want exactly 2 — no third blind attempt", len(gw.calls))
+	}
+}

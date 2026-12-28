@@ -9,6 +9,8 @@ import (
 	"fmt"
 	"log/slog"
 
+	"github.com/hibiken/asynq"
+
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/jedafe/japa/internal/db/gen"
@@ -52,6 +54,14 @@ func (ce *ContentEmbedder) EmbedContent(ctx context.Context, contentID [16]byte,
 			// permanent configuration gap.
 			slog.Warn("ai:embedder: no embedding provider registered, skipping")
 			return nil
+		}
+
+		if IsProviderAuthError(err) {
+			// A rejected credential is a permanent-until-rotated
+			// configuration error: immediate task archival instead of six
+			// retry attempts spread over 29 hours per content item. The
+			// failure stays visible (archived as failed) without the noise.
+			return fmt.Errorf("ai:embedder: generating embedding: %w: %w", err, asynq.SkipRetry)
 		}
 
 		return fmt.Errorf("ai:embedder: generating embedding: %w", err)

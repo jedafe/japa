@@ -56,6 +56,31 @@ func IsProviderAuthError(err error) bool {
 	return false
 }
 
+// BillingStateError marks failures caused by the provider account's billing
+// or quota state (out of credits, payment declined, org usage caps) —
+// permanent on billing timescales, so the breaker cools the provider
+// auth-class rather than counting transient failures.
+type BillingStateError struct {
+	Provider string
+	Detail   string
+}
+
+func (e *BillingStateError) Error() string {
+	return fmt.Sprintf("%s: billing/quota state rejection: %s", e.Provider, e.Detail)
+}
+
+// ConcurrencyLimitError marks failures caused by the provider's concurrent-
+// session cap — transient on the timescale of in-flight sessions finishing,
+// so the breaker cools rate-limit-class rather than auth-class.
+type ConcurrencyLimitError struct {
+	Provider string
+	Detail   string
+}
+
+func (e *ConcurrencyLimitError) Error() string {
+	return fmt.Sprintf("%s: concurrent session limit reached: %s", e.Provider, e.Detail)
+}
+
 // IsProviderKeyRejected reports whether err is the provider rejecting the
 // credential itself (HTTP 401). 403 is deliberately excluded: providers
 // return it for scope/permission problems on an otherwise valid key (model

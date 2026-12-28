@@ -80,6 +80,8 @@ func permanentTaskError(next asynq.Handler) asynq.Handler {
 			return err
 		case strings.Contains(err.Error(), "no providers registered"):
 			return fmt.Errorf("%w: %w", err, asynq.SkipRetry)
+		case strings.Contains(err.Error(), "all providers rejected their credentials"):
+			return fmt.Errorf("%w: %w", err, asynq.SkipRetry)
 		default:
 			return err
 		}

@@ -342,7 +342,15 @@ func (c *GuideComposer) Compose(ctx context.Context, in ComposeInput) (ComposeRe
 	}
 
 	if parseErr != nil {
-		return ComposeResult{}, parseErr
+		// Exactly one feedback retry (spec 2026-12-23 amendment 9): the
+		// defective output goes back as the assistant turn with the precise
+		// validation failure named, so the correction expands/repairs rather
+		// than re-rolling blind. This converts sub-floor drafts that blind
+		// task retries would re-fail at up to triple the session cost.
+		result, parseErr = c.composeFeedbackRetry(callCtx, messages, text, parseErr, model, in, minWords)
+		if parseErr != nil {
+			return ComposeResult{}, parseErr
+		}
 	}
 
 	result.Passages = len(bundle.Passages)
@@ -376,6 +384,59 @@ const composeResearchQueryTerms = 8
 // composeImageQueryTerms bounds distilled stock-image queries — visual
 // search indexes reward terse subject keywords.
 const composeImageQueryTerms = 5
+
+// composeFeedbackRetry performs the single validation-feedback correction
+// pass of amendment 9. The defective output becomes the assistant turn so
+// the model edits what exists rather than rewriting from zero; the feedback
+// user-turn names the exact validation failure and restates the non-
+// negotiable output contract. The retry shares the caller's context budget —
+// a first attempt that consumed nearly all of it leaves no room, failing
+// exactly as the single-shot path would have.
+func (c *GuideComposer) composeFeedbackRetry(callCtx context.Context, messages []ai.ChatMessage, defective string, validationErr error, model string, in ComposeInput, minWords int) (ComposeResult, error) {
+	feedback := fmt.Sprintf(`The output above failed validation: %v.
+
+Produce the complete corrected output now. Requirements that failed or remain non-negotiable:
+- Follow the exact delimiter/structure contract from the original instructions — every required section, in order.
+- The body must exceed %d words of genuine substance. Expand thin sections with concrete, specific detail drawn from the source material — do not pad with filler or repetition.
+- Return only the corrected output in the required format; no commentary or apology.`, validationErr, minWords)
+
+	retryMessages := make([]ai.ChatMessage, 0, len(messages)+2)
+	retryMessages = append(retryMessages, messages...)
+	retryMessages = append(retryMessages,
+		ai.ChatMessage{Role: "assistant", Content: defective},
+		ai.ChatMessage{Role: "user", Content: feedback},
+	)
+
+	slog.Info("composer: validation failed — attempting feedback retry", "error", validationErr)
+
+	resp, err := c.gateway.ChatWithTools(callCtx, "content_generation", ai.ChatWithToolsRequest{
+		Messages:  retryMessages,
+		Model:     model,
+		MaxTokens: c.maxTokens,
+		OneShot:   true,
+	})
+	if err != nil {
+		return ComposeResult{}, fmt.Errorf("composer: feedback retry dispatch: %w", err)
+	}
+
+	text := strings.TrimSpace(resp.Content)
+	if text == "" {
+		return ComposeResult{}, errors.New("composer: feedback retry returned empty text")
+	}
+
+	result, parseErr := parseComposeOutput(text, in.Schema)
+	if parseErr == nil && composeWordCount(result.Body) <= minWords {
+		parseErr = fmt.Errorf("composer: feedback retry below seo substance floor: %d words, need more than %d", composeWordCount(result.Body), minWords)
+	}
+
+	if parseErr != nil {
+		return ComposeResult{}, parseErr
+	}
+
+	slog.Info("composer: feedback retry succeeded")
+
+	return result, nil
+}
 
 // buildTopicResearchBundle performs bounded external research for freeform
 // Studio topics. The search provider only discovers candidates; pages must be

@@ -11,8 +11,10 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/http"
 	"sort"
 	"sync"
+	"time"
 )
 
 // ErrNoProviders marks dispatch failures caused by no provider being
@@ -22,6 +24,14 @@ import (
 // ErrNoProviders) as non-retryable.
 var ErrNoProviders = errors.New("ai: no providers registered")
 
+// ErrProvidersAuthRejected marks the chain-wide failure mode where every
+// provider failure in a dispatch was a credential rejection — permanent
+// until keys rotate, so retries of the same task cannot succeed. worker
+// cannot errors.Is this sentinel (internal/ai imports worker — the reverse
+// would cycle); the permanentTaskError middleware matches the stable
+// message substring, the same channel ErrNoProviders already uses.
+var ErrProvidersAuthRejected = errors.New("ai: all providers rejected their credentials")
+
 // Dispatcher holds a priority-ordered list of providers per category and
 // implements circuit-breaker fallback: on failure, try the next provider
 // in order rather than failing the whole operation.
@@ -29,6 +39,9 @@ type Dispatcher struct {
 	mu                  sync.RWMutex
 	providersByCategory map[string][]Provider
 	categoryVersions    map[string]string
+
+	breakerMu sync.Mutex
+	breakers  map[string]*providerBreaker
 }
 
 // NewDispatcher creates an empty Dispatcher. Providers are registered
@@ -37,6 +50,7 @@ func NewDispatcher() *Dispatcher {
 	return &Dispatcher{
 		providersByCategory: make(map[string][]Provider),
 		categoryVersions:    make(map[string]string),
+		breakers:            make(map[string]*providerBreaker),
 	}
 }
 
@@ -322,6 +336,147 @@ func isFallbackIsolated(p Provider) bool {
 	return ok && fi.FallbackIsolated()
 }
 
+// Breaker cooldowns (spec sections/20-ai-core.md 2026-12-28 amendment).
+const (
+	breakerAuthCooldown      = 30 * time.Minute
+	breakerRateLimitCooldown = 60 * time.Second
+	breakerFailureCooldown   = 5 * time.Minute
+	breakerFailureThreshold  = 3
+)
+
+// providerBreaker is the per-provider failure memory. Auth rejections cool
+// immediately and long; rate limits cool short; transport/5xx failures count
+// toward a threshold. Request-shaped 4xx (400/404/422) never count — they
+// say something about the request, nothing about the provider.
+type providerBreaker struct {
+	consecutiveFailures int
+	cooledUntil         time.Time
+}
+
+// breakerFor returns the named provider's breaker record, creating it lazily.
+func (d *Dispatcher) breakerFor(name string) *providerBreaker {
+	b, ok := d.breakers[name]
+	if !ok {
+		b = &providerBreaker{}
+		d.breakers[name] = b
+	}
+
+	return b
+}
+
+// recordProviderSuccess resets the provider's failure memory.
+func (d *Dispatcher) recordProviderSuccess(name string) {
+	d.breakerMu.Lock()
+	defer d.breakerMu.Unlock()
+
+	b := d.breakerFor(name)
+	b.consecutiveFailures = 0
+	b.cooledUntil = time.Time{}
+}
+
+// recordProviderFailure classifies the failure and applies the cooldown
+// semantics. Returns nothing — the dispatch loop only needs the side effect.
+func (d *Dispatcher) recordProviderFailure(name string, err error, now time.Time) {
+	d.breakerMu.Lock()
+	defer d.breakerMu.Unlock()
+
+	b := d.breakerFor(name)
+
+	var billing *BillingStateError
+	if errors.As(err, &billing) {
+		b.cooledUntil = now.Add(breakerAuthCooldown)
+		b.consecutiveFailures = 0
+		slog.Warn("ai breaker: provider cooled on billing/quota rejection", "provider", name, "until", b.cooledUntil.Format(time.RFC3339))
+
+		return
+	}
+
+	var concurrency *ConcurrencyLimitError
+	if errors.As(err, &concurrency) {
+		b.cooledUntil = now.Add(breakerRateLimitCooldown)
+		b.consecutiveFailures = 0
+
+		return
+	}
+
+	var hse *HTTPStatusError
+	if errors.As(err, &hse) {
+		switch {
+		case hse.Status == http.StatusUnauthorized || hse.Status == http.StatusForbidden:
+			// A rejected credential cannot heal in seconds — cool long so the
+			// chain is stable rather than flapping; a rotated key resumes
+			// service within one window.
+			b.cooledUntil = now.Add(breakerAuthCooldown)
+			b.consecutiveFailures = 0
+			slog.Warn("ai breaker: provider cooled on auth rejection", "provider", name, "until", b.cooledUntil.Format(time.RFC3339))
+
+			return
+		case hse.Status == http.StatusTooManyRequests:
+			b.cooledUntil = now.Add(breakerRateLimitCooldown)
+			b.consecutiveFailures = 0
+
+			return
+		case hse.Status >= http.StatusBadRequest && hse.Status < http.StatusInternalServerError:
+			// Request-shaped rejection — not a provider-health signal.
+			return
+		}
+		// 5xx falls through to consecutive-failure counting.
+	}
+
+	b.consecutiveFailures++
+	if b.consecutiveFailures >= breakerFailureThreshold {
+		b.cooledUntil = now.Add(breakerFailureCooldown)
+		b.consecutiveFailures = 0
+		slog.Warn("ai breaker: provider cooled after consecutive failures", "provider", name, "until", b.cooledUntil.Format(time.RFC3339))
+	}
+}
+
+// chainWithBreaker reorders nothing but partitions cooled providers out of
+// the try-order. When every member is cooled, the one whose cooldown expires
+// soonest is still returned — the half-open probe, because guaranteed failure
+// is never the correct answer to uncertainty about recovery.
+func (d *Dispatcher) chainWithBreaker(providers []Provider) []Provider {
+	if len(providers) == 0 {
+		return providers
+	}
+
+	now := time.Now()
+
+	d.breakerMu.Lock()
+	defer d.breakerMu.Unlock()
+
+	available := make([]Provider, 0, len(providers))
+
+	var probe Provider
+
+	var probeExpiry time.Time
+
+	for _, p := range providers {
+		until := d.breakerFor(p.Name()).cooledUntil
+		if !until.After(now) {
+			available = append(available, p)
+			continue
+		}
+
+		if probe == nil || until.Before(probeExpiry) {
+			probe = p
+			probeExpiry = until
+		}
+	}
+
+	if len(available) > 0 {
+		return available
+	}
+
+	if probe != nil {
+		slog.Info("ai breaker: all chain providers cooled — half-open probe", "provider", probe.Name())
+
+		return []Provider{probe}
+	}
+
+	return providers
+}
+
 // providersForModel returns the providers for a category, reordered so providers
 // that advertise the requested model are tried first. If no model is requested
 // or no provider advertises it, the configured priority order is preserved.
@@ -444,17 +599,29 @@ func (d *Dispatcher) Dispatch(ctx context.Context, category string, req Request)
 		return Response{}, fmt.Errorf("%w for category %q with generative capability", ErrNoProviders, category)
 	}
 
+	chain := d.chainWithBreaker(generativeProviders)
+
 	var lastErr error
 
-	for i, p := range generativeProviders {
+	allAuth := true
+
+	for i, p := range chain {
 		resp, err := p.Send(ctx, req)
 		if err == nil {
+			d.recordProviderSuccess(p.Name())
 			resp.ProviderName = p.Name()
+
 			return resp, nil
 		}
 
+		d.recordProviderFailure(p.Name(), err, time.Now())
+
+		if !IsProviderAuthError(err) {
+			allAuth = false
+		}
+
 		lastErr = err
-		if i < len(generativeProviders)-1 {
+		if i < len(chain)-1 {
 			slog.Error(
 				"ai provider failed, trying next",
 				"provider", p.Name(),
@@ -462,6 +629,10 @@ func (d *Dispatcher) Dispatch(ctx context.Context, category string, req Request)
 				"error", err,
 			)
 		}
+	}
+
+	if allAuth && len(chain) > 0 {
+		return Response{}, fmt.Errorf("ai: all providers for category %q failed: %w: %w", category, lastErr, ErrProvidersAuthRejected)
 	}
 
 	return Response{}, fmt.Errorf("ai: all providers for category %q failed: %w", category, lastErr)
@@ -485,17 +656,29 @@ func (d *Dispatcher) ChatWithTools(ctx context.Context, category string, req Cha
 		return ChatWithToolsResponse{}, fmt.Errorf("%w for category %q", ErrNoProviders, category)
 	}
 
+	chain := d.chainWithBreaker(providers)
+
 	var lastErr error
 
-	for i, p := range providers {
+	allAuth := true
+
+	for i, p := range chain {
 		resp, err := p.ChatWithTools(ctx, req)
 		if err == nil {
+			d.recordProviderSuccess(p.Name())
 			resp.ProviderName = p.Name()
+
 			return resp, nil
 		}
 
+		d.recordProviderFailure(p.Name(), err, time.Now())
+
+		if !IsProviderAuthError(err) {
+			allAuth = false
+		}
+
 		lastErr = err
-		if i < len(providers)-1 {
+		if i < len(chain)-1 {
 			slog.Error(
 				"ai provider ChatWithTools failed, trying next",
 				"provider", p.Name(),
@@ -503,6 +686,10 @@ func (d *Dispatcher) ChatWithTools(ctx context.Context, category string, req Cha
 				"error", err,
 			)
 		}
+	}
+
+	if allAuth && len(chain) > 0 {
+		return ChatWithToolsResponse{}, fmt.Errorf("ai: all providers for category %q failed: %w: %w", category, lastErr, ErrProvidersAuthRejected)
 	}
 
 	return ChatWithToolsResponse{}, fmt.Errorf("ai: all providers for category %q failed: %w", category, lastErr)
@@ -533,9 +720,11 @@ func (d *Dispatcher) DispatchSystemOne(ctx context.Context, category string, req
 		return SystemOneResponse{}, fmt.Errorf("%w for category %q", ErrNoSystemOneProviders, category)
 	}
 
+	chain := d.chainWithBreaker(capable)
+
 	var lastErr error
 
-	for i, p := range capable {
+	for i, p := range chain {
 		judge, ok := p.(SystemOneJudge)
 		if !ok {
 			continue
@@ -543,12 +732,16 @@ func (d *Dispatcher) DispatchSystemOne(ctx context.Context, category string, req
 
 		resp, err := judge.JudgeSystemOne(ctx, req)
 		if err == nil {
+			d.recordProviderSuccess(p.Name())
 			resp.ProviderName = p.Name()
+
 			return resp, nil
 		}
 
+		d.recordProviderFailure(p.Name(), err, time.Now())
+
 		lastErr = err
-		if i < len(capable)-1 {
+		if i < len(chain)-1 {
 			slog.Error(
 				"ai systemone provider failed, trying next",
 				"provider", p.Name(),

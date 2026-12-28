@@ -259,7 +259,7 @@ func (p *DevinProvider) Send(ctx context.Context, req Request) (Response, error)
 				if isDevinQuotaError(current.StatusDetail) {
 					slog.Warn("devin: session suspended (quota)", "session_id", current.SessionID, "detail", msg)
 
-					return Response{
+					resp := Response{
 						ProviderRef: current.SessionID,
 						Status:      "failed",
 						Raw: map[string]any{
@@ -268,7 +268,20 @@ func (p *DevinProvider) Send(ctx context.Context, req Request) (Response, error)
 							"status":     current.Status,
 							"detail":     msg,
 						},
-					}, fmt.Errorf("devin: session %s suspended: %s", current.SessionID, msg)
+					}
+
+					// Billing-state and concurrency-cap suspensions carry
+					// typed markers so the breaker cools the provider on the
+					// right timescale — a billing rejection cannot heal in
+					// seconds; a concurrency cap heals as sessions finish.
+					switch {
+					case isDevinConcurrencyError(current.StatusDetail):
+						return resp, fmt.Errorf("devin: session %s suspended: %w", current.SessionID, &ConcurrencyLimitError{Provider: p.name, Detail: msg})
+					case isDevinBillingError(current.StatusDetail):
+						return resp, fmt.Errorf("devin: session %s suspended: %w", current.SessionID, &BillingStateError{Provider: p.name, Detail: msg})
+					}
+
+					return resp, fmt.Errorf("devin: session %s suspended: %s", current.SessionID, msg)
 				}
 
 				// Suspended for a non-quota reason (e.g. inactivity, user request).
@@ -759,15 +772,26 @@ func isDevinMode(mode string) bool {
 // isDevinQuotaError reports whether a status_detail value indicates the session
 // stopped because of quota, billing, or a hard error.
 func isDevinQuotaError(detail string) bool {
+	return isDevinBillingError(detail) || isDevinConcurrencyError(detail) || detail == "error"
+}
+
+// isDevinBillingError reports whether the detail is an account-level billing
+// or quota rejection — permanent on billing timescales.
+func isDevinBillingError(detail string) bool {
 	switch detail {
 	case "out_of_credits", "out_of_quota", "no_quota_allocation",
 		"payment_declined", "org_usage_limit_exceeded",
-		"user_usage_limit_exceeded", "total_session_limit_exceeded",
-		"usage_limit_exceeded", "error":
+		"user_usage_limit_exceeded", "usage_limit_exceeded":
 		return true
 	}
 
 	return false
+}
+
+// isDevinConcurrencyError reports whether the detail is the provider's
+// concurrent-session cap — transient as in-flight sessions finish.
+func isDevinConcurrencyError(detail string) bool {
+	return detail == "total_session_limit_exceeded"
 }
 
 // draftStructuredOutputSchema returns a JSON Schema for the output the
