@@ -458,3 +458,145 @@ func TestSanitizeAnchor(t *testing.T) {
 		}
 	}
 }
+
+// TestStreamAgentEvents_HeartbeatDuringSilence pins the §103 2026-12-29
+// amendment: SSE comment heartbeats must flow when the executor is silent
+// (minutes-scale cli turns), so proxy idle timeouts never see a dead stream.
+// Before the amendment the loop blocked on the events channel and a silent
+// turn produced zero bytes until the next event — or the wall-clock server
+// WriteTimeout truncated the connection mid-turn.
+func TestStreamAgentEvents_HeartbeatDuringSilence(t *testing.T) {
+	events := make(chan AgentEvent)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		streamAgentEvents(w, events, 50*time.Millisecond)
+	}))
+	defer srv.Close()
+
+	resp, err := http.Get(srv.URL)
+	if err != nil {
+		t.Fatalf("get: %v", err)
+	}
+	defer resp.Body.Close()
+
+	// With no events ever sent, a heartbeat comment must still arrive
+	// promptly — before the amendment this read would block forever.
+	type readResult struct {
+		n   int
+		err error
+	}
+	rc := make(chan readResult, 1)
+	go func() {
+		buf := make([]byte, 64)
+		n, rerr := resp.Body.Read(buf)
+		rc <- readResult{n, rerr}
+	}()
+
+	select {
+	case rr := <-rc:
+		if rr.err != nil {
+			t.Fatalf("read error: %v", rr.err)
+		}
+		if rr.n == 0 {
+			t.Fatal("read 0 bytes — no heartbeat flowed during silence")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("no bytes within 2s on a silent stream — heartbeats missing")
+	}
+
+	close(events)
+}
+
+// TestStreamAgentEvents_EventsAndCloseStillWork guards the restructure: real
+// events must still stream, and channel close must terminate the response.
+func TestStreamAgentEvents_EventsAndCloseStillWork(t *testing.T) {
+	events := make(chan AgentEvent, 1)
+	events <- AgentEvent{Type: EventFinalResponse, Content: "done"}
+	close(events)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		streamAgentEvents(w, events, 50*time.Millisecond)
+	}))
+	defer srv.Close()
+
+	resp, err := http.Get(srv.URL)
+	if err != nil {
+		t.Fatalf("get: %v", err)
+	}
+	defer resp.Body.Close()
+
+	buf := make([]byte, 4096)
+	total := 0
+	for {
+		n, rerr := resp.Body.Read(buf)
+		total += n
+		if rerr != nil {
+			break
+		}
+	}
+
+	body := string(buf[:total])
+	if !strings.Contains(body, `"type":"final_response"`) || !strings.Contains(body, "done") {
+		t.Fatalf("event payload missing from stream: %q", body)
+	}
+}
+
+// TestStreamAgentEvents_SurvivesServerWriteTimeout is the decisive regression
+// test for the production defect: with a wall-clock server WriteTimeout in
+// force, an event written AFTER the deadline must still reach the client
+// because the handler extends the deadline per write. Before the amendment
+// the post-deadline write failed and the stream truncated — exactly what the
+// 2026-12-29 production probe observed (connection dead at WriteTimeout+setup
+// on a healthy minutes-scale turn).
+func TestStreamAgentEvents_SurvivesServerWriteTimeout(t *testing.T) {
+	events := make(chan AgentEvent)
+
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		streamAgentEvents(w, events, 100*time.Millisecond)
+	}))
+	// Aggressive wall-clock deadline: any response write past 1s after the
+	// request dies unless the handler extends it — mirroring production's
+	// 30s WriteTimeout, compressed for test time.
+	srv.Config.WriteTimeout = 1 * time.Second
+	srv.Start()
+	defer srv.Close()
+
+	resp, err := http.Get(srv.URL)
+	if err != nil {
+		t.Fatalf("get: %v", err)
+	}
+	defer resp.Body.Close()
+
+	// Heartbeats at 100ms must keep the stream alive well past the 1s
+	// wall-clock deadline. Then a real event at ~1.5s — after the original
+	// deadline — must still arrive intact.
+	go func() {
+		time.Sleep(1500 * time.Millisecond)
+		events <- AgentEvent{Type: EventFinalResponse, Content: "late-event"}
+		close(events)
+	}()
+
+	deadline := time.Now().Add(5 * time.Second)
+	var acc []byte
+	buf := make([]byte, 4096)
+	var readErr error
+	for time.Now().Before(deadline) {
+		n, rerr := resp.Body.Read(buf)
+		acc = append(acc, buf[:n]...)
+		if rerr != nil {
+			readErr = rerr
+			break
+		}
+		if strings.Contains(string(acc), "late-event") {
+			break
+		}
+	}
+
+	body := string(acc)
+	if !strings.Contains(body, "late-event") {
+		t.Fatalf("post-deadline event lost (readErr=%v after %d bytes): %q", readErr, len(acc), body)
+	}
+	if !strings.Contains(body, ": hb") {
+		t.Fatalf("heartbeats missing from long stream: %q", body)
+	}
+}

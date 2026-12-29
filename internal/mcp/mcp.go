@@ -812,6 +812,17 @@ func (s *Server) handleGet(w http.ResponseWriter, r *http.Request, user *auth.Au
 		slog.Warn("mcp: response writer does not support flushing, SSE will not stream incrementally")
 	}
 
+	rc := http.NewResponseController(w)
+	// The server-global WriteTimeout is a wall-clock response deadline — the
+	// first write attempted after it expires fails, so without per-write
+	// extension the keepalives below would themselves kill the stream at
+	// ~30s, defeating their purpose. Rolling extension per write (same
+	// contract as §103's 2026-12-29 SSE amendment).
+	extendWriteDeadline := func() {
+		_ = rc.SetWriteDeadline(time.Now().Add(60 * time.Second))
+	}
+
+	extendWriteDeadline()
 	fmt.Fprintf(w, "event: endpoint\ndata: %s\n\n", postURL)
 
 	if flusher != nil {
@@ -828,6 +839,8 @@ func (s *Server) handleGet(w http.ResponseWriter, r *http.Request, user *auth.Au
 		case <-r.Context().Done():
 			return
 		case <-keepalive.C:
+			extendWriteDeadline()
+
 			if _, err := fmt.Fprint(w, ": keep-alive\n\n"); err != nil {
 				return
 			}

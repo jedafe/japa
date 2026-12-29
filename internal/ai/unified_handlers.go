@@ -154,7 +154,8 @@ func (h *AgentHTTPHandlers) HandleUnifiedChat(w http.ResponseWriter, r *http.Req
 	}
 
 	if strings.Contains(r.Header.Get("Accept"), "text/event-stream") {
-		streamAgentEvents(w, events)
+		heartbeatSecs := h.agent.getIntSetting(r.Context(), "agent.sse_heartbeat_seconds", 15)
+		streamAgentEvents(w, events, time.Duration(heartbeatSecs)*time.Second)
 		return
 	}
 
@@ -201,7 +202,20 @@ func (h *AgentHTTPHandlers) HandleUnifiedChat(w http.ResponseWriter, r *http.Req
 
 // streamAgentEvents drains the event channel as SSE `data: {json}\n\n`
 // lines for the unified /ai/chat surface.
-func streamAgentEvents(w http.ResponseWriter, events <-chan AgentEvent) {
+//
+// Ref: japaconnect-engineering/sections/103-ai-agent-executor.md (2026-12-29
+// amendment) — two transport requirements for minutes-scale cli turns:
+//
+//  1. The server-global WriteTimeout is a wall-clock response deadline that
+//     truncates any stream whose first post-deadline write lands past it.
+//     Every write therefore extends the deadline forward with a rolling
+//     window via ResponseController — the global timeout stays tight for
+//     non-streaming endpoints.
+//  2. Silent gaps (the cli subprocess thinking/calling tools without
+//     emitting events) exceed the idle timeouts of every proxy layer in the
+//     chain. SSE comment heartbeats keep bytes flowing; `data:`-only clients
+//     ignore comments, so no consumer change is needed.
+func streamAgentEvents(w http.ResponseWriter, events <-chan AgentEvent, heartbeatInterval time.Duration) {
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-cache")
 	w.Header().Set("Connection", "keep-alive")
@@ -213,19 +227,57 @@ func streamAgentEvents(w http.ResponseWriter, events <-chan AgentEvent) {
 		slog.Warn("ai: response writer does not support flushing, SSE will not stream incrementally")
 	}
 
-	for ev := range events {
-		data, marshalErr := json.Marshal(ev)
-		if marshalErr != nil {
-			slog.Warn("ai: failed to marshal agent event", "type", ev.Type, "error", marshalErr)
-			continue
-		}
+	if heartbeatInterval <= 0 {
+		heartbeatInterval = 15 * time.Second
+	}
 
-		if _, writeErr := fmt.Fprintf(w, "data: %s\n\n", data); writeErr != nil {
-			return
+	rc := http.NewResponseController(w)
+	extendWriteDeadline := func() {
+		// Rolling 60s window — heartbeats flow at least every
+		// heartbeatInterval, so a healthy turn can never outlive its
+		// transport. Unsupported writers degrade to the server-global
+		// timeout, which is no worse than the pre-amendment behavior.
+		_ = rc.SetWriteDeadline(time.Now().Add(60 * time.Second))
+	}
+
+	heartbeat := time.NewTicker(heartbeatInterval)
+	defer heartbeat.Stop()
+
+	write := func(payload string) bool {
+		extendWriteDeadline()
+
+		if _, writeErr := fmt.Fprint(w, payload); writeErr != nil {
+			return false
 		}
 
 		if flusher != nil {
 			flusher.Flush()
+		}
+
+		return true
+	}
+
+	for {
+		select {
+		case ev, ok := <-events:
+			if !ok {
+				return
+			}
+
+			data, marshalErr := json.Marshal(ev)
+			if marshalErr != nil {
+				slog.Warn("ai: failed to marshal agent event", "type", ev.Type, "error", marshalErr)
+				continue
+			}
+
+			if !write(fmt.Sprintf("data: %s\n\n", data)) {
+				return
+			}
+
+		case <-heartbeat.C:
+			if !write(": hb\n\n") {
+				return
+			}
 		}
 	}
 }
