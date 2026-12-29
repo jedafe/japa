@@ -14,6 +14,39 @@ import type { RequestHandler } from './$types';
  */
 const ALLOWED = /^(me\/media|media\/|stock\/|onboarding\/|newsletter\/|ads\/events|seaweedfs\/)/;
 
+/**
+ * The §115 AI quick panel calls only /ai/* — proxied as a raw passthrough
+ * rather than through the envelope-rewrapping forward(): POST /ai/chat is
+ * an SSE stream that parse-and-rewrap would destroy, and the package
+ * handles the {data} envelope itself. Same no-amplification reasoning as
+ * the academy reference: the proxy attaches only the caller's own session.
+ */
+const AI_PANEL = /^ai\//;
+
+async function forwardAiPanel(event: Parameters<RequestHandler>[0]): Promise<Response> {
+	const path = event.params.path ?? '';
+	const ctx = apiContext(event);
+	const method = event.request.method;
+
+	const headers = new Headers();
+	if (ctx.token) headers.set('authorization', `Bearer ${ctx.token}`);
+	const contentType = event.request.headers.get('content-type');
+	if (contentType) headers.set('content-type', contentType);
+	const accept = event.request.headers.get('accept');
+	if (accept) headers.set('accept', accept);
+	headers.set('x-jc-surface', 'docs');
+	const csrf = event.request.headers.get('x-csrf-token') ?? ctx.csrfToken;
+	if (csrf) headers.set('x-csrf-token', csrf);
+
+	const body = method === 'GET' || method === 'HEAD' ? undefined : await event.request.arrayBuffer();
+	const res = await ctx.fetch(`${API_V1}/${path}${event.url.search}`, { method, headers, body });
+
+	const out = new Headers();
+	const resCt = res.headers.get('content-type');
+	if (resCt) out.set('content-type', resCt);
+	return new Response(res.body, { status: res.status, headers: out });
+}
+
 async function forward(event: Parameters<RequestHandler>[0], method: 'GET' | 'POST' | 'PATCH' | 'DELETE') {
 	const path = event.params.path ?? '';
 	if (!ALLOWED.test(path)) {
@@ -90,7 +123,9 @@ export const PUT: RequestHandler = async (event) => {
 	return Response.json(payload ?? { data: { ok: true } });
 };
 
-export const GET: RequestHandler = (event) => forward(event, 'GET');
-export const POST: RequestHandler = (event) => forward(event, 'POST');
-export const PATCH: RequestHandler = (event) => forward(event, 'PATCH');
-export const DELETE: RequestHandler = (event) => forward(event, 'DELETE');
+const isAiPanel = (event: Parameters<RequestHandler>[0]) => AI_PANEL.test(event.params.path ?? '');
+
+export const GET: RequestHandler = (event) => isAiPanel(event) ? forwardAiPanel(event) : forward(event, 'GET');
+export const POST: RequestHandler = (event) => isAiPanel(event) ? forwardAiPanel(event) : forward(event, 'POST');
+export const PATCH: RequestHandler = (event) => isAiPanel(event) ? forwardAiPanel(event) : forward(event, 'PATCH');
+export const DELETE: RequestHandler = (event) => isAiPanel(event) ? forwardAiPanel(event) : forward(event, 'DELETE');

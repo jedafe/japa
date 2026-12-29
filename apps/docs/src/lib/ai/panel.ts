@@ -15,7 +15,9 @@ export function ensureAiPanelDeps(): void {
 	if (inited) return;
 	inited = true;
 	initAiPanelDeps({
-		apiBase: API_BASE,
+		// Same-origin authed proxy — a direct api.<domain> base sends
+		// cookie-only calls that the Bearer-only backend always 401s (§115).
+		apiBase: '/api/authed',
 		surface: 'docs',
 		getCsrfToken,
 		refreshCsrfToken,
