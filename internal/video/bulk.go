@@ -276,7 +276,9 @@ func (s *Service) resolveAndCapBulkURLs(ctx context.Context, provider *YouTubePr
 	}
 
 	maxItems := s.maxItemsPerRun(ctx, job.UserID)
-	if len(urls) > maxItems {
+	// Negative means unlimited (tiers.QuotaLimit convention) — truncating to
+	// a negative length would panic.
+	if maxItems >= 0 && len(urls) > maxItems {
 		urls = urls[:maxItems]
 	}
 
@@ -435,7 +437,7 @@ func (s *Service) PreviewBulkImport(ctx context.Context, userID pgtype.UUID, req
 	}
 
 	limit := s.maxItemsPerRun(ctx, userID)
-	if len(urls) > limit {
+	if limit >= 0 && len(urls) > limit {
 		urls = urls[:limit]
 	}
 

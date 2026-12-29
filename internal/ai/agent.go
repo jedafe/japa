@@ -1165,7 +1165,10 @@ func (h *AgentHandler) checkRateLimit(ctx context.Context, userID pgtype.UUID) e
 		tr = h.preflight.tiers
 	}
 	limit := tiers.QuotaLimit(ctx, tr, h.settings, userID, "agent.rate_limit_per_day", defaultRateLimitPerDay, defaultStaffAgentRateCaps)
-	if int(count) > limit {
+	// Negative means unlimited (tiers.QuotaLimit convention) — without the
+	// guard every positive count exceeds -1 and unlimited tiers are always
+	// rejected.
+	if limit >= 0 && int(count) > limit {
 		return fmt.Errorf("ai: daily agent rate limit exceeded (%d/%d)", count, limit)
 	}
 

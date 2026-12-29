@@ -341,6 +341,36 @@ func TestAgentLoop_RateLimited(t *testing.T) {
 	}
 }
 
+func TestAgentLoop_RateLimitUnlimitedTierNeverLimited(t *testing.T) {
+	t.Parallel()
+
+	// Regression: a negative limit means unlimited (tiers.QuotaLimit
+	// convention — super_admin/business tier keys are -1 in the settings
+	// catalog). The increment-then-check comparison must not treat -1 as a
+	// hard cap, or unlimited users are rejected on their first request.
+	provider := &mockAgentProvider{name: "mock"}
+	rl := &stubRateLimiter{count: 5}
+	sessions := &stubSessionStore{}
+	h := newTestAgentHandler(
+		t, provider,
+		WithAgentRateLimiter(rl),
+		WithAgentSessions(sessions),
+		WithAgentSettings(&agentSettingsReader{
+			ints: map[string]int{"agent.rate_limit_per_day": -1},
+		}),
+	)
+
+	ch, err := h.HandleUnifiedChat(t.Context(), pgtype.UUID{}, UnifiedChatRequest{Prompt: "test"})
+	if err != nil {
+		t.Fatalf("unlimited (-1) rate limit must not reject, got error: %v", err)
+	}
+
+	events := collectEvents(t, ch)
+	if !hasEventType(events, EventSessionStart) {
+		t.Error("expected session_start event")
+	}
+}
+
 func TestAgentLoop_RateLimiterFailsOpen(t *testing.T) {
 	t.Parallel()
 

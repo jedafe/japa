@@ -512,7 +512,8 @@ func (s *Service) CheckConversion(ctx context.Context, payerID, paymentID pgtype
 		return fmt.Errorf("referral: count credited this period: %w", err)
 	}
 
-	if creditedThisPeriod >= int64(maxPerPeriod) {
+	// Negative means unlimited (tiers.QuotaLimit convention).
+	if maxPerPeriod >= 0 && creditedThisPeriod >= int64(maxPerPeriod) {
 		return s.flagReferralByID(ctx, referral.ID, "monthly_cap_exceeded")
 	}
 

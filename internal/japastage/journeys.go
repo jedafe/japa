@@ -261,7 +261,8 @@ func (s *Service) CreateJourney(ctx context.Context, userID pgtype.UUID, in Jour
 		return JourneyDTO{}, err
 	}
 
-	if count >= int64(max) {
+	// Negative means unlimited (tiers.QuotaLimit convention).
+	if max >= 0 && count >= int64(max) {
 		return JourneyDTO{}, ErrJourneyLimitReached
 	}
 
