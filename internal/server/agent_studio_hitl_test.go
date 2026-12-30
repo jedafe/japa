@@ -7,6 +7,7 @@
 package server
 
 import (
+	"fmt"
 	"context"
 	"encoding/json"
 	"errors"
@@ -113,10 +114,22 @@ func (s *stubStudioService) RetryBatchFailed(ctx context.Context, batchID pgtype
 // stubPersonaResolverSrv implements personaUserIDResolver for tests.
 type stubPersonaResolverSrv struct {
 	persona gen.GetAIPersonaByIDRow
+	// byUserID optionally maps a backing user id to a persona row, for
+	// author-continuity resolution tests. nil means no user is persona-backed.
+	byUserID map[string]gen.GetAIPersonaByUserIDRow
 }
 
 func (s *stubPersonaResolverSrv) GetAIPersonaByID(ctx context.Context, id pgtype.UUID) (gen.GetAIPersonaByIDRow, error) {
 	return s.persona, nil
+}
+
+func (s *stubPersonaResolverSrv) GetAIPersonaByUserID(ctx context.Context, userID pgtype.UUID) (gen.GetAIPersonaByUserIDRow, error) {
+	if s.byUserID != nil {
+		if row, ok := s.byUserID[userID.String()]; ok {
+			return row, nil
+		}
+	}
+	return gen.GetAIPersonaByUserIDRow{}, fmt.Errorf("no persona for user")
 }
 
 func (s *stubPersonaResolverSrv) GetPersonaVoiceByID(ctx context.Context, id pgtype.UUID) (gen.PersonaVoice, error) {
@@ -864,4 +877,71 @@ func TestStudioExtractionValueSafeRejectsDangerousURLSchemes(t *testing.T) {
 	if !studioExtractionValueSafe("summary", "plain prose is not URL-constrained") {
 		t.Fatal("non-url field incorrectly constrained")
 	}
+}
+
+// TestResolveRegenerationPersona_ChainOrder pins the composition-spec
+// amendment resolution chain: provenance first, then author-persona
+// continuity, then the designated default, then a descriptive error.
+// Regression coverage for AI-008 — production recomposes hard-failed "no
+// persona available" for every pre-persona-system content because only the
+// (broken) setting fallback existed.
+func TestResolveRegenerationPersona_ChainOrder(t *testing.T) {
+	provenanceID := mustUUIDSrv(t, "00000000-0000-0000-0000-0000000000a1")
+	authorPersonaID := mustUUIDSrv(t, "00000000-0000-0000-0000-0000000000a2")
+	authorUserID := mustUUIDSrv(t, "00000000-0000-0000-0000-0000000000b1")
+	personaUserID := mustUUIDSrv(t, "00000000-0000-0000-0000-0000000000bb")
+
+	mkAdapter := func(store *stubPersonaResolverSrv) *studioDraftProcessorAdapter {
+		return &studioDraftProcessorAdapter{
+			personaStore: store,
+			contentSvc:   &stubStudioContentService{},
+		}
+	}
+
+	personaRow := gen.GetAIPersonaByIDRow{UserID: personaUserID}
+
+	t.Run("provenance wins when present", func(t *testing.T) {
+		a := mkAdapter(&stubPersonaResolverSrv{persona: personaRow})
+		existing := gen.GetContentByIDRow{
+			AuthorID: authorUserID,
+			FieldValues: []byte(`{"_ai_provenance":{"ai_persona_id":"` + provenanceID.String() + `"}}`),
+		}
+		_, id, err := a.resolveRegenerationPersona(t.Context(), existing)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if id.String() != provenanceID.String() {
+			t.Fatalf("want provenance persona %s, got %s", provenanceID, id)
+		}
+	})
+
+	t.Run("author-persona fallback when no provenance", func(t *testing.T) {
+		store := &stubPersonaResolverSrv{
+			persona: personaRow,
+			byUserID: map[string]gen.GetAIPersonaByUserIDRow{
+				authorUserID.String(): {ID: authorPersonaID},
+			},
+		}
+		a := mkAdapter(store)
+		existing := gen.GetContentByIDRow{AuthorID: authorUserID}
+		_, id, err := a.resolveRegenerationPersona(t.Context(), existing)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if id.String() != authorPersonaID.String() {
+			t.Fatalf("want author persona %s, got %s", authorPersonaID, id)
+		}
+	})
+
+	t.Run("descriptive error when nothing resolves", func(t *testing.T) {
+		a := mkAdapter(&stubPersonaResolverSrv{persona: personaRow})
+		existing := gen.GetContentByIDRow{AuthorID: authorUserID}
+		_, _, err := a.resolveRegenerationPersona(t.Context(), existing)
+		if err == nil {
+			t.Fatal("want error when no persona resolves")
+		}
+		if !strings.Contains(err.Error(), "provenance") || !strings.Contains(err.Error(), "default_persona_id") {
+			t.Fatalf("error should guide remediation, got: %v", err)
+		}
+	})
 }

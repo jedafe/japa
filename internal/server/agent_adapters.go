@@ -2310,6 +2310,14 @@ func (a *studioDraftProcessorAdapter) RegenerateFromSource(ctx context.Context, 
 		aiModel = model
 	}
 
+	// Regeneration rewrites in place — an empty generation must fail the
+	// task, never fall through to replacing the body with the bare title.
+	// The fallback above exists only so provenance assembly has a value;
+	// using it as the rewrite target would be silent content destruction.
+	if strings.TrimSpace(body) == strings.TrimSpace(existing.Title) {
+		return errors.New("regenerate: generation produced no body")
+	}
+
 	provenance := map[string]any{
 		"ai_generated":        true,
 		"ai_persona_id":       personaID.String(),
@@ -2473,6 +2481,14 @@ func (a *studioDraftProcessorAdapter) recomposeGeneration(ctx context.Context, e
 		}
 
 		aiModel = model
+	}
+
+	// Recompose rewrites in place — an empty generation must fail the task,
+	// never fall through to replacing the body with the bare title. The
+	// fallback above exists only so provenance assembly has a value; using
+	// it as the rewrite target would be silent content destruction.
+	if strings.TrimSpace(body) == strings.TrimSpace(existing.Title) {
+		return recomposeOutput{}, errors.New("recompose: generation produced no body")
 	}
 
 	provenance := map[string]any{
