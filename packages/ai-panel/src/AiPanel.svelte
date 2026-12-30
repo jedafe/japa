@@ -85,6 +85,7 @@
 	let bgCancelling = $state(false);
 	const BG_POLL_MS = 3000;
 	const BG_POLL_CAP_MS = 10 * 60 * 1000;
+	const BG_POLL_FAILURE_TOLERANCE_MS = 90 * 1000;
 
 	function stopSessionPoll() {
 		if (bgPollTimer) clearInterval(bgPollTimer);
@@ -115,12 +116,19 @@
 		bgSessionId = sessionId;
 		const sid = sessionId;
 		const startedAt = Date.now();
-		let failures = 0;
+		// §115 transport-failure contract — consecutive transport failures
+		// abandon only after a sustained outage window, not a fixed count:
+		// at 2 failures × 3s a routine mobile handoff stranded the turn in
+		// a permanent background state even when the network returned
+		// seconds later. The window is wall-clock so the tolerance does
+		// not change with the poll interval.
+		let firstFailureAt = 0;
 		let inFlight = false;
 		bgPollTimer = setInterval(() => {
 			if (bgSessionId !== sid || inFlight) return;
 			if (Date.now() - startedAt > BG_POLL_CAP_MS) {
 				stopSessionPoll();
+				clearStuckTurn(sid);
 				return;
 			}
 			inFlight = true;
@@ -131,18 +139,18 @@
 					}>(`/ai/agent/sessions/${sid}`);
 					if (bgSessionId !== sid) return;
 					if (res === null) {
-						if (++failures >= 2) stopSessionPoll();
+						if (!firstFailureAt) firstFailureAt = Date.now();
+						if (Date.now() - firstFailureAt > BG_POLL_FAILURE_TOLERANCE_MS) {
+							stopSessionPoll();
+							clearStuckTurn(sid);
+						}
 						return;
 					}
-					failures = 0;
+					firstFailureAt = 0;
 					const status = res?.session?.status;
 					if (status && status !== 'running') {
 						stopSessionPoll();
-						const stuck = turns.find((tn) => tn.in_progress && tn.session_id === sid);
-						if (stuck) {
-							stuck.in_progress = false;
-							stuck.progress = '';
-						}
+						clearStuckTurn(sid);
 						const convId = res?.session?.conversation_id || conversationId || '';
 						if (!sending && convId) await loadAnchoredThread(loadedAnchor);
 					}
@@ -151,6 +159,18 @@
 				}
 			})();
 		}, BG_POLL_MS);
+	}
+
+	// A turn whose recovery poll ends without a completion never sticks
+	// visually — the thread reload re-attaches via running_session_id if
+	// the server-side turn is genuinely still running.
+	function clearStuckTurn(sid: string) {
+		const stuck = turns.find((tn) => tn.in_progress && tn.session_id === sid);
+		if (stuck) {
+			stuck.in_progress = false;
+			stuck.progress = '';
+			turns = [...turns];
+		}
 	}
 
 	onDestroy(() => {
