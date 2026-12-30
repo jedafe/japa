@@ -199,3 +199,78 @@ func TestMiddlewarePreservesResponseControl(t *testing.T) {
 		t.Fatalf("SetWriteDeadline failed through literals middleware: %v — Unwrap missing or broken", ctrlErr)
 	}
 }
+
+// TestMiddlewareSSEStreamSurvivesWriteTimeout is the end-to-end regression
+// for the production incident: an SSE endpoint behind the literals middleware
+// emitting heartbeat comments must survive the server wall-clock WriteTimeout
+// — the exact chain production runs (literals wrapper + ResponseController
+// deadline extension + heartbeat writes). Before the Unwrap fix the first
+// heartbeat past the deadline killed the stream.
+func TestMiddlewareSSEStreamSurvivesWriteTimeout(t *testing.T) {
+	cat := testCatalog(t)
+
+	sseHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+
+		flusher, _ := w.(http.Flusher)
+		rc := http.NewResponseController(w)
+		extend := func() { _ = rc.SetWriteDeadline(time.Now().Add(30 * time.Second)) }
+
+		ticks := time.NewTicker(100 * time.Millisecond)
+		defer ticks.Stop()
+		deadline := time.After(1550 * time.Millisecond)
+
+		for {
+			select {
+			case <-deadline:
+				extend()
+				_, _ = w.Write([]byte("data: {\"type\":\"final\"}\n\n"))
+				if flusher != nil {
+					flusher.Flush()
+				}
+				return
+			case <-ticks.C:
+				extend()
+				if _, err := w.Write([]byte(": hb\n\n")); err != nil {
+					return
+				}
+				if flusher != nil {
+					flusher.Flush()
+				}
+			}
+		}
+	})
+
+	srv := httptest.NewUnstartedServer(Middleware(cat)(sseHandler))
+	srv.Config.WriteTimeout = 1 * time.Second
+	srv.Start()
+	defer srv.Close()
+
+	resp, err := http.Get(srv.URL)
+	if err != nil {
+		t.Fatalf("get: %v", err)
+	}
+	defer resp.Body.Close()
+
+	var acc []byte
+	buf := make([]byte, 512)
+	for {
+		n, rerr := resp.Body.Read(buf)
+		acc = append(acc, buf[:n]...)
+		if rerr != nil {
+			break
+		}
+		if strings.Contains(string(acc), `"type":"final"`) {
+			break
+		}
+	}
+
+	body := string(acc)
+	if !strings.Contains(body, `"type":"final"`) {
+		t.Fatalf("final event past the write deadline never arrived: %q", body)
+	}
+	if !strings.Contains(body, ": hb") {
+		t.Fatalf("heartbeats missing: %q", body)
+	}
+}
