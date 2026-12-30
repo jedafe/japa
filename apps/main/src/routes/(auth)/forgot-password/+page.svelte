@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { onMount } from 'svelte';
 	import SeoHead from '#lib/seo/SeoHead.svelte';
 	import { t } from '#lib/i18n/store.svelte.js';
 	import { validateForgotPassword } from '#lib/auth/validation.js';
@@ -10,6 +11,11 @@
 	let errors = $state<Record<string, string>>({});
 	let formError = $state<string | null>(null);
 	let sent = $state(false);
+	let mounted = $state(false);
+
+	onMount(() => {
+		mounted = true;
+	});
 	let honeypot = $state('');
 
 	async function submit(e: SubmitEvent) {
@@ -83,7 +89,7 @@
 
 		<button
 			type="submit"
-			disabled={loading}
+			disabled={loading || !mounted}
 			class="w-full rounded-[var(--radius)] bg-[var(--color-primary)] px-4 py-2.5 text-sm font-medium text-white transition hover:opacity-90 disabled:opacity-50"
 		>
 			{loading ? '...' : t('auth.forgot_password.submit')}
