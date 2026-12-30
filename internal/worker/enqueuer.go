@@ -1,6 +1,7 @@
 package worker
 
 import (
+	"log/slog"
 	"context"
 	"errors"
 	"time"
@@ -52,7 +53,12 @@ func (e *Enqueuer) Enqueue(taskType string, payload []byte, opts ...interface{})
 		}
 	}
 
-	_, err := e.client.Enqueue(asynq.NewTask(taskType, payload), asynqOpts...)
+	info, err := e.client.Enqueue(asynq.NewTask(taskType, payload), asynqOpts...)
+	if err == nil && info != nil {
+		// AI-009 instrumentation: pin the valkey-side write so a task that
+		// never fires can be attributed — write confirmed vs never written.
+		slog.Debug("worker: task enqueued", "type", taskType, "id", info.ID, "queue", info.Queue)
+	}
 
 	return err
 }

@@ -230,6 +230,11 @@ func ContentRecomposeHandler(deps *ToolDeps) ToolHandler {
 		if err := deps.TaskEnqueuer.Enqueue(worker.TypeContentRecompose, payload); err != nil {
 			return errorToolResult("enqueue_failed", fmt.Sprintf("failed to enqueue recomposition: %v", err)), nil
 		}
+		// AI-009 instrumentation: the enqueue reports success yet tasks have
+		// vanished upstream of the worker in production — this line and the
+		// worker-side write log together isolate which side of the client
+		// boundary the loss happens on.
+		slog.Info("content.recompose: enqueue reported success", "content_id", a.ContentID)
 
 		return successToolResult(recomposeQueuedResult{
 			Status:    composeStatusQueued,

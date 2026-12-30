@@ -171,6 +171,10 @@ export async function* streamChatWithRetry(
 				throw e;
 			}
 			retried = true;
+			// §115 diagnostics — the retry absorbs the failure from the send
+			// path's catch, so without this trace a self-healed blip is
+			// invisible to support.
+			console.warn('[ai-panel] stream failed before first event — retrying once', e);
 			await new Promise((resolve) => setTimeout(resolve, retryDelayMs));
 		}
 	}

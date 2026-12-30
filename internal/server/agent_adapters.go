@@ -778,6 +778,7 @@ type agentPersonaAdapter struct {
 // Defined as an interface so the adapter is testable with a stub.
 type personaUserIDResolver interface {
 	GetAIPersonaByID(ctx context.Context, id pgtype.UUID) (gen.GetAIPersonaByIDRow, error)
+	GetAIPersonaByUserID(ctx context.Context, userID pgtype.UUID) (gen.GetAIPersonaByUserIDRow, error)
 	GetPersonaVoiceByID(ctx context.Context, id pgtype.UUID) (gen.PersonaVoice, error)
 }
 
@@ -2695,6 +2696,17 @@ func (a *studioDraftProcessorAdapter) resolveRegenerationPersona(ctx context.Con
 		}
 	}
 
+	// Author continuity: when the content's author is persona-backed, that
+	// persona rewrites its own published work regardless of how the prose
+	// was first produced — topic voice stays aligned by construction, and a
+	// production without a designated default persona still recomposes
+	// persona-authored content (spec 2026-12-23, resolution chain amendment).
+	if !personaID.Valid && a.personaStore != nil && existing.AuthorID.Valid {
+		if authorPersona, err := a.personaStore.GetAIPersonaByUserID(ctx, existing.AuthorID); err == nil {
+			personaID = authorPersona.ID
+		}
+	}
+
 	if !personaID.Valid && a.studio != nil {
 		defaultID, err := a.studio.DefaultPersonaID(ctx)
 		if err == nil {
@@ -2703,7 +2715,7 @@ func (a *studioDraftProcessorAdapter) resolveRegenerationPersona(ctx context.Con
 	}
 
 	if !personaID.Valid {
-		return empty, pgtype.UUID{}, errors.New("no persona available for regeneration")
+		return empty, pgtype.UUID{}, errors.New("no persona available for regeneration: no provenance persona, author is not persona-backed, and studio.default_persona_id is unset")
 	}
 
 	persona, err := a.personaStore.GetAIPersonaByID(ctx, personaID)

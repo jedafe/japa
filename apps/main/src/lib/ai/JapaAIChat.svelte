@@ -482,6 +482,7 @@
 	let bgPollTimer: ReturnType<typeof setInterval> | null = null;
 	const BG_POLL_MS = 3000;
 	const BG_POLL_CAP_MS = 10 * 60 * 1000;
+	const BG_POLL_FAILURE_TOLERANCE_MS = 90 * 1000;
 
 	function stopSessionPoll() {
 		if (bgPollTimer) clearInterval(bgPollTimer);
@@ -515,18 +516,35 @@
 		// persisted cancellation notice.
 	}
 
+	// A turn whose recovery poll ends without completion never sticks
+	// visually — the next thread open re-attaches via running_session_id.
+	function clearStuckTurn(sid: string) {
+		const stuck = turns.find((tn) => tn.in_progress && tn.session_id === sid);
+		if (stuck) {
+			stuck.in_progress = false;
+			stuck.progress = '';
+			turns = [...turns];
+		}
+	}
+
 	function startSessionPoll(sessionId: string) {
 		if (!sessionId || bgSessionId === sessionId) return;
 		stopSessionPoll();
 		bgSessionId = sessionId;
 		const sid = sessionId;
 		const startedAt = Date.now();
-		let failures = 0;
+		// §115 transport-failure contract — consecutive poll failures abandon
+		// only after a sustained outage window, not a fixed count: 2 failures
+		// × 3s is six seconds, well inside a routine mobile handoff, and the
+		// turn then stranded in a permanent background state. session_not_found
+		// stays immediate — the row is genuinely gone, waiting helps nothing.
+		let firstFailureAt = 0;
 		let inFlight = false;
 		bgPollTimer = setInterval(() => {
 			if (bgSessionId !== sid || inFlight) return;
 			if (Date.now() - startedAt > BG_POLL_CAP_MS) {
 				stopSessionPoll();
+				clearStuckTurn(sid);
 				return;
 			}
 			inFlight = true;
@@ -540,11 +558,21 @@
 					const status = res.data?.session?.status;
 					if (res.error) {
 						// api error shape is { code, message, status } — a 404 means
-						// the session row is gone; anything else gets one retry.
-						if (++failures >= 2 || res.error.code === 'session_not_found') stopSessionPoll();
+						// the session row is gone; anything else is potentially a
+						// transient outage and gets the tolerance window.
+						if (res.error.code === 'session_not_found') {
+							stopSessionPoll();
+							clearStuckTurn(sid);
+							return;
+						}
+						if (!firstFailureAt) firstFailureAt = Date.now();
+						if (Date.now() - firstFailureAt > BG_POLL_FAILURE_TOLERANCE_MS) {
+							stopSessionPoll();
+							clearStuckTurn(sid);
+						}
 						return;
 					}
-					failures = 0;
+					firstFailureAt = 0;
 					if (status && status !== 'running') {
 						stopSessionPoll();
 						// The turn finished — clear any live placeholder spinner so a
@@ -1236,6 +1264,11 @@
 			}
 		} catch (e) {
 			liveTurn.in_progress = false;
+			if (!(e instanceof DOMException && e.name === 'AbortError')) {
+				// §115 diagnostics — user-facing copy hides detail; support
+				// recovers the real cause from the console.
+				console.warn('[ai-chat] send failed', e);
+			}
 			if (e instanceof AgentRequestError) {
 				// The pending project vanished elsewhere (deleted in another
 				// tab) — drop it so a retry creates a plain ungrouped thread
@@ -1266,11 +1299,17 @@
 					liveTurn.session_id = sid;
 					startSessionPoll(sid);
 				} else {
-					liveTurn.error = e instanceof Error ? e.message : String(e);
+					liveTurn.error = t(
+						'ai.panel.error_network',
+						"Couldn't reach the server. Check your connection and try again."
+					);
 					error = liveTurn.error;
 				}
 			} else {
-				liveTurn.error = e instanceof Error ? e.message : String(e);
+				liveTurn.error = t(
+					'ai.panel.error_network',
+					"Couldn't reach the server. Check your connection and try again."
+				);
 				error = liveTurn.error;
 			}
 			turns = [...turns];
