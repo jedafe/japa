@@ -2,6 +2,7 @@
 	// Ref: japaconnect-engineering/sections/02-authentication-sessions.md
 	// Presentational signup form — calls the /api/auth/signup proxy, sets the
 	// cookie server-side, and redirects to /onboarding for new users.
+	import { onMount } from 'svelte';
 	import { t } from '#lib/i18n/store.svelte.js';
 	import { invalidateAll } from '$app/navigation';
 	import { goto } from '$app/navigation';
@@ -30,6 +31,13 @@
 	let loading = $state(false);
 	let errors = $state<Record<string, string>>({});
 	let honeypot = $state('');
+	let mounted = $state(false);
+
+	// Same pre-hydration guard as LoginForm — a native submit before the JS
+	// handler wires up reloads the page and clears the form for no benefit.
+	onMount(() => {
+		mounted = true;
+	});
 
 	async function submit(e: SubmitEvent) {
 		e.preventDefault();
@@ -159,7 +167,7 @@
 
 	<button
 		type="submit"
-		disabled={loading}
+		disabled={loading || !mounted}
 		class="w-full rounded-[var(--radius)] bg-[var(--color-primary)] px-4 py-2.5 text-sm font-medium text-white transition hover:opacity-90 disabled:opacity-50"
 	>
 		{loading ? '...' : t('auth.signup.submit')}

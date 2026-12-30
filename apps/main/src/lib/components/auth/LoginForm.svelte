@@ -3,6 +3,7 @@
 	// Presentational login form — calls the /api/auth/login proxy, sets the
 	// cookie server-side, and invokes onSuccess. Used by both the /login route
 	// (via form action) and the AuthDialog modal (via fetch).
+	import { onMount } from 'svelte';
 	import { t } from '#lib/i18n/store.svelte.js';
 	import { invalidateAll } from '$app/navigation';
 	import { goto } from '$app/navigation';
@@ -29,6 +30,11 @@
 	let loading = $state(false);
 	let errors = $state<Record<string, string>>({});
 	let honeypot = $state('');
+	let mounted = $state(false);
+
+	onMount(() => {
+		mounted = true;
+	});
 
 	async function submit(e: SubmitEvent) {
 		e.preventDefault();
@@ -131,7 +137,7 @@
 
 	<button
 		type="submit"
-		disabled={loading}
+		disabled={loading || !mounted}
 		class="w-full rounded-[var(--radius)] bg-[var(--color-primary)] px-4 py-2.5 text-sm font-medium text-white transition hover:opacity-90 disabled:opacity-50"
 	>
 		{loading ? '...' : t('auth.login.submit')}
