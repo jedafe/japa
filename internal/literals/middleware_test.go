@@ -6,6 +6,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/alicebob/miniredis/v2"
 	"github.com/valkey-io/valkey-go"
@@ -170,5 +171,31 @@ func TestMiddlewareNoContent(t *testing.T) {
 
 	if rec.Body.Len() != 0 {
 		t.Fatalf("204 body = %q", rec.Body.String())
+	}
+}
+
+// TestMiddlewarePreservesResponseControl pins the SSE-investigation fix: the
+// wrapper must implement Unwrap so http.ResponseController reaches connection
+// facilities through the chain. Before the fix, SetWriteDeadline silently
+// failed and minutes-scale streams died at the server WriteTimeout.
+func TestMiddlewarePreservesResponseControl(t *testing.T) {
+	cat := testCatalog(t)
+	var ctrlErr error
+
+	srv := httptest.NewServer(Middleware(cat)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		ctrlErr = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(time.Minute))
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+	})))
+	defer srv.Close()
+
+	resp, err := http.Get(srv.URL)
+	if err != nil {
+		t.Fatalf("get: %v", err)
+	}
+	defer resp.Body.Close()
+
+	if ctrlErr != nil {
+		t.Fatalf("SetWriteDeadline failed through literals middleware: %v — Unwrap missing or broken", ctrlErr)
 	}
 }

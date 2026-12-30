@@ -129,6 +129,14 @@ func (w *literalResponseWriter) Flush() {
 	}
 }
 
+// Unwrap exposes the underlying writer so http.ResponseController can reach
+// connection-level facilities through the chain. Without it, deadline control
+// (SetWriteDeadline) silently fails for every route behind this middleware —
+// the 2026-12-29/30 SSE investigation: minutes-scale chat turns died at the
+// first write past the server WriteTimeout because the rolling deadline
+// extension required by §103's SSE amendment could never reach the conn.
+func (w *literalResponseWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
+
 // Hijack delegates to the underlying writer for protocol upgrades.
 func (w *literalResponseWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
 	h, ok := w.ResponseWriter.(http.Hijacker)
