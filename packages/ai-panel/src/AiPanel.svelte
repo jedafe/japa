@@ -21,7 +21,7 @@
 		Clock
 	} from 'lucide-svelte';
 	import { apiGet, apiPost, getAiPanelDeps, pt } from './deps';
-	import { createStreamChat } from './stream';
+	import { createStreamChat, streamChatWithRetry } from './stream';
 	import { aiPageContext } from './context.svelte';
 	import {
 		AgentRequestError,
@@ -300,8 +300,16 @@
 		const abort = new AbortController();
 		activeAbort = abort;
 		scrollToBottom();
+		// §115 transport-failure contract: a network-class failure is not a
+		// turn failure. streamChatWithRetry transparently retries once when
+		// the connection dies before the first event; after events have
+		// arrived an exception means the server-side turn is still running
+		// and the panel recovers into detach-and-poll exactly like a clean
+		// mid-stream close instead of erroring.
+		let eventsReceived = 0;
+		let streamError: unknown = null;
 		try {
-			for await (const ev of streamChat({
+			for await (const ev of streamChatWithRetry(streamChat, {
 				message,
 				conversationId: conversationId || undefined,
 				anchor: conversationId ? undefined : anchor,
@@ -309,9 +317,33 @@
 				tools: agentCapable && mode === 'agent' ? { enabled: true } : { enabled: false },
 				signal: abort.signal
 			})) {
+				eventsReceived++;
 				handleEvent(ev, live);
 			}
-			if (live.in_progress) {
+		} catch (e) {
+			streamError = e;
+			if (!abort.signal.aborted) {
+				// Diagnostics per §115 — the user-facing messages deliberately
+				// hide detail, support recovers the real cause here.
+				console.warn('[ai-panel] send failed', { eventsReceived, error: e });
+			}
+		}
+
+		try {
+			// User-stopped turns keep their partial content silently — no
+			// error, no recovery polling; the server-side turn finishes on
+			// its own and the thread reload picks it up.
+			const droppedMidTurn =
+				streamError !== null &&
+				!(streamError instanceof AgentRequestError) &&
+				eventsReceived > 0;
+			if (abort.signal.aborted) {
+				live.in_progress = false;
+			} else if (streamError instanceof AgentRequestError) {
+				live.in_progress = false;
+				live.error = streamError.message;
+				if (!composer) composer = message; // don't eat the user's draft
+			} else if (live.in_progress || droppedMidTurn) {
 				const sid =
 					live.session_id ?? (conversationId ? await findRunningSessionId(conversationId) : '');
 				if (sid) {
@@ -320,19 +352,23 @@
 					startSessionPoll(sid);
 				} else {
 					live.in_progress = false;
-					if (!live.content && !live.error)
+					if (streamError !== null && !abort.signal.aborted) {
+						live.error = pt(
+							'ai.panel.error_network',
+							"Couldn't reach the server. Check your connection and try again."
+						);
+						if (!composer) composer = message;
+					} else if (!live.content && !live.error) {
 						live.content = pt('ai.panel.stream_closed', 'Stream closed.');
+					}
 				}
-				turns = [...turns];
-			}
-		} catch (e) {
-			live.in_progress = false;
-			if (!abort.signal.aborted) {
-				// User-stopped turns keep their partial content silently.
-				live.error =
-					e instanceof AgentRequestError
-						? e.message
-						: pt('ai.panel.error', 'Something went wrong.');
+			} else if (streamError !== null && !abort.signal.aborted) {
+				// Failure before the first event even after the retry.
+				live.in_progress = false;
+				live.error = pt(
+					'ai.panel.error_network',
+					"Couldn't reach the server. Check your connection and try again."
+				);
 				if (!composer) composer = message; // don't eat the user's draft
 			}
 			turns = [...turns];

@@ -142,3 +142,36 @@ function parseSseEvent(raw: string): AgentEvent | null {
 	}
 	return null;
 }
+
+/**
+ * §115 transport-failure contract — network-class failures before the first
+ * SSE event are retried once after a short backoff: mobile connections blip
+ * constantly, and a connection that never established is the overwhelmingly
+ * common case. Once any event has been yielded the failure is rethrown
+ * unretried — the POST has reached the backend by then and re-posting would
+ * duplicate the user turn (the caller recovers via detach-and-poll instead).
+ * Server-answered errors (AgentRequestError) and user aborts never retry.
+ */
+export async function* streamChatWithRetry(
+	streamChatFn: (opts: StreamChatOptions) => AsyncGenerator<AgentEvent, void, unknown>,
+	opts: StreamChatOptions,
+	{ retryDelayMs = 1500 }: { retryDelayMs?: number } = {}
+): AsyncGenerator<AgentEvent, void, unknown> {
+	let retried = false;
+	while (true) {
+		let yielded = false;
+		try {
+			for await (const ev of streamChatFn(opts)) {
+				yielded = true;
+				yield ev;
+			}
+			return;
+		} catch (e) {
+			if (yielded || retried || e instanceof AgentRequestError || opts.signal?.aborted) {
+				throw e;
+			}
+			retried = true;
+			await new Promise((resolve) => setTimeout(resolve, retryDelayMs));
+		}
+	}
+}

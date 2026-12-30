@@ -272,6 +272,7 @@
 	"ai.panel.cancel": "Cancel",
 	"ai.panel.close": "Close",
 	"ai.panel.error": "Something went wrong. Try again.",
+	"ai.panel.error_network": "Couldn't reach the server. Check your connection and try again.",
 	"ai.panel.mode": "Mode",
 	"ai.panel.mode_agent": "Agent",
 	"ai.panel.mode_chat": "Chat",
