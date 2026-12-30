@@ -17,6 +17,7 @@
 		content_type?: string;
 		status?: string;
 		created_at?: string;
+		updated_at?: string;
 	}
 	interface UnreadSummary {
 		count?: number;
@@ -40,7 +41,12 @@
 	// Build the canonical URL for a content item — blog posts use /blog/{slug},
 	// forum threads use /thread/{slug}, and other content types use /content/{slug}.
 	// Falls back to /content/{id}.
+	// §50 2026-12-30 amendment — non-published rows (draft/scheduled) have no
+	// public URL; they link to the composer restore path instead.
 	function contentUrl(item: RecentItem): string {
+		if (item.status && item.status !== 'published') {
+			return `/studio/create?type=${item.content_type}&draft=${item.id}`;
+		}
 		const idOrSlug = item.slug ?? item.id;
 		if (item.content_type === 'blog_post') return `/blog/${idOrSlug}`;
 		if (item.content_type === 'forum_thread') return `/thread/${idOrSlug}`;
@@ -164,7 +170,12 @@
 						<a href={contentUrl(item)} class="min-w-0 flex-1 truncate text-sm font-medium text-[var(--color-text)] hover:underline">
 							{item.title ?? t('dashboard.overview.untitled')}
 						</a>
-						<span class="ms-3 shrink-0 text-xs text-[var(--color-muted)]">{formatDate(item.created_at)}</span>
+						{#if item.status && item.status !== 'published'}
+							<span class="ms-3 shrink-0 rounded-[var(--radius)] bg-[var(--color-surface)] px-2 py-0.5 text-xs text-[var(--color-muted)]">
+								{t(`create.status.${item.status}`)}
+							</span>
+						{/if}
+						<span class="ms-3 shrink-0 text-xs text-[var(--color-muted)]">{formatDate(item.updated_at ?? item.created_at)}</span>
 					</li>
 				{/each}
 			</ul>

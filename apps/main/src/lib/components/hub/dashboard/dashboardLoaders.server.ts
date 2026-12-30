@@ -29,6 +29,44 @@ function daysAgoISO(days: number): string {
 	return new Date(Date.now() - days * 24 * 60 * 60 * 1000).toISOString();
 }
 
+export interface RecentMergeItem {
+	updated_at?: string;
+	created_at?: string;
+}
+
+/**
+ * Pure recency merge — exported for tests. Sorts by `updated_at ?? created_at`
+ * descending and caps at `cap`; missing/unparseable timestamps sort oldest.
+ */
+export function mergeRecentByRecency<T extends RecentMergeItem>(cap: number, ...lists: T[][]): T[] {
+	const recency = (item: RecentMergeItem): number => {
+		const iso = item.updated_at ?? item.created_at;
+		const ts = iso ? Date.parse(iso) : 0;
+		return Number.isNaN(ts) ? 0 : ts;
+	};
+
+	return lists
+		.flat()
+		.sort((a, b) => recency(b) - recency(a))
+		.slice(0, cap);
+}
+
+/**
+ * §50 2026-12-30 amendment — merge the three publication-state endpoints into
+ * one recency-ordered list capped at 5. Each endpoint is independent-best-
+ * effort: a failing one degrades to empty rather than sinking the panel.
+ */
+async function fetchRecentMerged(ctx: ApiContext): Promise<unknown[]> {
+	const empty = { items: [] };
+	const [published, drafts, scheduled] = await Promise.all([
+		apiList<RecentMergeItem>(ctx, '/me/content?page_size=5').catch(() => empty),
+		apiList<RecentMergeItem>(ctx, '/me/drafts?page_size=5').catch(() => empty),
+		apiList<RecentMergeItem>(ctx, '/me/scheduled?page_size=5').catch(() => empty)
+	]);
+
+	return mergeRecentByRecency(5, published.items, drafts.items, scheduled.items);
+}
+
 function periodBounds(
 	period: AnalyticsPeriod,
 	start?: string,
@@ -112,7 +150,11 @@ function computeDeltas(current: MeAnalytics | null, previous: MeAnalytics | null
 export const DASHBOARD_LOADERS: Record<string, (ctx: ApiContext, params?: DashboardLoaderParams) => Promise<unknown>> = {
 	overview: async (ctx) => ({
 		analytics: await apiGet<MeAnalytics>(ctx, '/me/analytics').catch(() => null),
-		recent: (await apiList<unknown>(ctx, '/me/content?page_size=5').catch(() => ({ items: [] }))).items,
+		// §50 2026-12-30 amendment — the recent panel merges publication states
+		// (published + drafts + scheduled) so work in progress is resumable
+		// from the dashboard; a published-only panel renders empty for users
+		// whose entire recent activity is uncompleted drafts.
+		recent: await fetchRecentMerged(ctx),
 		// Phase 18.01 — wallet + unread summary cards. Follower/following
 		// counts come from /me/analytics (total_followers/total_following),
 		// not a separate /me/followers/summary endpoint.
