@@ -396,6 +396,16 @@ func (s *Service) DefaultPersonaID(ctx context.Context) (pgtype.UUID, error) {
 		return id, err
 	}
 
+	// system_settings.value is jsonb — GetSetting returns the serialized
+	// form, so a stored uuid arrives wrapped in quotes ("<uuid>"). Scanning
+	// that raw text never parses, which silently broke this fallback for
+	// every configured production (AI-008). Unmarshal first; tolerate an
+	// already-bare value for operators who wrote one.
+	var unquoted string
+	if json.Unmarshal([]byte(val), &unquoted) == nil && unquoted != "" {
+		val = unquoted
+	}
+
 	if uerr := id.Scan(val); uerr != nil {
 		return id, uerr
 	}
