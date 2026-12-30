@@ -46,3 +46,16 @@ database; `JC_TEST_DATABASE_URL` (scratch db `japa_test`) for suites that do
 not fully clean up by design (e.g. internal/wiki store ops). The scratch DB
 drifts behind on migrations — apply them with
 `JC_DATABASE_URL=<scratch-dsn> go run ./cmd/migrate/`.
+
+## Production promotion pipeline
+
+`deploy-production.yml` promotes by exact commit sha: `promote-api` retags
+`registry-ci.japa.to:5443/japa-api:{sha}` to `:production`, so the sha-tagged
+api image must already exist — it is only built by a Deploy Staging run whose
+build matrix included `api`. For frontend-only trains this is easy to miss:
+dispatching staging with `apps: main` builds no api image, and the production
+promotion then fails at `Retag api staging → production` with `not found`.
+Rule of thumb: before promoting sha S to production, confirm a staging run at
+S built the api (dispatch staging with `apps: api,main` — or `all` — even when
+only frontends changed; the api image content is unchanged but the sha tag is
+the promotion contract).
