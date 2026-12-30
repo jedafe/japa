@@ -371,6 +371,10 @@
 					live.session_id = sid;
 					startSessionPoll(sid);
 				} else {
+					// No running session to re-attach to — covers both the
+					// unrecoverable mid-stream drop and the pre-first-event
+					// failure after the retry (in_progress is still true then,
+					// so that case arrives here too).
 					live.in_progress = false;
 					if (streamError !== null && !abort.signal.aborted) {
 						live.error = pt(
@@ -382,14 +386,6 @@
 						live.content = pt('ai.panel.stream_closed', 'Stream closed.');
 					}
 				}
-			} else if (streamError !== null && !abort.signal.aborted) {
-				// Failure before the first event even after the retry.
-				live.in_progress = false;
-				live.error = pt(
-					'ai.panel.error_network',
-					"Couldn't reach the server. Check your connection and try again."
-				);
-				if (!composer) composer = message; // don't eat the user's draft
 			}
 			turns = [...turns];
 		} finally {
