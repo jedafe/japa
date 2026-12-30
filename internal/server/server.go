@@ -3043,7 +3043,13 @@ func NewServer(database *db.DB, cfg *config.Config) *chi.Mux {
 	languageTestHubHandlers.SetAsynqClient(asynqClient)
 
 	aiHandlers := ai.NewHandlers(aiDispatcher, aiStore)
-	aiHandlers.SetHonchoClient(honchoClient)
+	// Honcho is optional infrastructure — §11 documents the sweep skipping
+	// entirely when JC_HONCHO_URL is unset, and the chat memory integration
+	// follows the same posture: without an explicit deployment the client
+	// would point at a dead localhost default and WARN-spam every turn.
+	if os.Getenv("JC_HONCHO_URL") != "" {
+		aiHandlers.SetHonchoClient(honchoClient)
+	}
 	aiHandlers.SetSettings(settingsService)
 	aiHandlers.SetFeatureChecker(featureChecker) // feature.japabot reads feature_flags (same key as the route gate)
 	aiHandlers.SetRBAC(rbacResolver)             // ADR-025: ai.context.* category node checks
