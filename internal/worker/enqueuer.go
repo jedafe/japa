@@ -54,10 +54,12 @@ func (e *Enqueuer) Enqueue(taskType string, payload []byte, opts ...interface{})
 	}
 
 	info, err := e.client.Enqueue(asynq.NewTask(taskType, payload), asynqOpts...)
-	if err == nil && info != nil {
+	if err == nil && info != nil && (taskType == TypeContentRecompose) {
 		// AI-009 instrumentation: pin the valkey-side write so a task that
 		// never fires can be attributed — write confirmed vs never written.
-		slog.Debug("worker: task enqueued", "type", taskType, "id", info.ID, "queue", info.Queue)
+		// Scoped to the compose family under active investigation; a blanket
+		// log would spam per-notification volume.
+		slog.Info("worker: task enqueued", "type", taskType, "id", info.ID, "queue", info.Queue)
 	}
 
 	return err
