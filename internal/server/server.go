@@ -3243,6 +3243,16 @@ func NewServer(database *db.DB, cfg *config.Config) *chi.Mux {
 	// zero-option GetMediaURL); the tags service matches the ai package
 	// interface 1:1 and wires directly.
 	agentDeps.Media = &agentMediaAdapter{svc: mediaService}
+	// Content imagery tools (spec 2026-12-31 §10): generation assembles
+	// the live collaborators — dispatch/flag/cost/usage/budget — each
+	// resolved per call so hot-reload applies without a restart.
+	agentDeps.ImageGeneration = &agentImageGenerationAdapter{
+		dispatcher: aiDispatcher,
+		flags:      featureChecker,
+		costs:      ai.NewCostEstimator(settingsService),
+		usage:      aiStore,
+		preflight:  aiPreflight,
+	}
 	agentDeps.Tags = tagsService
 	// Phase 9: tools registry for tools.list / tools.read handlers. The
 	// adapter queries per-tool tables directly via the reader pool so the

@@ -936,6 +936,10 @@ type ToolDeps struct {
 	// tools return "not configured".
 	Media MediaService
 
+	// ImageGeneration backs media.generate_image (spec 2026-12-31 §10).
+	// nil → the tool returns "not configured".
+	ImageGeneration ImageGenerationService
+
 	// Tags backs the §103 content tagging agent tools (content.add_tags,
 	// content.remove_tags, tags.list) and the create-time tagging parity
 	// path in content.create/content.create_draft. nil → tag resolution
@@ -985,6 +989,67 @@ type MediaService interface {
 	ListMedia(ctx context.Context, uploaderID *pgtype.UUID, mimeType, query, status, flagged *string, deleted, missing string, limit, offset int32) ([]gen.Medium, int32, error)
 	// GetMediaURL builds the serve/proxy URL for a media row.
 	GetMediaURL(m *gen.Medium) string
+	// GetMediaServeURL builds the stable /media/serve/ embed URL — the form
+	// content bodies persist. Signed imgproxy derivatives are display-time
+	// only and must never be embedded (spec 2026-12-31 §10).
+	GetMediaServeURL(m *gen.Medium) string
+	// CaptureAndStoreScreenshot captures one page through the render
+	// service and ingests it as caller-owned media in a single flow —
+	// provenance written at insert (§5.2/§10 media.capture_screenshot).
+	CaptureAndStoreScreenshot(ctx context.Context, uploaderID pgtype.UUID, req MediaScreenshotInput) (pgtype.UUID, *MediaScreenshotResult, error)
+	// StoreFromBytes ingests caller-supplied bytes through the member
+	// ingestion policy — content-sniffed MIME validation, size cap,
+	// raster optimization, virus-scan enqueue (media.ingest_bytes).
+	StoreFromBytes(ctx context.Context, uploaderID pgtype.UUID, data []byte, filename string, attribution *MediaAttributionInput) (pgtype.UUID, error)
+	// StoreFromBytesWithProvenance is the provenance-carrying byte path for
+	// AI-generated imagery — the generation metadata lands at insert.
+	StoreFromBytesWithProvenance(ctx context.Context, uploaderID pgtype.UUID, data []byte, filename string, attribution *MediaAttributionInput, provenance json.RawMessage) (pgtype.UUID, error)
+}
+
+// MediaScreenshotInput mirrors media.ScreenshotCaptureRequest without
+// importing internal/media.
+type MediaScreenshotInput struct {
+	URL            string
+	WaitSelector   string
+	TimeoutMs      int
+	ViewportWidth  int
+	ViewportHeight int
+	FullPage       bool
+	Format         string
+}
+
+// MediaScreenshotResult mirrors the capture metadata of
+// media.ScreenshotCapture the tool response surfaces.
+type MediaScreenshotResult struct {
+	Width      int
+	Height     int
+	FinalURL   string
+	CapturedAt string
+}
+
+// ImageGenerationService is the narrow collaboration set the
+// media.generate_image tool needs (spec 2026-12-31 §6/§10): dispatch
+// through the image_generation chain, per-image cost estimation, usage
+// recording, feature-flag reachability, and the caller's daily cost
+// budget. nil → the tool returns "not configured".
+type ImageGenerationService interface {
+	// DispatchImage generates through the image_generation provider chain.
+	DispatchImage(ctx context.Context, req ImageGenerationRequest) (ImageGenerationResult, error)
+	// ImageGenerationEnabled resolves feature.ai_image_generation — live
+	// per call so hot-reload toggles apply without a restart.
+	ImageGenerationEnabled(ctx context.Context) bool
+	// EstimateImageCost prices count images at size/quality for the
+	// provider/model that produced them.
+	EstimateImageCost(ctx context.Context, provider, model, size, quality string, count int) float64
+	// RecordImageUsage writes the ai_usage_log row — zero tokens, cost in
+	// cost_usd, parameters in meta.
+	RecordImageUsage(ctx context.Context, userID pgtype.UUID, provider, model, requestRef string, costUSD float64, meta json.RawMessage)
+	// CheckImageCostBudget enforces the caller's unified daily cost cap
+	// before dispatch. Nil error means admit.
+	CheckImageCostBudget(ctx context.Context, userID pgtype.UUID) error
+	// RecordImageCost accumulates the spend into the caller's unified
+	// daily cost budget after a successful generation.
+	RecordImageCost(ctx context.Context, userID pgtype.UUID, costUSD float64)
 }
 
 // TagsService is the subset of internal/tags.Service the tagging tools

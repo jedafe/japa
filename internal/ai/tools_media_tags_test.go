@@ -20,10 +20,15 @@ import (
 // ---------------------------------------------------------------------------
 
 type stubMediaService struct {
-	storedURL       string
-	storedFilename  string
-	storedAttr      *MediaAttributionInput
-	storeErr        error
+	storedURL        string
+	storedFilename   string
+	storedAttr       *MediaAttributionInput
+	storedBytesLen   int
+	storedProvenance json.RawMessage
+	capturedURL      string
+	captureErr       error
+	storeBytesErr    error
+	storeErr         error
 	media           gen.Medium
 	getErr          error
 	updatedAlt      *string
@@ -93,6 +98,48 @@ func (s *stubMediaService) ListMedia(ctx context.Context, uploaderID *pgtype.UUI
 
 func (s *stubMediaService) GetMediaURL(m *gen.Medium) string {
 	return "https://media.example.test/" + m.StoragePath
+}
+
+func (s *stubMediaService) GetMediaServeURL(m *gen.Medium) string {
+	return "/media/serve/" + m.StorageBucket + "/" + m.StoragePath
+}
+
+func (s *stubMediaService) CaptureAndStoreScreenshot(ctx context.Context, uploaderID pgtype.UUID, req MediaScreenshotInput) (pgtype.UUID, *MediaScreenshotResult, error) {
+	if s.captureErr != nil {
+		return pgtype.UUID{}, nil, s.captureErr
+	}
+
+	s.capturedURL = req.URL
+
+	return s.media.ID, &MediaScreenshotResult{
+		Width:      1440,
+		Height:     900,
+		FinalURL:   req.URL,
+		CapturedAt: "2026-01-15T10:00:00Z",
+	}, nil
+}
+
+func (s *stubMediaService) StoreFromBytes(ctx context.Context, uploaderID pgtype.UUID, data []byte, filename string, attribution *MediaAttributionInput) (pgtype.UUID, error) {
+	if s.storeBytesErr != nil {
+		return pgtype.UUID{}, s.storeBytesErr
+	}
+
+	s.storedBytesLen = len(data)
+	s.storedFilename = filename
+
+	return s.media.ID, nil
+}
+
+func (s *stubMediaService) StoreFromBytesWithProvenance(ctx context.Context, uploaderID pgtype.UUID, data []byte, filename string, attribution *MediaAttributionInput, provenance json.RawMessage) (pgtype.UUID, error) {
+	if s.storeBytesErr != nil {
+		return pgtype.UUID{}, s.storeBytesErr
+	}
+
+	s.storedBytesLen = len(data)
+	s.storedFilename = filename
+	s.storedProvenance = provenance
+
+	return s.media.ID, nil
 }
 
 type stubTagsService struct {

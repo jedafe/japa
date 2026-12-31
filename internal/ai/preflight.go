@@ -366,3 +366,31 @@ func (p *Preflight) RecordCost(ctx context.Context, userID pgtype.UUID, cost flo
 		}
 	}
 }
+
+// CheckCostBudget enforces only the unified daily cost cap — no query-count
+// increment. media.generate_image uses it before image dispatch (spec
+// 2026-12-31 §10): generation spends real inference money inside an agent
+// turn whose query admission was already counted, so double-incrementing
+// the query counter would mis-meter. A nil preflight/budget client or
+// invalid userID admits; Valkey failures fail open exactly like
+// CheckBudget.
+func (p *Preflight) CheckCostBudget(ctx context.Context, userID pgtype.UUID) *PreflightError {
+	if p == nil || p.budget == nil || !userID.Valid {
+		return nil
+	}
+
+	if costCap := p.dailyCostLimit(ctx); costCap > 0 {
+		raw, err := p.budget.Get(ctx, aiCostKey(userID))
+		if err == nil && raw != "" {
+			if total, perr := strconv.ParseFloat(raw, 64); perr == nil && total >= costCap {
+				return &PreflightError{
+					Status:  http.StatusPaymentRequired,
+					Code:    "ai_daily_budget",
+					Message: "Daily AI spend budget exceeded",
+				}
+			}
+		}
+	}
+
+	return nil
+}

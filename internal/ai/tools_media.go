@@ -391,6 +391,12 @@ func mediaRowToMap(deps *ToolDeps, m *gen.Medium) map[string]any {
 		if url := deps.Media.GetMediaURL(m); url != "" {
 			out["url"] = url
 		}
+
+		// serve_url is the stable embed form bodies persist — the signed
+		// imgproxy url above is display-time only (spec 2026-12-31 §10).
+		if serveURL := deps.Media.GetMediaServeURL(m); serveURL != "" {
+			out["serve_url"] = serveURL
+		}
 	}
 
 	return out

@@ -277,6 +277,12 @@ var apiKeyWriteScopes = map[string]string{
 	"media.ingest_url":     "api.write.media",
 	"media.update":         "api.write.media",
 	"media.delete":         "api.write.media",
+	// Content imagery tools (spec 2026-12-31 §10) — same media lane as
+	// the rest of the library writes; the dedicated media.generate RBAC
+	// node additionally gates generation inside the executor.
+	"media.capture_screenshot": "api.write.media",
+	"media.generate_image":     "api.write.media",
+	"media.ingest_bytes":       "api.write.media",
 
 	// agent.write.editorial — editorial content operations.
 	"content.compose":              laneEditorialWrite,

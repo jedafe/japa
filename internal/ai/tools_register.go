@@ -59,6 +59,14 @@ func RegisterPhase4Tools(registry *ToolHandlerRegistry, deps *ToolDeps) {
 	registry.RegisterHandler("media.list", MediaListHandler(deps))
 	registry.RegisterHandler("media.get", MediaGetHandler(deps))
 
+	// --- Content imagery tools (spec 2026-12-31-content-imagery §10,
+	// migration 001370) — screenshot capture through the render service,
+	// metered generation through the image_generation chain, and the
+	// terminal-lane byte ingestion path.
+	registry.RegisterHandler("media.capture_screenshot", MediaCaptureScreenshotHandler(deps))
+	registry.RegisterHandler("media.generate_image", MediaGenerateImageHandler(deps))
+	registry.RegisterHandler("media.ingest_bytes", MediaIngestBytesHandler(deps))
+
 	// --- Assist tools (§20 V1 catalog; migration 000847) ---
 	// The six in-editor assist ops, shared with POST /ai/assist/* via
 	// deps.Assist. All six ai_tools rows carry

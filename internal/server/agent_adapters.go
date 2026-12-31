@@ -5473,3 +5473,160 @@ func (a *agentMediaAdapter) ListMedia(ctx context.Context, uploaderID *pgtype.UU
 func (a *agentMediaAdapter) GetMediaURL(m *gen.Medium) string {
 	return a.svc.GetMediaURL(m, media.ImageProxyOpts{})
 }
+
+func (a *agentMediaAdapter) GetMediaServeURL(m *gen.Medium) string {
+	if m == nil {
+		return ""
+	}
+
+	return media.ServeURL(m.StorageBucket, m.StoragePath)
+}
+
+// CaptureAndStoreScreenshot mirrors the media service capture flow with
+// error translation into the ai package's wiring-layer sentinels — the
+// tools distinguish unavailable/walled/invalid-target outcomes for honest
+// caller guidance. IngestionMember binds: the key owner picks the capture
+// target exactly as they pick ingest URLs.
+func (a *agentMediaAdapter) CaptureAndStoreScreenshot(ctx context.Context, uploaderID pgtype.UUID, req ai.MediaScreenshotInput) (pgtype.UUID, *ai.MediaScreenshotResult, error) {
+	mediaID, capture, err := a.svc.CaptureAndStoreScreenshot(ctx, uploaderID, media.ScreenshotCaptureRequest{
+		URL:            req.URL,
+		WaitSelector:   req.WaitSelector,
+		TimeoutMs:      req.TimeoutMs,
+		ViewportWidth:  req.ViewportWidth,
+		ViewportHeight: req.ViewportHeight,
+		FullPage:       req.FullPage,
+		Format:         req.Format,
+	}, media.IngestionMember)
+	if err != nil {
+		switch {
+		case errors.Is(err, media.ErrScreenshotUnavailable):
+			return pgtype.UUID{}, nil, ai.ErrScreenshotCaptureUnavailable
+		case errors.Is(err, media.ErrScreenshotWalled):
+			return pgtype.UUID{}, nil, ai.ErrScreenshotTargetWalled
+		case errors.Is(err, media.ErrScreenshotTargetInvalid):
+			return pgtype.UUID{}, nil, fmt.Errorf("%w: %s", ai.ErrScreenshotTargetInvalid, err.Error())
+		case errors.Is(err, media.ErrIngestTypeRestricted):
+			return pgtype.UUID{}, nil, ai.ErrIngestTypeRestricted
+		}
+
+		return pgtype.UUID{}, nil, err
+	}
+
+	return mediaID, &ai.MediaScreenshotResult{
+		Width:      capture.Width,
+		Height:     capture.Height,
+		FinalURL:   capture.FinalURL,
+		CapturedAt: capture.CapturedAt.UTC().Format("2006-01-02T15:04:05Z"),
+	}, nil
+}
+
+// StoreFromBytes ingests caller-supplied bytes under the member policy —
+// the terminal-lane byte path (spec 2026-12-31 §10).
+func (a *agentMediaAdapter) StoreFromBytes(ctx context.Context, uploaderID pgtype.UUID, data []byte, filename string, attribution *ai.MediaAttributionInput) (pgtype.UUID, error) {
+	id, err := a.svc.StoreFromBytes(ctx, uploaderID, data, filename, mediaAttributionFromInput(attribution), media.IngestionMember)
+	if errors.Is(err, media.ErrIngestTypeRestricted) {
+		return pgtype.UUID{}, ai.ErrIngestTypeRestricted
+	}
+
+	return id, err
+}
+
+// StoreFromBytesWithProvenance is the generation path — provenance lands
+// at insert so the media row carries its generation metadata from birth.
+func (a *agentMediaAdapter) StoreFromBytesWithProvenance(ctx context.Context, uploaderID pgtype.UUID, data []byte, filename string, attribution *ai.MediaAttributionInput, provenance json.RawMessage) (pgtype.UUID, error) {
+	id, err := a.svc.StoreFromBytesWithProvenance(ctx, uploaderID, data, filename, mediaAttributionFromInput(attribution), media.IngestionMember, provenance)
+	if errors.Is(err, media.ErrIngestTypeRestricted) {
+		return pgtype.UUID{}, ai.ErrIngestTypeRestricted
+	}
+
+	return id, err
+}
+
+// mediaAttributionFromInput converts the ai mirror attribution type.
+func mediaAttributionFromInput(attribution *ai.MediaAttributionInput) *media.MediaAttribution {
+	if attribution == nil {
+		return nil
+	}
+
+	return &media.MediaAttribution{
+		SourcePlatform:        attribution.SourcePlatform,
+		SourcePhotographer:    attribution.SourcePhotographer,
+		SourcePhotographerURL: attribution.SourcePhotographerURL,
+		SourceLicense:         attribution.SourceLicense,
+		SourceLicenseURL:      attribution.SourceLicenseURL,
+		SourcePhotoID:         attribution.SourcePhotoID,
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Image generation tool dependencies (spec 2026-12-31-content-imagery §10)
+// ---------------------------------------------------------------------------
+
+// agentImageGenerationAdapter assembles the ai.ImageGenerationService
+// surface from the live collaborators — dispatcher, feature checker, cost
+// estimator, usage store, and the unified-budget preflight.
+type agentImageGenerationAdapter struct {
+	dispatcher *ai.Dispatcher
+	flags      interface{ IsEnabled(ctx context.Context, key string) bool }
+	costs      *ai.CostEstimator
+	usage      interface {
+		RecordAIUsageMeta(ctx context.Context, userID pgtype.UUID, provider, model, taskType, requestRef string, promptTokens, completionTokens, totalTokens int32, costUSD float64, meta json.RawMessage) error
+	}
+	preflight interface {
+		CheckCostBudget(ctx context.Context, userID pgtype.UUID) *ai.PreflightError
+		RecordCost(ctx context.Context, userID pgtype.UUID, cost float64)
+	}
+}
+
+func (a *agentImageGenerationAdapter) DispatchImage(ctx context.Context, req ai.ImageGenerationRequest) (ai.ImageGenerationResult, error) {
+	return a.dispatcher.DispatchImage(ctx, req)
+}
+
+func (a *agentImageGenerationAdapter) ImageGenerationEnabled(ctx context.Context) bool {
+	if a.flags == nil {
+		return false
+	}
+
+	return a.flags.IsEnabled(ctx, "feature.ai_image_generation")
+}
+
+func (a *agentImageGenerationAdapter) EstimateImageCost(ctx context.Context, provider, model, size, quality string, count int) float64 {
+	if a.costs == nil {
+		return 0
+	}
+
+	return a.costs.EstimateImageCost(ctx, provider, model, size, quality, count)
+}
+
+// RecordImageUsage writes the metering row — best-effort exactly like the
+// text-pipeline usage recording: metering must never break the work it
+// observes.
+func (a *agentImageGenerationAdapter) RecordImageUsage(ctx context.Context, userID pgtype.UUID, provider, model, requestRef string, costUSD float64, meta json.RawMessage) {
+	if a.usage == nil {
+		return
+	}
+
+	if err := a.usage.RecordAIUsageMeta(ctx, userID, provider, model, "image_generation", requestRef, 0, 0, 0, costUSD, meta); err != nil {
+		slog.Warn("ai: failed to record image generation usage", "error", err)
+	}
+}
+
+func (a *agentImageGenerationAdapter) CheckImageCostBudget(ctx context.Context, userID pgtype.UUID) error {
+	if a.preflight == nil {
+		return nil
+	}
+
+	if perr := a.preflight.CheckCostBudget(ctx, userID); perr != nil {
+		return errors.New(perr.Message)
+	}
+
+	return nil
+}
+
+func (a *agentImageGenerationAdapter) RecordImageCost(ctx context.Context, userID pgtype.UUID, costUSD float64) {
+	if a.preflight == nil {
+		return
+	}
+
+	a.preflight.RecordCost(ctx, userID, costUSD)
+}
