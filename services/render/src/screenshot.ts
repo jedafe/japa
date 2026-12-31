@@ -101,3 +101,54 @@ export function imageDimensions(buf: Buffer, format: "png" | "jpeg"): { width: n
 
   return null;
 }
+
+// AUTH_WALL_HOST_PATHS are well-known login-interstitial locations by
+// host — the platforms whose auth redirects never carry a "/login" path
+// shape the generic matcher would catch.
+const AUTH_WALL_HOST_PATHS: [RegExp, RegExp][] = [
+  [/^(www\.)?linkedin\.com$/i, /^\/authwall/i],
+  [/^(www\.)?facebook\.com$/i, /^\/login/i],
+  [/^(www\.)?instagram\.com$/i, /^\/accounts\/login/i],
+  [/^(www\.)?(x|twitter)\.com$/i, /^\/i\/flow\/login/i],
+];
+
+// GENERIC_AUTH_PATH matches the common login/signin interstitial path
+// shapes on any host.
+const GENERIC_AUTH_PATH = /^\/(login|signin|sign-in|sign_in|auth|authwall|log-in)(\/|$)/i;
+
+function isAuthPath(host: string, path: string): boolean {
+  for (const [hostRe, pathRe] of AUTH_WALL_HOST_PATHS) {
+    if (hostRe.test(host) && pathRe.test(path)) return true;
+  }
+
+  return GENERIC_AUTH_PATH.test(path);
+}
+
+// authWallRedirect reports whether navigation was redirected INTO a login
+// or auth interstitial — the requested page was not itself an auth path,
+// but the final landed page is. A capture of a login wall is never valid
+// editorial imagery: the content the article cites is not anonymously
+// visible, which is exactly the "wall means no capture" posture the
+// contract encodes for bot walls. Deliberately redirect-only: a caller
+// who explicitly targets a login page asked for that page, and a page
+// that happens to live at an auth-ish path without a redirect is captured
+// as-is.
+export function authWallRedirect(requestedURL: string, finalURL: string): boolean {
+  let requested: URL;
+  let final: URL;
+
+  try {
+    requested = new URL(requestedURL);
+    final = new URL(finalURL);
+  } catch {
+    return false;
+  }
+
+  if (isAuthPath(requested.hostname, requested.pathname)) return false;
+  if (!isAuthPath(final.hostname, final.pathname)) return false;
+
+  // Same URL, no redirect — nothing to flag.
+  if (requested.href === final.href) return false;
+
+  return true;
+}

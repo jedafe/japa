@@ -111,3 +111,42 @@ describe("full-page height cap", () => {
     expect(MAX_FULL_PAGE_HEIGHT).toBe(8000);
   });
 });
+
+import { authWallRedirect } from "./screenshot.ts";
+
+describe("authWallRedirect", () => {
+  test("flags a linkedin authwall redirect", () => {
+    expect(
+      authWallRedirect(
+        "https://www.linkedin.com/in/example",
+        "https://www.linkedin.com/authwall?trk=gf&sessionRedirect=https%3A%2F%2Fwww.linkedin.com%2Fin%2Fexample",
+      ),
+    ).toBe(true);
+  });
+
+  test("flags a generic login redirect", () => {
+    expect(authWallRedirect("https://example.org/article/42", "https://example.org/login?next=/article/42")).toBe(true);
+  });
+
+  test("flags signin path variants", () => {
+    expect(authWallRedirect("https://example.org/docs", "https://example.org/signin")).toBe(true);
+    expect(authWallRedirect("https://example.org/docs", "https://example.org/sign-in")).toBe(true);
+  });
+
+  test("does not flag an explicitly targeted login page", () => {
+    expect(authWallRedirect("https://example.org/login", "https://example.org/login")).toBe(false);
+  });
+
+  test("does not flag ordinary redirects", () => {
+    expect(authWallRedirect("https://example.org/old-page", "https://example.org/new-page")).toBe(false);
+    expect(authWallRedirect("http://example.com", "https://example.com/")).toBe(false);
+  });
+
+  test("does not flag non-auth content that merely contains auth words", () => {
+    expect(authWallRedirect("https://example.org/a", "https://example.org/help/how-to-login")).toBe(false);
+  });
+
+  test("handles unparseable input safely", () => {
+    expect(authWallRedirect("not a url", "also not")).toBe(false);
+  });
+});

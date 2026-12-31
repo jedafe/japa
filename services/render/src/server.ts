@@ -37,7 +37,7 @@ import { createServer, type IncomingMessage, type ServerResponse } from "node:ht
 import { BrowserPool } from "./browser.ts";
 import { isPrivateLiteral, resolvesToPrivate } from "./guard.ts";
 import { detectWall } from "./wall.ts";
-import { imageDimensions, MAX_FULL_PAGE_HEIGHT, normalizeScreenshotParams } from "./screenshot.ts";
+import { authWallRedirect, imageDimensions, MAX_FULL_PAGE_HEIGHT, normalizeScreenshotParams } from "./screenshot.ts";
 
 const PORT = intEnv("RENDER_PORT", 8300);
 const AUTH_TOKEN = process.env.RENDER_AUTH_TOKEN || "";
@@ -275,6 +275,15 @@ async function captureScreenshot(req: ScreenshotRequest): Promise<{ status: numb
         const html = await page.content().catch(() => "");
 
         if (html && detectWall(html)) {
+          return { status: 200, body: { final_url: page.url(), wall_detected: true } };
+        }
+
+        // Auth-wall redirect scan — a navigation that landed in a login
+        // interstitial means the cited content is not anonymously visible,
+        // which is the same editorial fact as a bot wall: no capture.
+        // DOM wall signatures miss these because the interstitial is a
+        // real page, not a challenge.
+        if (authWallRedirect(req.url, page.url())) {
           return { status: 200, body: { final_url: page.url(), wall_detected: true } };
         }
 
