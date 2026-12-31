@@ -39,7 +39,7 @@ import { isPrivateLiteral, resolvesToPrivate } from "./guard.ts";
 import { detectWall } from "./wall.ts";
 import { authWallRedirect, imageDimensions, isTargetNavigationError,
   isSelectorParseError,
-  isSelectorWaitTimeout, MAX_FULL_PAGE_HEIGHT, normalizeScreenshotParams } from "./screenshot.ts";
+  isSelectorWaitTimeout, MAX_FULL_PAGE_HEIGHT, normalizeScreenshotParams, scalarTypeError, withBudget } from "./screenshot.ts";
 
 const PORT = intEnv("RENDER_PORT", 8300);
 const AUTH_TOKEN = process.env.RENDER_AUTH_TOKEN || "";
@@ -139,6 +139,11 @@ async function render(req: RenderRequest): Promise<{ status: number; body: unkno
     return { status: 400, body: { error: "url must not target a private address" } };
   }
 
+  const scalarErr = scalarTypeError(req);
+  if (scalarErr) {
+    return { status: 400, body: { error: scalarErr } };
+  }
+
   const timeoutMs = Math.min(Math.max(req.timeout_ms || 30_000, 1_000), MAX_TIMEOUT_MS);
   const release = await sem.acquire();
 
@@ -166,7 +171,7 @@ async function render(req: RenderRequest): Promise<{ status: number; body: unkno
         // domcontentloaded.
         await page.waitForTimeout(500).catch(() => {});
 
-        let html = await page.content();
+        let html = await withBudget(page.content(), timeoutMs);
         let wall = detectWall(html);
 
         // solve:"auto" — bounded settle wait for non-interactive
@@ -175,7 +180,7 @@ async function render(req: RenderRequest): Promise<{ status: number; body: unkno
           const deadline = Date.now() + SOLVE_WAIT_MS;
           while (Date.now() < deadline) {
             await page.waitForTimeout(1000);
-            html = await page.content().catch(() => html);
+            html = await withBudget(page.content(), timeoutMs).catch(() => html);
             wall = detectWall(html);
             if (!wall) break;
           }
@@ -270,6 +275,11 @@ async function captureScreenshot(req: ScreenshotRequest): Promise<{ status: numb
     return { status: 400, body: { error: "url must not target a private address" } };
   }
 
+  const scalarErr = scalarTypeError(req);
+  if (scalarErr) {
+    return { status: 400, body: { error: scalarErr } };
+  }
+
   const norm = normalizeScreenshotParams(req);
   if (!norm.params) {
     return { status: 400, body: { error: norm.error } };
@@ -347,7 +357,7 @@ async function captureScreenshot(req: ScreenshotRequest): Promise<{ status: numb
         // wall_detected with NO image bytes: the contract is that walled
         // pages are never ingestible, so shipping the bytes would only
         // invite misuse.
-        const html = await page.content().catch(() => "");
+        const html = await withBudget(page.content(), remaining()).catch(() => "");
 
         if (html && detectWall(html)) {
           return { status: 200, body: { final_url: page.url(), wall_detected: true } };
@@ -373,14 +383,15 @@ async function captureScreenshot(req: ScreenshotRequest): Promise<{ status: numb
         let shot: Buffer;
 
         if (params.fullPage) {
-          const contentHeight = await page
-            .evaluate(() =>
+          const contentHeight = await withBudget(
+            page.evaluate(() =>
               Math.max(
                 document.body?.scrollHeight ?? 0,
                 document.documentElement?.scrollHeight ?? 0,
               ),
-            )
-            .catch(() => 0);
+            ),
+            remaining(),
+          ).catch(() => 0);
 
           if (contentHeight > 0) {
             const targetHeight = Math.min(Math.max(contentHeight, params.viewportHeight), MAX_FULL_PAGE_HEIGHT);

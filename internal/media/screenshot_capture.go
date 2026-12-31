@@ -230,8 +230,10 @@ func (s *Service) CaptureScreenshot(ctx context.Context, req ScreenshotCaptureRe
 
 // buildScreenshotRequest validates capture parameters and constructs the
 // service call. The returned cancel func releases the request deadline —
-// the total exceeds the capture timeout because goto, settle, and
-// rasterization each consume budget inside the service.
+// timeout plus headroom. The service enforces the timeout as a strict
+// total budget (spec §5.1), so the headroom covers only network transit,
+// response serialization, and clock-start asymmetry — never stacked
+// per-phase overruns.
 func (s *Service) buildScreenshotRequest(ctx context.Context, serviceURL string, req ScreenshotCaptureRequest) (*http.Request, string, context.CancelFunc, error) {
 	timeoutMs := req.TimeoutMs
 	if timeoutMs <= 0 && s.settings != nil {

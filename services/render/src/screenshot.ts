@@ -174,6 +174,51 @@ export function isSelectorParseError(msg: string): boolean {
   return /parsing css selector|not a valid selector/i.test(msg);
 }
 
+// withBudget races a page operation against the remaining capture budget.
+// playwright cannot time out main-thread-dependent calls (evaluate,
+// content): a page whose JS never yields starves them forever, and because
+// the await never settles the finally-blocks downstream never run — the
+// page, the context, and the render slot leak permanently. Since the pool
+// is shared, a handful of broken-but-public pages is a service outage.
+// The race rejects once the budget is gone, so the await always settles,
+// cleanup always runs, and the orphaned operation dies with the page it
+// hung on. Ordinary rejections propagate unchanged — callers keep their
+// existing catch fallbacks; only the infinite-hang case changes behavior.
+export async function withBudget<T>(p: Promise<T>, ms: number): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const bail = new Promise<never>((_resolve, reject) => {
+    timer = setTimeout(
+      () => reject(new Error("page operation exceeded the remaining capture budget — the target main thread is not responding")),
+      Math.max(ms, 1),
+    );
+  });
+  try {
+    return await Promise.race([p, bail]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+// scalarTypeError rejects type-confused scalar inputs before any math
+// touches them. JSON carries no type guarantees: a non-numeric timeout_ms
+// coerces through Math.max to NaN, and because NaN comparisons are always
+// false every budget check downstream would silently pass — the strict
+// total-budget contract void, the deadline NaN, playwright handed garbage.
+// A non-string wait_selector is the same class: it reaches playwright and
+// its type error is indistinguishable from a service fault downstream.
+// Garbage input is a 400 exactly like a malformed URL — it must be caught
+// here, at the boundary, where the caller's mistake is still knowable.
+export function scalarTypeError(req: { timeout_ms?: unknown; wait_selector?: unknown }): string | null {
+  if (req.timeout_ms !== undefined && req.timeout_ms !== null &&
+      (typeof req.timeout_ms !== "number" || !Number.isFinite(req.timeout_ms))) {
+    return "timeout_ms must be a finite number";
+  }
+  if (req.wait_selector !== undefined && req.wait_selector !== null && typeof req.wait_selector !== "string") {
+    return "wait_selector must be a string";
+  }
+  return null;
+}
+
 // isSelectorWaitTimeout identifies wait_selector timeouts: navigation
 // already SUCCEEDED (the page loaded, the service is provably healthy)
 // and only the caller-requested selector never appeared — a property of

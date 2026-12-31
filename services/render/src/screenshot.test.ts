@@ -11,6 +11,8 @@ import {
   MIN_VIEWPORT_WIDTH,
   imageDimensions,
   normalizeScreenshotParams,
+  scalarTypeError,
+  withBudget,
 } from "./screenshot.ts";
 
 describe("normalizeScreenshotParams", () => {
@@ -229,5 +231,56 @@ describe("target navigation error taxonomy", () => {
     // match it, or the 422 classification would never be reached.
     expect(/timeout/i.test("net::ERR_TIMED_OUT")).toBe(false);
     expect(/timeout/i.test("net::ERR_CONNECTION_TIMED_OUT")).toBe(false);
+  });
+});
+
+describe("scalarTypeError", () => {
+  test("accepts absent and valid scalars", () => {
+    expect(scalarTypeError({})).toBeNull();
+    expect(scalarTypeError({ timeout_ms: 5000, wait_selector: "p" })).toBeNull();
+    // null/undefined are absent — the defaulting layer treats them as unset
+    expect(scalarTypeError({ timeout_ms: null as unknown as undefined })).toBeNull();
+  });
+
+  test("rejects non-numeric timeout_ms — the NaN bypass", () => {
+    // Math.max("abc", 1000) is NaN, NaN < x is always false: without this
+    // guard every budget check downstream silently passes and the strict
+    // total-budget contract is void.
+    expect(scalarTypeError({ timeout_ms: "abc" })).toMatch(/finite number/);
+    expect(scalarTypeError({ timeout_ms: {} })).toMatch(/finite number/);
+    expect(scalarTypeError({ timeout_ms: true })).toMatch(/finite number/);
+    expect(scalarTypeError({ timeout_ms: NaN })).toMatch(/finite number/);
+  });
+
+  test("rejects non-string wait_selector", () => {
+    expect(scalarTypeError({ wait_selector: 42 })).toMatch(/must be a string/);
+    expect(scalarTypeError({ wait_selector: ["p"] })).toMatch(/must be a string/);
+  });
+});
+
+describe("withBudget", () => {
+  test("resolves fast operations normally", async () => {
+    expect(await withBudget(Promise.resolve(42), 500)).toBe(42);
+  });
+
+  test("propagates ordinary rejections unchanged", async () => {
+    await expect(withBudget(Promise.reject(new Error("boom")), 500)).rejects.toThrow("boom");
+  });
+
+  test("rejects never-settling operations within the budget", async () => {
+    // The leak this exists for: a hung main thread never settles the
+    // operation — without the race the await blocks forever and the
+    // render slot is never released.
+    const never = new Promise(() => {});
+    const start = Date.now();
+    await expect(withBudget(never, 30)).rejects.toThrow(/main thread is not responding/);
+    expect(Date.now() - start).toBeLessThan(500);
+  });
+
+  test("does not reject after the operation wins the race", async () => {
+    // A slow-but-in-budget operation resolves; the losing bail timer must
+    // not produce an unhandled rejection afterwards.
+    const slow = new Promise((resolve) => setTimeout(() => resolve("done"), 20));
+    expect(await withBudget(slow, 5_000)).toBe("done");
   });
 });

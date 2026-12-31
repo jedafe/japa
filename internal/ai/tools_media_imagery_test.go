@@ -686,3 +686,44 @@ func TestMediaCaptureScreenshotRejectsDegenerateTimeout(t *testing.T) {
 		t.Fatal("degenerate budget must never reach the capture adapter")
 	}
 }
+
+func TestMediaCaptureScreenshotReportsScanState(t *testing.T) {
+	t.Parallel()
+
+	// scan_enqueued is reportage (spec §10) in every ingestion response —
+	// the capture path must surface the acceptance outcome, and the field
+	// must be present in success responses, not just failure variants.
+	deps, svc := imageryTestDeps()
+	svc.scanEnqueued = true
+	svc.scanStateSet = true
+
+	handler := MediaCaptureScreenshotHandler(deps)
+
+	raw, _ := json.Marshal(mediaCaptureScreenshotArgs{
+		URL:     "https://example.com/page",
+		AltText: "Portal screenshot",
+	})
+
+	res, err := handler(context.Background(), json.RawMessage(raw), userUUID())
+	if err != nil {
+		t.Fatalf("handler error: %v", err)
+	}
+
+	if res.Status != ToolCallStatusSuccess {
+		t.Fatalf("unexpected failure: %v", res.Content)
+	}
+
+	var out map[string]any
+	if err := json.Unmarshal([]byte(res.Content), &out); err != nil {
+		t.Fatalf("unparseable response: %v", err)
+	}
+
+	got, present := out["scan_enqueued"]
+	if !present {
+		t.Fatal("scan_enqueued missing from the success response")
+	}
+
+	if got != true {
+		t.Fatalf("scan_enqueued must reflect the acceptance outcome: %v", got)
+	}
+}
