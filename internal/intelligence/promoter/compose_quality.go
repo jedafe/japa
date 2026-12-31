@@ -282,7 +282,7 @@ func (c *GuideComposer) finishComposition(ctx context.Context, in ComposeInput, 
 	result.Body = stripComposeEmbeddedImages(result.Body)
 	result.Body = enforceComposeLinkInventory(result.Body, internal, external)
 	result.Body = repairComposeLinks(result.Body, internal, external)
-	result = c.attachComposeImages(ctx, in, result)
+	result = c.attachComposeImages(ctx, in, result, external)
 	result.MetaTitle, result.MetaDescription = deriveComposeMeta(in.Title, result.Body)
 
 	return result
@@ -658,7 +658,7 @@ func markdownLinkText(s string) string {
 // attachComposeImages imports/selects licensed imagery and attaches it to the
 // result. The first asset is the feature image; a second is inserted inline
 // only for substantive articles that do not already contain an image.
-func (c *GuideComposer) attachComposeImages(ctx context.Context, in ComposeInput, result ComposeResult) ComposeResult {
+func (c *GuideComposer) attachComposeImages(ctx context.Context, in ComposeInput, result ComposeResult, external []externalLinkCandidate) ComposeResult {
 	if c == nil || c.images == nil {
 		return result
 	}
@@ -678,11 +678,25 @@ func (c *GuideComposer) attachComposeImages(ctx context.Context, in ComposeInput
 		query = strings.TrimSpace(strings.ReplaceAll(in.EntityType, "_", " "))
 	}
 
+	// The screenshot leg's subject inventory is the authoritative-page set
+	// the article is grounded in — the research seed plus the validated
+	// external candidates — citation-ranked so the pages the article
+	// actually links are captured first (spec 2026-12-31 §8.2/§8.3). The
+	// leg never invents URLs; an empty inventory simply yields no captures.
+	inventory := make([]ComposeSourcePage, 0, len(external)+1)
+	if strings.TrimSpace(in.SourceURL) != "" {
+		inventory = append(inventory, ComposeSourcePage{URL: in.SourceURL, Title: in.SourceName})
+	}
+	for _, cand := range external {
+		inventory = append(inventory, ComposeSourcePage{URL: cand.URL, Title: cand.Title})
+	}
+
 	assets, err := c.images.ComposeImages(ctx, ComposeImageRequest{
 		Query:      query,
 		EntityType: in.EntityType,
 		Title:      in.Title,
 		Count:      count,
+		SourcePages: citationRankedImageryPages(result.Body, inventory),
 	})
 	if err != nil {
 		slog.Warn("composer: image enrichment failed — continuing without images", "entity_type", in.EntityType, "error", err)
@@ -731,6 +745,32 @@ func composeBodyHasImage(body string) bool {
 }
 
 func composeImageCredit(image ComposeImage) string {
+	// Screenshot imagery carries editorial capture attribution instead of
+	// photographer credit (spec 2026-12-31 §3.1): the source page host,
+	// linked for verifiability, plus the capture month as the freshness
+	// signal readers need to judge a portal capture's currency.
+	if image.Kind == "screenshot" {
+		host := composeSourcePageHost(image.SourcePageURL)
+		if host == "" {
+			return ""
+		}
+
+		var credit strings.Builder
+		if image.SourcePageURL != "" {
+			fmt.Fprintf(&credit, "*Screenshot: [%s](%s)", markdownLinkText(host), strings.ReplaceAll(image.SourcePageURL, ")", "%29"))
+		} else {
+			fmt.Fprintf(&credit, "*Screenshot: %s", host)
+		}
+
+		if !image.CapturedAt.IsZero() {
+			fmt.Fprintf(&credit, " — captured %s", image.CapturedAt.Format("January 2006"))
+		}
+
+		credit.WriteString(".*")
+
+		return credit.String()
+	}
+
 	if image.Photographer == "" {
 		return ""
 	}
@@ -775,6 +815,21 @@ func insertInlineComposeImage(body string, image ComposeImage) string {
 	}
 
 	block += "\n"
+
+	// Citation-anchored placement (spec 2026-12-31 §8.3): a screenshot
+	// belongs immediately after the paragraph that first links its source
+	// page — the reader sees the capture exactly where the prose tells
+	// them to go look at the thing. Pages without a citation anchor fall
+	// through to the section-position heuristic.
+	if image.SourcePageURL != "" {
+		if anchor := composeCitationAnchorPosition(body, image.SourcePageURL); anchor >= 0 {
+			end := strings.Index(body[anchor:], "\n\n")
+			if end >= 0 {
+				insertAt := anchor + end
+				return strings.TrimRight(body[:insertAt], "\n") + block + strings.TrimLeft(body[insertAt:], "\n")
+			}
+		}
+	}
 
 	positions := []int{}
 
@@ -878,4 +933,106 @@ func truncateAtWord(s string, maxRunes int) string {
 	}
 
 	return strings.TrimRight(cut, " ,;:-") + "…"
+}
+
+// ---------------------------------------------------------------------------
+// Screenshot imagery helpers (spec 2026-12-31-content-imagery §8)
+// ---------------------------------------------------------------------------
+
+var htmlHrefTargetPattern = regexp.MustCompile(`(?i)href="([^"]+)"`)
+
+// citationRankedImageryPages orders the authoritative-page inventory for
+// screenshot capture: pages the final body actually cites come first in
+// citation order, followed by uncited inventory in research rank order.
+// Capture effort goes to the pages readers are actually sent to.
+func citationRankedImageryPages(body string, inventory []ComposeSourcePage) []ComposeSourcePage {
+	if len(inventory) == 0 {
+		return nil
+	}
+
+	canonical := map[string]ComposeSourcePage{}
+	orderedKeys := make([]string, 0, len(inventory))
+
+	for _, page := range inventory {
+		page.URL = strings.TrimSpace(page.URL)
+		if page.URL == "" {
+			continue
+		}
+
+		key := canonicalLinkKey(page.URL)
+		if key == "" {
+			continue
+		}
+
+		if _, dup := canonical[key]; dup {
+			continue
+		}
+
+		canonical[key] = page
+		orderedKeys = append(orderedKeys, key)
+	}
+
+	cited := map[string]bool{}
+	out := make([]ComposeSourcePage, 0, len(orderedKeys))
+
+	emitCited := func(target string) {
+		page, ok := canonical[canonicalLinkKey(target)]
+		if !ok || cited[page.URL] {
+			return
+		}
+
+		cited[page.URL] = true
+		out = append(out, page)
+	}
+
+	for _, m := range markdownLinkTargetPattern.FindAllStringSubmatch(body, -1) {
+		emitCited(m[1])
+	}
+
+	for _, m := range htmlHrefTargetPattern.FindAllStringSubmatch(body, -1) {
+		emitCited(m[1])
+	}
+
+	for _, key := range orderedKeys {
+		if page := canonical[key]; !cited[page.URL] {
+			out = append(out, page)
+		}
+	}
+
+	return out
+}
+
+// composeCitationAnchorPosition locates the first link in the body whose
+// target canonicalizes to the given source page — the insertion anchor for
+// that page's screenshot. Returns -1 when the page is never linked.
+func composeCitationAnchorPosition(body, sourcePageURL string) int {
+	want := canonicalLinkKey(sourcePageURL)
+	if want == "" {
+		return -1
+	}
+
+	for _, m := range markdownLinkTargetPattern.FindAllStringSubmatchIndex(body, -1) {
+		if canonicalLinkKey(body[m[2]:m[3]]) == want {
+			return m[0]
+		}
+	}
+
+	for _, m := range htmlHrefTargetPattern.FindAllStringSubmatchIndex(body, -1) {
+		if canonicalLinkKey(body[m[2]:m[3]]) == want {
+			return m[0]
+		}
+	}
+
+	return -1
+}
+
+// composeSourcePageHost derives the display host for screenshot credit
+// lines — www-prefix stripped so "canada.ca" reads cleanly.
+func composeSourcePageHost(rawURL string) string {
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil || u == nil {
+		return ""
+	}
+
+	return strings.TrimPrefix(strings.ToLower(u.Hostname()), "www.")
 }

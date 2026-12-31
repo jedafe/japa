@@ -2899,7 +2899,16 @@ func NewServer(database *db.DB, cfg *config.Config) *chi.Mux {
 		time.Duration(settingsService.GetIntOr(context.Background(), "intel.composition_timeout_seconds", 960))*time.Second,
 		promoter.WithComposerModel(settingsService.GetStringOr(context.Background(), "ai.model.default.content_generation", "")),
 		promoter.WithComposerInternalLinkProvider(&intelComposeInternalLinkProvider{queries: gen.New(database.Reader)}),
-		promoter.WithComposerImageProvider(&intelComposeStockImageProvider{stock: stockService, media: mediaService, uploaderID: intelDefaultAuthorID}),
+		promoter.WithComposerImageProvider(composeImageryProvider(composeImageryDeps{
+			stock:      stockService,
+			media:      mediaService,
+			dispatcher: aiDispatcher,
+			usage:      aiStore,
+			costs:      ai.NewCostEstimator(settingsService),
+			settings:   settingsService,
+			flags:      featureChecker,
+			uploaderID: intelDefaultAuthorID,
+		})),
 		promoter.WithComposerVoiceResolver((&intelComposeVoiceResolver{intel: intelStores, personas: personasStore, settings: settingsService}).ResolvePersonaVoice),
 		promoter.WithComposerHumanizeResolver(intelComposeHumanizeResolver(settingsService)),
 		promoter.WithComposerWebSearcher(func(ctx context.Context, query string, limit int) ([]ai.WebSearchResult, error) {

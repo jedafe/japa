@@ -418,3 +418,20 @@ func (d *Dispatcher) DispatchImage(ctx context.Context, req ImageGenerationReque
 
 	return ImageGenerationResult{}, fmt.Errorf("ai: all providers for category %q failed: %w", "image_generation", lastErr)
 }
+
+// WrapEditorialImagePrompt applies the non-overridable platform editorial
+// constraints to every member-facing or pipeline image-generation prompt
+// (spec 2026-12-31-content-imagery §6.4/§3.2): illustrative style, never
+// evidentiary. The wrapper is platform policy applied server-side — callers
+// supply only the subject.
+func WrapEditorialImagePrompt(subject string) string {
+	return `Editorial illustration for a relocation-and-immigration knowledge
+platform. Flat or painterly illustrative style. STRICT CONSTRAINTS:
+no photorealistic people and no identifiable faces; no government
+emblems, crests, flags-as-credentials, or official logos; no passports,
+visas, certificates, forms, documents, or ID-like artifacts; no user
+interfaces, screens, or anything resembling a real website or app
+screenshot; no watermarks or embedded text unless the prompt explicitly
+asks for a typographic poster. Subject:
+` + subject
+}

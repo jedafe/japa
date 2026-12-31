@@ -127,6 +127,26 @@ type ComposeImage struct {
 	PhotographerURL string
 	Provider        string
 	ProviderURL     string
+	// Kind is the imagery provenance class: "" / "stock" for licensed stock,
+	// "screenshot" for real-page editorial captures, "generated" for
+	// AI-generated illustration (spec 2026-12-31-content-imagery §3). Caption
+	// rendering and placement key off it.
+	Kind string
+	// SourcePageURL is the captured page for screenshot imagery — the
+	// citation anchor for inline placement. Empty for other kinds.
+	SourcePageURL string
+	// CapturedAt is the capture timestamp for screenshot imagery — the
+	// caption renders it as the freshness signal ("captured January 2026").
+	CapturedAt time.Time
+}
+
+// ComposeSourcePage is one authoritative page the article is grounded in —
+// a screenshot-capture candidate. Title is the page's own harvested title
+// when research captured one; it makes alt text describe what the capture
+// actually shows rather than bare-host filler.
+type ComposeSourcePage struct {
+	URL   string
+	Title string
 }
 
 // ComposeImageRequest asks for feature/inline imagery for one article.
@@ -135,6 +155,11 @@ type ComposeImageRequest struct {
 	EntityType string
 	Title      string
 	Count      int
+	// SourcePages is the citation-ranked inventory of authoritative pages
+	// the article is grounded in — research seed first, then validated
+	// external candidates, pages actually cited in the body first among
+	// them. The screenshot leg captures these; it never invents URLs.
+	SourcePages []ComposeSourcePage
 }
 
 // ComposeImageProvider searches/imports licensed imagery. Errors degrade to

@@ -1,0 +1,231 @@
+package server
+
+// Coverage for the imagery chain composition logic (spec 2026-12-31 §8.1):
+// leg ordering, failure degradation, slot filling, chain resolution.
+
+import (
+	"context"
+	"errors"
+	"testing"
+
+	"github.com/jedafe/japa/internal/intelligence/promoter"
+)
+
+type stubImageryLeg struct {
+	images []promoter.ComposeImage
+	err    error
+
+	seenCount int
+	called    bool
+}
+
+func (s *stubImageryLeg) ComposeImages(_ context.Context, req promoter.ComposeImageRequest) ([]promoter.ComposeImage, error) {
+	s.called = true
+	s.seenCount = req.Count
+
+	if s.err != nil {
+		return nil, s.err
+	}
+
+	out := s.images
+	if len(out) > req.Count {
+		out = out[:req.Count]
+	}
+
+	return out, nil
+}
+
+type stubSettings map[string]string
+
+func (s stubSettings) GetStringOr(_ context.Context, key, fallback string) string {
+	if v, ok := s[key]; ok {
+		return v
+	}
+
+	return fallback
+}
+
+func TestChainedImageryScreenshotFirstDegradation(t *testing.T) {
+	t.Parallel()
+
+	screenshot := &stubImageryLeg{err: errors.New("render circuit open")}
+	stock := &stubImageryLeg{images: []promoter.ComposeImage{{URL: "/media/serve/b/stock.png", Kind: ""}}}
+
+	chain := &chainedComposeImageProvider{
+		legs: map[string]promoter.ComposeImageProvider{
+			"screenshot": screenshot,
+			"stock":      stock,
+		},
+	}
+
+	out, err := chain.ComposeImages(context.Background(), promoter.ComposeImageRequest{EntityType: "guide", Count: 2})
+	if err != nil {
+		t.Fatalf("leg failure must degrade, not error: %v", err)
+	}
+
+	if !screenshot.called {
+		t.Fatal("screenshot leg must lead the guide chain")
+	}
+
+	if len(out) != 1 || out[0].URL != "/media/serve/b/stock.png" {
+		t.Fatalf("stock must fill after screenshot degradation: %+v", out)
+	}
+}
+
+func TestChainedImageryFillsRemainingSlots(t *testing.T) {
+	t.Parallel()
+
+	screenshot := &stubImageryLeg{images: []promoter.ComposeImage{{URL: "/media/serve/b/shot.png", Kind: "screenshot"}}}
+	stock := &stubImageryLeg{images: []promoter.ComposeImage{
+		{URL: "/media/serve/b/stock1.png"},
+		{URL: "/media/serve/b/stock2.png"},
+	}}
+
+	chain := &chainedComposeImageProvider{
+		legs: map[string]promoter.ComposeImageProvider{
+			"screenshot": screenshot,
+			"stock":      stock,
+		},
+	}
+
+	out, err := chain.ComposeImages(context.Background(), promoter.ComposeImageRequest{EntityType: "guide", Count: 2})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	if len(out) != 2 {
+		t.Fatalf("expected both slots filled, got %d", len(out))
+	}
+
+	if out[0].Kind != "screenshot" {
+		t.Fatalf("screenshot must fill first: %+v", out[0])
+	}
+
+	if stock.seenCount != 1 {
+		t.Fatalf("stock must be asked for the one remaining slot, was asked %d", stock.seenCount)
+	}
+}
+
+func TestChainedImageryDefaultChainStockOnly(t *testing.T) {
+	t.Parallel()
+
+	screenshot := &stubImageryLeg{images: []promoter.ComposeImage{{URL: "x"}}}
+	stock := &stubImageryLeg{images: []promoter.ComposeImage{{URL: "/media/serve/b/stock.png"}}}
+
+	chain := &chainedComposeImageProvider{
+		legs: map[string]promoter.ComposeImageProvider{
+			"screenshot": screenshot,
+			"stock":      stock,
+		},
+	}
+
+	// Non-instructional entity types keep the pre-chain stock-only behavior.
+	out, err := chain.ComposeImages(context.Background(), promoter.ComposeImageRequest{EntityType: "scholarship", Count: 1})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	if screenshot.called {
+		t.Fatal("default chain must not attempt captures")
+	}
+
+	if len(out) != 1 {
+		t.Fatalf("stock must serve the default chain: %+v", out)
+	}
+}
+
+func TestChainedImageryOperatorOverride(t *testing.T) {
+	t.Parallel()
+
+	screenshot := &stubImageryLeg{images: []promoter.ComposeImage{{URL: "/media/serve/b/shot.png", Kind: "screenshot"}}}
+	stock := &stubImageryLeg{images: []promoter.ComposeImage{{URL: "/media/serve/b/stock.png"}}}
+
+	chain := &chainedComposeImageProvider{
+		legs: map[string]promoter.ComposeImageProvider{
+			"screenshot": screenshot,
+			"stock":      stock,
+		},
+		settings: stubSettings{
+			"compose.imagery_chain": `{"guide": ["stock"]}`,
+		},
+	}
+
+	out, err := chain.ComposeImages(context.Background(), promoter.ComposeImageRequest{EntityType: "guide", Count: 1})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	if screenshot.called {
+		t.Fatal("operator chain must win over defaults")
+	}
+
+	if len(out) != 1 || out[0].URL != "/media/serve/b/stock.png" {
+		t.Fatalf("operator-configured stock-only guide chain not honored: %+v", out)
+	}
+}
+
+func TestChainedImageryUnknownLegIgnored(t *testing.T) {
+	t.Parallel()
+
+	stock := &stubImageryLeg{images: []promoter.ComposeImage{{URL: "/media/serve/b/stock.png"}}}
+
+	chain := &chainedComposeImageProvider{
+		legs: map[string]promoter.ComposeImageProvider{"stock": stock},
+		settings: stubSettings{
+			"compose.imagery_chain": `{"guide": ["teleportation", "stock"]}`,
+		},
+	}
+
+	out, err := chain.ComposeImages(context.Background(), promoter.ComposeImageRequest{EntityType: "guide", Count: 1})
+	if err != nil {
+		t.Fatalf("unknown legs must not break the chain: %v", err)
+	}
+
+	if len(out) != 1 {
+		t.Fatalf("valid legs must still serve: %+v", out)
+	}
+}
+
+func TestChainedImageryEmptyChainSettingFallsToDefaults(t *testing.T) {
+	t.Parallel()
+
+	screenshot := &stubImageryLeg{images: []promoter.ComposeImage{{URL: "x", Kind: "screenshot"}}}
+
+	chain := &chainedComposeImageProvider{
+		legs:     map[string]promoter.ComposeImageProvider{"screenshot": screenshot},
+		settings: stubSettings{"compose.imagery_chain": `not json`},
+	}
+
+	_, _ = chain.ComposeImages(context.Background(), promoter.ComposeImageRequest{EntityType: "guide", Count: 1})
+	if !screenshot.called {
+		t.Fatal("unparsable chain config must fall back to shipped defaults")
+	}
+}
+
+func TestChainedImageryOperatorPartialOverrideKeepsDefaults(t *testing.T) {
+	t.Parallel()
+
+	screenshot := &stubImageryLeg{images: []promoter.ComposeImage{{URL: "/media/serve/b/shot.png", Kind: "screenshot"}}}
+	stock := &stubImageryLeg{images: []promoter.ComposeImage{{URL: "/media/serve/b/stock.png"}}}
+
+	chain := &chainedComposeImageProvider{
+		legs: map[string]promoter.ComposeImageProvider{
+			"screenshot": screenshot,
+			"stock":      stock,
+		},
+		settings: stubSettings{
+			// Operator customizes guides only — wiki must keep its shipped
+			// screenshot-first default rather than falling to stock-only.
+			"compose.imagery_chain": `{"guide": ["stock"]}`,
+		},
+	}
+
+	_, err := chain.ComposeImages(context.Background(), promoter.ComposeImageRequest{EntityType: "wiki_page", Count: 1})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	if !screenshot.called {
+		t.Fatal("partial operator override must not blank other types' shipped defaults")
+	}
+}

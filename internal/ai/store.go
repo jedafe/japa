@@ -2,6 +2,7 @@ package ai
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"time"
@@ -303,6 +304,31 @@ func (s *Store) RecordAIUsage(ctx context.Context, userID pgtype.UUID, provider,
 		TotalTokens:      totalTokens,
 		CostUsd:          costUSD,
 		RequestRef:       &requestRef,
+	})
+	if err != nil {
+		return fmt.Errorf("recording ai usage: %w", err)
+	}
+
+	return nil
+}
+
+// RecordAIUsageMeta is the meta-carrying RecordAIUsage variant: per-image
+// generation rows (and future non-token modalities) record their
+// parameters — size/quality/count — in ai_usage_log.meta so spend audit
+// can reconstruct what was bought (spec 2026-12-31 §6.2). Token rows keep
+// using RecordAIUsage; the columns stay zero for image rows by design.
+func (s *Store) RecordAIUsageMeta(ctx context.Context, userID pgtype.UUID, provider, model, taskType, requestRef string, promptTokens, completionTokens, totalTokens int32, costUSD float64, meta json.RawMessage) error {
+	err := gen.New(s.write).InsertAIUsageLog(ctx, gen.InsertAIUsageLogParams{
+		UserID:           userID,
+		Provider:         provider,
+		Model:            model,
+		TaskType:         taskType,
+		PromptTokens:     promptTokens,
+		CompletionTokens: completionTokens,
+		TotalTokens:      totalTokens,
+		CostUsd:          costUSD,
+		RequestRef:       &requestRef,
+		Meta:             meta,
 	})
 	if err != nil {
 		return fmt.Errorf("recording ai usage: %w", err)
