@@ -401,12 +401,60 @@ func TestMediaGenerateImageMetersBeforeIngestionFailure(t *testing.T) {
 		t.Fatal("expected error result on ingestion failure")
 	}
 
+	// The idempotency key must stay CACHED: metering already wrote usage
+	// rows before ingestion began, so the call is never mutation-free —
+	// releasing the key would let a same-key retry regenerate and
+	// double-bill the caller (§103 step 4).
+	if res.ReleaseOperationKey {
+		t.Fatal("post-metering ingestion failure must never release the idempotency key — double-spend retry")
+	}
+
 	if genSvc.usageRows != 1 {
 		t.Fatalf("usage must be recorded despite ingestion failure: %d rows", genSvc.usageRows)
 	}
 
 	if genSvc.recordedCost != 0.04 {
 		t.Fatalf("cost must accumulate despite ingestion failure: %v", genSvc.recordedCost)
+	}
+}
+
+func TestMediaGenerateImagePartialIngestionSurfacesIDs(t *testing.T) {
+	t.Parallel()
+
+	// Two images generated; the first ingests, the second fails. The
+	// caller paid for BOTH — the error must carry the ingested ID so the
+	// asset is never orphaned silently.
+	deps, svc := imageryTestDeps()
+	twoImages := generationResult()
+	twoImages.Images = append(twoImages.Images, twoImages.Images[0])
+	genSvc := &stubImageGeneration{enabled: true, result: twoImages, costPerImage: 0.04}
+	deps.ImageGeneration = genSvc
+	svc.storeBytesErr = errors.New("storage backend offline")
+	svc.storeBytesSucceedFirst = 1
+
+	handler := MediaGenerateImageHandler(deps)
+
+	res, err := handler(context.Background(), json.RawMessage(`{"prompt":"a moving box","alt_text":"a box","count":2}`), userUUID())
+	if err != nil {
+		t.Fatalf("handler error: %v", err)
+	}
+
+	if res.Status != ToolCallStatusError {
+		t.Fatal("expected error result")
+	}
+
+	var payload map[string]any
+	if err := json.Unmarshal([]byte(res.Content), &payload); err != nil {
+		t.Fatalf("error payload unparseable: %v", err)
+	}
+
+	ids, ok := payload["ingested_media_ids"].([]any)
+	if !ok || len(ids) != 1 {
+		t.Fatalf("ingested IDs must surface in the error payload: %v", payload)
+	}
+
+	if res.ReleaseOperationKey {
+		t.Fatal("partial-write failure must stay cached against duplication")
 	}
 }
 
@@ -529,5 +577,42 @@ func TestIsImageClientErrorClassification(t *testing.T) {
 
 	if isImageClientError(errors.New("network unreachable")) {
 		t.Error("plain network errors are not client errors — they fall back")
+	}
+}
+
+func TestScreenshotCaptureErrorResultTaxonomy(t *testing.T) {
+	t.Parallel()
+
+	// Every distinct capture outcome maps to its own machine code — the
+	// caller's recovery action differs per class (spec §7: unreachable,
+	// walled, and unconfigured outcomes are honest, distinct errors).
+	cases := []struct {
+		err      error
+		wantCode string
+	}{
+		{ErrScreenshotCaptureUnavailable, "screenshot_capture_unavailable"},
+		{ErrScreenshotTargetUnreachable, "screenshot_target_unreachable"},
+		{ErrScreenshotTargetWalled, "screenshot_target_walled"},
+		{fmt.Errorf("wrap: %w", ErrScreenshotTargetUnreachable), "screenshot_target_unreachable"},
+		{errors.New("service exploded"), "screenshot_capture_failed"},
+	}
+
+	for _, tc := range cases {
+		res := screenshotCaptureErrorResult(tc.err)
+
+		var payload map[string]any
+		if err := json.Unmarshal([]byte(res.Content), &payload); err != nil {
+			t.Fatalf("unparseable error content: %v", err)
+		}
+
+		if payload["code"] != tc.wantCode {
+			t.Errorf("err %v: code = %v, want %v", tc.err, payload["code"], tc.wantCode)
+		}
+
+		// Capture failures are always write-free — the insert never
+		// committed — so the key releases for corrected retries.
+		if !res.ReleaseOperationKey {
+			t.Errorf("err %v: capture failures must release the operation key", tc.err)
+		}
 	}
 }

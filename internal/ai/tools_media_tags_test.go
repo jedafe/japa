@@ -28,6 +28,10 @@ type stubMediaService struct {
 	capturedURL      string
 	captureErr       error
 	storeBytesErr    error
+	storeBytesCalls  int
+	// storeBytesSucceedFirst lets the first N byte-ingests succeed before
+	// storeBytesErr fires — partial multi-image failure injection.
+	storeBytesSucceedFirst int
 	storeErr         error
 	media           gen.Medium
 	getErr          error
@@ -131,7 +135,9 @@ func (s *stubMediaService) StoreFromBytes(_ context.Context, _ pgtype.UUID, data
 }
 
 func (s *stubMediaService) StoreFromBytesWithProvenance(_ context.Context, _ pgtype.UUID, data []byte, filename string, _ *MediaAttributionInput, provenance json.RawMessage) (pgtype.UUID, error) {
-	if s.storeBytesErr != nil {
+	s.storeBytesCalls++
+
+	if s.storeBytesErr != nil && s.storeBytesCalls > s.storeBytesSucceedFirst {
 		return pgtype.UUID{}, s.storeBytesErr
 	}
 

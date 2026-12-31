@@ -324,6 +324,10 @@ func (s *Service) executeScreenshotRequest(ctx context.Context, httpReq *http.Re
 func (s *Service) decodeScreenshotResponse(ctx context.Context, respBody []byte, capturedURL, format string) (ScreenshotCapture, error) {
 	var out screenshotServiceResponse
 	if err := json.Unmarshal(respBody, &out); err != nil {
+		// A 200 the service cannot even serialize correctly is a service
+		// malfunction — same circuit accounting as a 5xx.
+		s.recordScreenshotServiceFailure(ctx)
+
 		return ScreenshotCapture{}, fmt.Errorf("screenshot: decode response: %w", err)
 	}
 
@@ -339,6 +343,8 @@ func (s *Service) decodeScreenshotResponse(ctx context.Context, respBody []byte,
 
 	imageBytes, err := base64.StdEncoding.DecodeString(out.ImageBase64)
 	if err != nil {
+		s.recordScreenshotServiceFailure(ctx)
+
 		return ScreenshotCapture{}, fmt.Errorf("screenshot: decode image: %w", err)
 	}
 

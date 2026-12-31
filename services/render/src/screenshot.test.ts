@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import {
+  isSelectorParseError,
   isSelectorWaitTimeout,
   isTargetNavigationError,
   DEFAULT_VIEWPORT_HEIGHT,
@@ -194,5 +195,18 @@ describe("isSelectorWaitTimeout", () => {
       isSelectorWaitTimeout("Timeout 5000ms exceeded.\nCall log:\n  - navigating to \"https://x.co\", waiting until \"domcontentloaded\""),
     ).toBe(false);
     expect(isSelectorWaitTimeout("net::ERR_CONNECTION_REFUSED")).toBe(false);
+  });
+});
+
+describe("isSelectorParseError", () => {
+  test("malformed selectors are caller-input errors", () => {
+    // A typo'd selector must never classify as a service failure — the
+    // 500 path feeds the shared circuit, and three typo'd calls would
+    // take capture down platform-wide.
+    expect(
+      isSelectorParseError('waitForSelector: Unexpected token "" while parsing css selector "[[[invalid". Did you mean to CSS.escape it?'),
+    ).toBe(true);
+    expect(isSelectorParseError("Timeout 5000ms exceeded. waiting for locator('.x')")).toBe(false);
+    expect(isSelectorParseError("net::ERR_CONNECTION_REFUSED")).toBe(false);
   });
 });

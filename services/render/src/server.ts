@@ -38,6 +38,7 @@ import { BrowserPool } from "./browser.ts";
 import { isPrivateLiteral, resolvesToPrivate } from "./guard.ts";
 import { detectWall } from "./wall.ts";
 import { authWallRedirect, imageDimensions, isTargetNavigationError,
+  isSelectorParseError,
   isSelectorWaitTimeout, MAX_FULL_PAGE_HEIGHT, normalizeScreenshotParams } from "./screenshot.ts";
 
 const PORT = intEnv("RENDER_PORT", 8300);
@@ -196,6 +197,12 @@ async function render(req: RenderRequest): Promise<{ status: number; body: unkno
     }
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
+
+    if (isSelectorParseError(msg)) {
+      // The caller's selector is malformed — a bad request exactly like
+      // a malformed URL, deliberately outside all circuit accounting.
+      return { status: 400, body: { error: msg } };
+    }
 
     if (/timeout/i.test(msg) && !isSelectorWaitTimeout(msg)) {
       // Ambiguous — the target may be slow or the service network
@@ -399,6 +406,12 @@ async function captureScreenshot(req: ScreenshotRequest): Promise<{ status: numb
     }
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
+
+    if (isSelectorParseError(msg)) {
+      // The caller's selector is malformed — a bad request exactly like
+      // a malformed URL, deliberately outside all circuit accounting.
+      return { status: 400, body: { error: msg } };
+    }
 
     if (/timeout/i.test(msg) && !isSelectorWaitTimeout(msg)) {
       // Ambiguous — the target may be slow or the service network

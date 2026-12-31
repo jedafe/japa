@@ -165,6 +165,15 @@ export function isTargetNavigationError(msg: string): boolean {
   return TARGET_NAVIGATION_ERROR.test(msg);
 }
 
+// isSelectorParseError identifies malformed caller selectors — playwright
+// rejects them at parse time ("Unexpected token ... while parsing css
+// selector"). That is caller input, not service health and not target
+// content: the endpoint answers 400 exactly like a malformed URL, and
+// the failure never feeds the shared circuit.
+export function isSelectorParseError(msg: string): boolean {
+  return /parsing css selector|not a valid selector/i.test(msg);
+}
+
 // isSelectorWaitTimeout identifies wait_selector timeouts: navigation
 // already SUCCEEDED (the page loaded, the service is provably healthy)
 // and only the caller-requested selector never appeared — a property of

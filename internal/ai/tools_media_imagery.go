@@ -36,6 +36,12 @@ func nowUTCString() string {
 // shared render circuit breaker open.
 var ErrScreenshotCaptureUnavailable = errors.New("screenshot capture unavailable")
 
+// ErrScreenshotTargetUnreachable is the wiring-layer translation of
+// media.ErrScreenshotTargetUnreachable — the target host cannot be
+// navigated by anyone (DNS failure, refused connection, dead host), so
+// the caller should pick a different page rather than retry.
+var ErrScreenshotTargetUnreachable = errors.New("screenshot target unreachable")
+
 // ErrScreenshotTargetWalled is the wiring-layer translation of
 // media.ErrScreenshotWalled — the target presented a bot wall and
 // editorial capture never escalates.
@@ -83,6 +89,8 @@ func screenshotCaptureErrorResult(err error) *ToolResult {
 	switch {
 	case errors.Is(err, ErrScreenshotCaptureUnavailable):
 		return errorToolResultWriteFree("screenshot_capture_unavailable", "screenshot capture is unavailable — no render service is configured or the service circuit breaker is open; retry later or use media.ingest_url/media.ingest_bytes")
+	case errors.Is(err, ErrScreenshotTargetUnreachable):
+		return errorToolResultWriteFree("screenshot_target_unreachable", "the target host cannot be reached — DNS resolution failed, the connection was refused, or the host is down; verify the URL or choose a different page (retrying will not help while the target is dead)")
 	case errors.Is(err, ErrScreenshotTargetWalled):
 		return errorToolResultWriteFree("screenshot_target_walled", "the target page presented a bot wall — editorial capture never escalates around walls, so this page cannot be captured by the platform; capture it on your host and use media.ingest_bytes, or choose a different page")
 	case errors.Is(err, ErrScreenshotTargetInvalid):
@@ -328,17 +336,49 @@ func ingestGeneratedImages(ctx context.Context, deps *ToolDeps, userID pgtype.UU
 				msg = "the platform's media upload policy rejected the generated asset type"
 			}
 
-			if len(entries) == 0 {
-				return nil, errorToolResultWriteFree(code, msg)
-			}
-
-			return nil, errorToolResult(code, msg)
+			// NEVER write-free: metering already recorded the generation
+			// spend before ingestion began, so the call is never
+			// mutation-free — releasing the key would let a same-key retry
+			// regenerate and double-bill. The failure stays cached (§103
+			// step 4), and the error carries any already-ingested media
+			// IDs so those assets are never orphaned silently.
+			return nil, ingestionFailureResult(code, msg, entries)
 		}
 
 		entries = append(entries, generatedImageEntry{mediaID: mediaID, width: img.Width, height: img.Height})
 	}
 
 	return entries, nil
+}
+
+// ingestionFailureResult builds the cached-write ingestion failure with
+// the IDs of any images that DID ingest — the caller paid for every
+// generation, so partial results must never vanish into silence.
+func ingestionFailureResult(code, msg string, entries []generatedImageEntry) *ToolResult {
+	if len(entries) == 0 {
+		return errorToolResult(code, msg)
+	}
+
+	// Extend the canonical error payload rather than building a parallel
+	// shape — the {error, code} contract stays single-sourced.
+	res := errorToolResult(code, msg+" — some images ingested successfully before the failure; their media IDs are in ingested_media_ids")
+
+	var payload map[string]any
+	if err := json.Unmarshal([]byte(res.Content), &payload); err != nil {
+		return res
+	}
+
+	ids := make([]string, 0, len(entries))
+	for _, e := range entries {
+		ids = append(ids, uuidString(e.mediaID))
+	}
+
+	payload["ingested_media_ids"] = ids
+
+	b, _ := json.Marshal(payload)
+	res.Content = string(b)
+
+	return res
 }
 
 // meterGeneratedImages records the successful generation's spend: per-image

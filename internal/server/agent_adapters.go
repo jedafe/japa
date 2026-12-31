@@ -5501,6 +5501,8 @@ func (a *agentMediaAdapter) CaptureAndStoreScreenshot(ctx context.Context, uploa
 		switch {
 		case errors.Is(err, media.ErrScreenshotUnavailable):
 			return pgtype.UUID{}, nil, ai.ErrScreenshotCaptureUnavailable
+		case errors.Is(err, media.ErrScreenshotTargetUnreachable):
+			return pgtype.UUID{}, nil, fmt.Errorf("%w: %s", ai.ErrScreenshotTargetUnreachable, err.Error())
 		case errors.Is(err, media.ErrScreenshotWalled):
 			return pgtype.UUID{}, nil, ai.ErrScreenshotTargetWalled
 		case errors.Is(err, media.ErrScreenshotTargetInvalid):
