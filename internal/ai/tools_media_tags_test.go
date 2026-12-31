@@ -104,7 +104,7 @@ func (s *stubMediaService) GetMediaServeURL(m *gen.Medium) string {
 	return "/media/serve/" + m.StorageBucket + "/" + m.StoragePath
 }
 
-func (s *stubMediaService) CaptureAndStoreScreenshot(ctx context.Context, uploaderID pgtype.UUID, req MediaScreenshotInput) (pgtype.UUID, *MediaScreenshotResult, error) {
+func (s *stubMediaService) CaptureAndStoreScreenshot(_ context.Context, _ pgtype.UUID, req MediaScreenshotInput) (pgtype.UUID, *MediaScreenshotResult, error) {
 	if s.captureErr != nil {
 		return pgtype.UUID{}, nil, s.captureErr
 	}
@@ -119,7 +119,7 @@ func (s *stubMediaService) CaptureAndStoreScreenshot(ctx context.Context, upload
 	}, nil
 }
 
-func (s *stubMediaService) StoreFromBytes(ctx context.Context, uploaderID pgtype.UUID, data []byte, filename string, attribution *MediaAttributionInput) (pgtype.UUID, error) {
+func (s *stubMediaService) StoreFromBytes(_ context.Context, _ pgtype.UUID, data []byte, filename string, _ *MediaAttributionInput) (pgtype.UUID, error) {
 	if s.storeBytesErr != nil {
 		return pgtype.UUID{}, s.storeBytesErr
 	}
@@ -130,7 +130,7 @@ func (s *stubMediaService) StoreFromBytes(ctx context.Context, uploaderID pgtype
 	return s.media.ID, nil
 }
 
-func (s *stubMediaService) StoreFromBytesWithProvenance(ctx context.Context, uploaderID pgtype.UUID, data []byte, filename string, attribution *MediaAttributionInput, provenance json.RawMessage) (pgtype.UUID, error) {
+func (s *stubMediaService) StoreFromBytesWithProvenance(_ context.Context, _ pgtype.UUID, data []byte, filename string, _ *MediaAttributionInput, provenance json.RawMessage) (pgtype.UUID, error) {
 	if s.storeBytesErr != nil {
 		return pgtype.UUID{}, s.storeBytesErr
 	}

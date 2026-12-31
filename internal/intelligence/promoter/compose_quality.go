@@ -655,6 +655,37 @@ func markdownLinkText(s string) string {
 	return strings.ReplaceAll(strings.ReplaceAll(s, "[", "\\["), "]", "\\]")
 }
 
+// composeImageryQuery distills the article title into the terse subject
+// phrasing visual search and generation prompts reward. Years carry
+// research freshness signal but are pure noise for stock imagery, whose
+// tags are not time-indexed — and carry no editorial meaning for
+// generation either.
+func composeImageryQuery(in ComposeInput) string {
+	query := stripYearTokens(distillSearchQuery(in.Title, composeImageQueryTerms))
+	if query == "" {
+		query = strings.TrimSpace(strings.ReplaceAll(in.EntityType, "_", " "))
+	}
+
+	return query
+}
+
+// composeImageryInventory assembles the screenshot leg's subject inventory:
+// the authoritative-page set the article is grounded in — the research
+// seed plus the validated external candidates. The leg never invents URLs;
+// an empty inventory simply yields no captures (spec 2026-12-31 §8.2).
+func composeImageryInventory(in ComposeInput, external []externalLinkCandidate) []ComposeSourcePage {
+	inventory := make([]ComposeSourcePage, 0, len(external)+1)
+	if strings.TrimSpace(in.SourceURL) != "" {
+		inventory = append(inventory, ComposeSourcePage{URL: in.SourceURL, Title: in.SourceName})
+	}
+
+	for _, cand := range external {
+		inventory = append(inventory, ComposeSourcePage{URL: cand.URL, Title: cand.Title})
+	}
+
+	return inventory
+}
+
 // attachComposeImages imports/selects licensed imagery and attaches it to the
 // result. The first asset is the feature image; a second is inserted inline
 // only for substantive articles that do not already contain an image.
@@ -668,35 +699,12 @@ func (c *GuideComposer) attachComposeImages(ctx context.Context, in ComposeInput
 		count = 2
 	}
 
-	// Visual search indexes reward terse subject keywords, not editorial
-	// prose — distill the title and drop the entity-type noise words (the
-	// provider appends its own visual-subject terms per entity). Years carry
-	// research freshness signal but are pure noise for stock imagery, whose
-	// tags are not time-indexed.
-	query := stripYearTokens(distillSearchQuery(in.Title, composeImageQueryTerms))
-	if query == "" {
-		query = strings.TrimSpace(strings.ReplaceAll(in.EntityType, "_", " "))
-	}
-
-	// The screenshot leg's subject inventory is the authoritative-page set
-	// the article is grounded in — the research seed plus the validated
-	// external candidates — citation-ranked so the pages the article
-	// actually links are captured first (spec 2026-12-31 §8.2/§8.3). The
-	// leg never invents URLs; an empty inventory simply yields no captures.
-	inventory := make([]ComposeSourcePage, 0, len(external)+1)
-	if strings.TrimSpace(in.SourceURL) != "" {
-		inventory = append(inventory, ComposeSourcePage{URL: in.SourceURL, Title: in.SourceName})
-	}
-	for _, cand := range external {
-		inventory = append(inventory, ComposeSourcePage{URL: cand.URL, Title: cand.Title})
-	}
-
 	assets, err := c.images.ComposeImages(ctx, ComposeImageRequest{
-		Query:      query,
-		EntityType: in.EntityType,
-		Title:      in.Title,
-		Count:      count,
-		SourcePages: citationRankedImageryPages(result.Body, inventory),
+		Query:       composeImageryQuery(in),
+		EntityType:  in.EntityType,
+		Title:       in.Title,
+		Count:       count,
+		SourcePages: citationRankedImageryPages(result.Body, composeImageryInventory(in, external)),
 	})
 	if err != nil {
 		slog.Warn("composer: image enrichment failed — continuing without images", "entity_type", in.EntityType, "error", err)

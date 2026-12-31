@@ -117,18 +117,18 @@ func (p *OpenAIImagesProvider) SupportsGenerativeDispatch() bool {
 
 // Send implements Provider as an honest incapability — the images backend
 // is dispatched through DispatchImage only.
-func (p *OpenAIImagesProvider) Send(ctx context.Context, req Request) (Response, error) {
+func (p *OpenAIImagesProvider) Send(_ context.Context, _ Request) (Response, error) {
 	return Response{}, errors.New("openai-images: image-only provider — dispatch through image_generation")
 }
 
 // ChatWithTools implements Provider as unsupported.
-func (p *OpenAIImagesProvider) ChatWithTools(ctx context.Context, req ChatWithToolsRequest) (ChatWithToolsResponse, error) {
+func (p *OpenAIImagesProvider) ChatWithTools(_ context.Context, _ ChatWithToolsRequest) (ChatWithToolsResponse, error) {
 	return ChatWithToolsResponse{}, ErrFunctionCallingUnsupported
 }
 
 // VerifyWebhookSignature implements Provider — the Images API is
 // synchronous; there are no webhooks to verify.
-func (p *OpenAIImagesProvider) VerifyWebhookSignature(payload []byte, sig string) error {
+func (p *OpenAIImagesProvider) VerifyWebhookSignature(_ []byte, _ string) error {
 	return errors.New("openai-images: webhooks unsupported")
 }
 
@@ -155,7 +155,7 @@ func (p *OpenAIImagesProvider) FetchModels(ctx context.Context) ([]ModelInfo, er
 	if err != nil {
 		return nil, err
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 
 	if resp.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("openai-images: models endpoint status %d", resp.StatusCode)
@@ -182,27 +182,38 @@ func (p *OpenAIImagesProvider) FetchModels(ctx context.Context) ([]ModelInfo, er
 }
 
 // openAIImageSizes / openAIImageQualities are the gpt-image-1 contract
-// surface. "auto" is provider-native delegation and accepted for both.
+// gpt-image enumeration values. imageParamAuto is provider-native
+// delegation and accepted for both size and quality; the quality tiers
+// are shared with the tool-layer defaults and pricing keys.
+const (
+	imageMIMETypePNG   = "image/png"
+	imageSizeDefault   = "1024x1024"
+	imageParamAuto     = "auto"
+	imageQualityLow    = "low"
+	imageQualityMedium = "medium"
+	imageQualityHigh   = "high"
+)
+
 var openAIImageSizes = map[string]bool{
-	"1024x1024": true,
-	"1536x1024": true,
-	"1024x1536": true,
-	"auto":      true,
+	imageSizeDefault: true,
+	"1536x1024":      true,
+	"1024x1536":      true,
+	imageParamAuto:   true,
 }
 
 var openAIImageQualities = map[string]bool{
-	"low":    true,
-	"medium": true,
-	"high":   true,
-	"auto":   true,
+	imageQualityLow:    true,
+	imageQualityMedium: true,
+	imageQualityHigh:   true,
+	imageParamAuto:     true,
 }
 
 type openAIImageRequest struct {
-	Model    string `json:"model"`
-	Prompt   string `json:"prompt"`
-	N        int    `json:"n"`
-	Size     string `json:"size"`
-	Quality  string `json:"quality,omitempty"`
+	Model   string `json:"model"`
+	Prompt  string `json:"prompt"`
+	N       int    `json:"n"`
+	Size    string `json:"size"`
+	Quality string `json:"quality,omitempty"`
 }
 
 type openAIImageResponse struct {
@@ -224,26 +235,42 @@ func (p *OpenAIImagesProvider) GenerateImage(ctx context.Context, req ImageGener
 		return ImageGenerationResult{}, errors.New("openai-images: API key not configured")
 	}
 
-	prompt := strings.TrimSpace(req.Prompt)
-	if prompt == "" {
-		return ImageGenerationResult{}, errors.New("openai-images: prompt is required")
+	size, quality, count, model, err := validateOpenAIImageRequest(p, req)
+	if err != nil {
+		return ImageGenerationResult{}, err
 	}
 
-	size := req.Size
+	out, err := p.executeImageGeneration(ctx, model, req.Prompt, size, quality, count)
+	if err != nil {
+		return ImageGenerationResult{}, err
+	}
+
+	return decodeOpenAIImageResponse(p, out, model)
+}
+
+// validateOpenAIImageRequest normalizes the generation envelope against
+// the gpt-image contract surface — unknown sizes/qualities are caller
+// bugs, never silent substitutions.
+func validateOpenAIImageRequest(p *OpenAIImagesProvider, req ImageGenerationRequest) (size, quality string, count int, model string, err error) {
+	if strings.TrimSpace(req.Prompt) == "" {
+		return "", "", 0, "", errors.New("openai-images: prompt is required")
+	}
+
+	size = req.Size
 	if size == "" {
-		size = "1024x1024"
+		size = imageSizeDefault
 	}
 
 	if !openAIImageSizes[size] {
-		return ImageGenerationResult{}, fmt.Errorf("openai-images: unsupported size %q", size)
+		return "", "", 0, "", fmt.Errorf("openai-images: unsupported size %q", size)
 	}
 
-	quality := req.Quality
+	quality = req.Quality
 	if quality != "" && !openAIImageQualities[quality] {
-		return ImageGenerationResult{}, fmt.Errorf("openai-images: unsupported quality %q", quality)
+		return "", "", 0, "", fmt.Errorf("openai-images: unsupported quality %q", quality)
 	}
 
-	count := req.Count
+	count = req.Count
 	if count <= 0 {
 		count = 1
 	}
@@ -252,25 +279,32 @@ func (p *OpenAIImagesProvider) GenerateImage(ctx context.Context, req ImageGener
 		count = ImageGenerationMaxCount
 	}
 
-	model := p.model
+	model = p.model
 	if req.Model != "" {
 		model = req.Model
 	}
 
+	return size, quality, count, model, nil
+}
+
+// executeImageGeneration performs the POST /images/generations round trip
+// and decodes the response envelope. gpt-image-family responses carry
+// b64_json payloads directly — no URL fetch round-trip, no expiring links.
+func (p *OpenAIImagesProvider) executeImageGeneration(ctx context.Context, model, prompt, size, quality string, count int) (openAIImageResponse, error) {
 	body, err := json.Marshal(openAIImageRequest{
 		Model:   model,
-		Prompt:  prompt,
+		Prompt:  strings.TrimSpace(prompt),
 		N:       count,
 		Size:    size,
 		Quality: quality,
 	})
 	if err != nil {
-		return ImageGenerationResult{}, fmt.Errorf("openai-images: marshal: %w", err)
+		return openAIImageResponse{}, fmt.Errorf("openai-images: marshal: %w", err)
 	}
 
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, p.baseURL+"/images/generations", bytes.NewReader(body))
 	if err != nil {
-		return ImageGenerationResult{}, fmt.Errorf("openai-images: build request: %w", err)
+		return openAIImageResponse{}, fmt.Errorf("openai-images: build request: %w", err)
 	}
 
 	httpReq.Header.Set("Content-Type", "application/json")
@@ -278,22 +312,22 @@ func (p *OpenAIImagesProvider) GenerateImage(ctx context.Context, req ImageGener
 
 	resp, err := p.httpClient.Do(httpReq)
 	if err != nil {
-		return ImageGenerationResult{}, fmt.Errorf("openai-images: %w", err)
+		return openAIImageResponse{}, fmt.Errorf("openai-images: %w", err)
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 
 	respBody, err := io.ReadAll(io.LimitReader(resp.Body, 64<<20))
 	if err != nil {
-		return ImageGenerationResult{}, fmt.Errorf("openai-images: read: %w", err)
+		return openAIImageResponse{}, fmt.Errorf("openai-images: read: %w", err)
 	}
 
 	var out openAIImageResponse
 	if err := json.Unmarshal(respBody, &out); err != nil {
-		return ImageGenerationResult{}, fmt.Errorf("openai-images: decode: %w", err)
+		return openAIImageResponse{}, fmt.Errorf("openai-images: decode: %w", err)
 	}
 
 	if resp.StatusCode != http.StatusOK {
-		return ImageGenerationResult{}, &HTTPStatusError{
+		return openAIImageResponse{}, &HTTPStatusError{
 			Provider: p.Name(),
 			Op:       "images",
 			Status:   resp.StatusCode,
@@ -301,6 +335,12 @@ func (p *OpenAIImagesProvider) GenerateImage(ctx context.Context, req ImageGener
 		}
 	}
 
+	return out, nil
+}
+
+// decodeOpenAIImageResponse unpacks the generation payloads — decoding,
+// dimension reading, and the revised prompt.
+func decodeOpenAIImageResponse(p *OpenAIImagesProvider, out openAIImageResponse, model string) (ImageGenerationResult, error) {
 	if len(out.Data) == 0 {
 		return ImageGenerationResult{}, errors.New("openai-images: response carried no images")
 	}
@@ -323,7 +363,7 @@ func (p *OpenAIImagesProvider) GenerateImage(ctx context.Context, req ImageGener
 		w, h := pngDimensions(raw)
 		images = append(images, GeneratedImage{
 			PNGBytes: raw,
-			MIMEType: "image/png",
+			MIMEType: imageMIMETypePNG,
 			Width:    w,
 			Height:   h,
 		})
@@ -361,6 +401,7 @@ func pngDimensions(raw []byte) (int, int) {
 
 	return w, h
 }
+
 // ---------------------------------------------------------------------------
 // Dispatcher image dispatch
 // ---------------------------------------------------------------------------

@@ -13,6 +13,15 @@ import (
 
 // mimeAlias maps non-canonical or legacy MIME types to their canonical forms.
 // This prevents false rejections when clients send common variants like
+// Canonical image MIME type constants — the ingestion, capture, and
+// optimization paths share these rather than repeating literals.
+const (
+	MIMEImagePNG  = "image/png"
+	MIMEImageJPEG = "image/jpeg"
+	extPNG        = ".png"
+	extJPEG       = ".jpg"
+)
+
 // "image/jpg" instead of the IANA-registered "image/jpeg".
 var mimeAlias = map[string]string{
 	"image/jpg":         "image/jpeg",

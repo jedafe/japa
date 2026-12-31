@@ -62,6 +62,7 @@ func TestComposeCitationAnchorPositionMarkdown(t *testing.T) {
 	t.Parallel()
 
 	body := "Opening.\n\nSee [the IRCC portal](https://www.canada.ca/apply) for the application.\n\nClosing."
+
 	pos := composeCitationAnchorPosition(body, "https://www.canada.ca/apply")
 	if pos < 0 {
 		t.Fatal("markdown citation must anchor")
@@ -78,6 +79,7 @@ func TestComposeCitationAnchorPositionCanonicalMatch(t *testing.T) {
 	// Trailing-slash differences between the body's link and the inventory
 	// URL must not lose the anchor — canonical comparison, not byte equality.
 	body := "See [portal](https://example.org/apply/) here."
+
 	pos := composeCitationAnchorPosition(body, "https://example.org/apply")
 	if pos < 0 {
 		t.Fatal("canonical equivalent must anchor")

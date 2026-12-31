@@ -5567,9 +5567,11 @@ func mediaAttributionFromInput(attribution *ai.MediaAttributionInput) *media.Med
 // estimator, usage store, and the unified-budget preflight.
 type agentImageGenerationAdapter struct {
 	dispatcher *ai.Dispatcher
-	flags      interface{ IsEnabled(ctx context.Context, key string) bool }
-	costs      *ai.CostEstimator
-	usage      interface {
+	flags      interface {
+		IsEnabled(ctx context.Context, key string) bool
+	}
+	costs *ai.CostEstimator
+	usage interface {
 		RecordAIUsageMeta(ctx context.Context, userID pgtype.UUID, provider, model, taskType, requestRef string, promptTokens, completionTokens, totalTokens int32, costUSD float64, meta json.RawMessage) error
 	}
 	preflight interface {

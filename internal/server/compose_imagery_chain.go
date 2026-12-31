@@ -32,20 +32,42 @@ import (
 // composeImageryLegs is the closed set of chain leg names. Unknown legs in
 // operator configuration are ignored with a warning rather than breaking
 // the chain.
+const (
+	imageryLegScreenshot = "screenshot"
+	imageryLegStock      = "stock"
+	imageryLegGenerated  = "generated"
+)
+
+// Imagery provenance/meta keys repeated across the metering and provenance
+// records.
+const (
+	imageryMetaKeySize    = "size"
+	imageryMetaKeyQuality = "quality"
+	imageryMetaKeyCount   = "count"
+	imageryMetaKeyPrompt  = "prompt"
+)
+
 var composeImageryLegs = map[string]bool{
-	"screenshot": true,
-	"stock":      true,
-	"generated":  true,
+	imageryLegScreenshot: true,
+	imageryLegStock:      true,
+	imageryLegGenerated:  true,
 }
 
 // defaultComposeImageryChains is the shipped imagery policy (spec §8.1):
 // instructional types capture the real pages first; everything else keeps
 // the pre-chain stock-only behavior unless the operator chains it.
+const (
+	imageryEntityDefault          = "default"
+	imageryEntityGuide            = "guide"
+	imageryEntityWikiPage         = "wiki_page"
+	imageryEntityArrivalChecklist = "arrival_checklist"
+)
+
 var defaultComposeImageryChains = map[string][]string{
-	"default":           {"stock"},
-	"guide":             {"screenshot", "stock", "generated"},
-	"wiki_page":         {"screenshot", "stock"},
-	"arrival_checklist": {"screenshot", "stock"},
+	imageryEntityDefault:          {imageryLegStock},
+	imageryEntityGuide:            {imageryLegScreenshot, imageryLegStock, imageryLegGenerated},
+	imageryEntityWikiPage:         {imageryLegScreenshot, imageryLegStock},
+	imageryEntityArrivalChecklist: {imageryLegScreenshot, imageryLegStock},
 }
 
 // chainedComposeImageProvider iterates the configured legs in order,
@@ -222,7 +244,7 @@ func (p *composeScreenshotImageProvider) ComposeImages(ctx context.Context, req 
 			MediaID:       mediaID,
 			URL:           serveURL,
 			Alt:           composeScreenshotAlt(page, capture),
-			Kind:          "screenshot",
+			Kind:          imageryLegScreenshot,
 			SourcePageURL: pageURL,
 			CapturedAt:    capture.CapturedAt,
 		})
@@ -257,12 +279,12 @@ func captureHost(rawURL string) string {
 	return strings.TrimPrefix(strings.ToLower(u.Hostname()), "www.")
 }
 
-func truncateAltText(s string, max int) string {
-	if len(s) <= max {
+func truncateAltText(s string, limit int) string {
+	if len(s) <= limit {
 		return s
 	}
 
-	return strings.TrimSpace(s[:max]) + "…"
+	return strings.TrimSpace(s[:limit]) + "…"
 }
 
 // ---------------------------------------------------------------------------
@@ -328,6 +350,16 @@ func (p *composeGeneratedImageProvider) ComposeImages(ctx context.Context, req p
 		return nil, nil // degrade — never fail the leg hard
 	}
 
+	images := p.ingestGeneratedImages(ctx, result, subject, req)
+	p.meterGeneration(ctx, result, len(images))
+
+	return images, nil
+}
+
+// ingestGeneratedImages stores each generation with its provenance and
+// returns the compose-ready assets. Ingestion failures skip their image —
+// the leg degrades rather than failing.
+func (p *composeGeneratedImageProvider) ingestGeneratedImages(ctx context.Context, result ai.ImageGenerationResult, subject string, req promoter.ComposeImageRequest) []promoter.ComposeImage {
 	images := make([]promoter.ComposeImage, 0, len(result.Images))
 
 	for _, generated := range result.Images {
@@ -353,28 +385,33 @@ func (p *composeGeneratedImageProvider) ComposeImages(ctx context.Context, req p
 			MediaID: mediaID,
 			URL:     serveURL,
 			Alt:     composeGeneratedAlt(req),
-			Kind:    "generated",
+			Kind:    imageryLegGenerated,
 		})
 	}
 
-	// Meter the successful generation call once — per-image pricing times
-	// the images actually produced, zero tokens, parameters in meta (spec
-	// §6.2/§4). Pipeline spend carries no user attribution; metering errors
-	// are logged and swallowed exactly like text-pipeline usage recording.
-	if len(images) > 0 && p.usage != nil && p.costs != nil {
-		cost := p.costs.EstimateImageCost(ctx, result.Provider, result.Model, composeGeneratedImageSize, composeGeneratedImageQuality, len(images))
-		meta, _ := json.Marshal(map[string]any{
-			"size":    composeGeneratedImageSize,
-			"quality": composeGeneratedImageQuality,
-			"count":   len(images),
-		})
+	return images
+}
 
-		if err := p.usage.RecordAIUsageMeta(ctx, pgtype.UUID{}, result.Provider, result.Model, "image_generation", "composer", 0, 0, 0, cost, meta); err != nil {
-			slog.Warn("composer imagery: usage recording failed", "error", err)
-		}
+// meterGeneration records the pipeline spend once per successful dispatch —
+// per-image pricing times the images actually produced, zero tokens,
+// parameters in meta (spec §6.2/§4). Pipeline spend carries no user
+// attribution; metering errors are logged and swallowed exactly like
+// text-pipeline usage recording.
+func (p *composeGeneratedImageProvider) meterGeneration(ctx context.Context, result ai.ImageGenerationResult, count int) {
+	if count == 0 || p.usage == nil || p.costs == nil {
+		return
 	}
 
-	return images, nil
+	cost := p.costs.EstimateImageCost(ctx, result.Provider, result.Model, composeGeneratedImageSize, composeGeneratedImageQuality, count)
+	meta, _ := json.Marshal(map[string]any{
+		imageryMetaKeySize:    composeGeneratedImageSize,
+		imageryMetaKeyQuality: composeGeneratedImageQuality,
+		imageryMetaKeyCount:   count,
+	})
+
+	if err := p.usage.RecordAIUsageMeta(ctx, pgtype.UUID{}, result.Provider, result.Model, "image_generation", "composer", 0, 0, 0, cost, meta); err != nil {
+		slog.Warn("composer imagery: usage recording failed", "error", err)
+	}
 }
 
 // composeGenerationSubject distills the article subject for the generation
@@ -422,13 +459,13 @@ func composeGeneratedAlt(req promoter.ComposeImageRequest) string {
 // actually expanded.
 func generatedImageProvenance(result ai.ImageGenerationResult, subject, size, quality string) json.RawMessage {
 	prov := map[string]any{
-		"kind":         "generated",
-		"provider":     result.Provider,
-		"model":        result.Model,
-		"prompt":       subject,
-		"size":         size,
-		"quality":      quality,
-		"generated_at": time.Now().UTC().Format(time.RFC3339),
+		"kind":                imageryLegGenerated,
+		"provider":            result.Provider,
+		"model":               result.Model,
+		imageryMetaKeyPrompt:  subject,
+		imageryMetaKeySize:    size,
+		imageryMetaKeyQuality: quality,
+		"generated_at":        time.Now().UTC().Format(time.RFC3339),
 	}
 
 	if result.RevisedPrompt != "" {
@@ -457,9 +494,11 @@ type composeImageryDeps struct {
 	usage      interface {
 		RecordAIUsageMeta(ctx context.Context, userID pgtype.UUID, provider, model, taskType, requestRef string, promptTokens, completionTokens, totalTokens int32, costUSD float64, meta json.RawMessage) error
 	}
-	costs      *ai.CostEstimator
-	settings   composerImagerySettings
-	flags      interface{ IsEnabled(ctx context.Context, key string) bool }
+	costs    *ai.CostEstimator
+	settings composerImagerySettings
+	flags    interface {
+		IsEnabled(ctx context.Context, key string) bool
+	}
 	uploaderID pgtype.UUID
 }
 
@@ -471,16 +510,16 @@ type composeImageryDeps struct {
 // capability appearing later needs no restart.
 func composeImageryProvider(deps composeImageryDeps) promoter.ComposeImageProvider {
 	legs := map[string]promoter.ComposeImageProvider{
-		"stock": &intelComposeStockImageProvider{
+		imageryLegStock: &intelComposeStockImageProvider{
 			stock:      deps.stock,
 			media:      deps.media,
 			uploaderID: deps.uploaderID,
 		},
-		"screenshot": &composeScreenshotImageProvider{
+		imageryLegScreenshot: &composeScreenshotImageProvider{
 			media:      deps.media,
 			uploaderID: deps.uploaderID,
 		},
-		"generated": &composeGeneratedImageProvider{
+		imageryLegGenerated: &composeGeneratedImageProvider{
 			dispatcher: deps.dispatcher,
 			media:      deps.media,
 			uploaderID: deps.uploaderID,

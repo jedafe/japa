@@ -155,23 +155,37 @@ func (e *CostEstimator) pricePerImage(ctx context.Context, provider, model, size
 		return defaultCostPerImageUSD
 	}
 
-	if provider != "" && model != "" {
-		pricing := e.loadImagePricingOverrides(ctx)
-
-		if table, ok := pricing[provider+"."+model]; ok {
-			if size != "" && quality != "" {
-				if v, ok := table[size+"."+quality]; ok && v >= 0 {
-					return v
-				}
-			}
-
-			if v, ok := table["default"]; ok && v >= 0 {
-				return v
-			}
-		}
+	if v, ok := e.imagePricingOverride(ctx, provider, model, size, quality); ok {
+		return v
 	}
 
 	return e.settings.GetFloatOr(ctx, "ai.image_generation.cost_per_image_usd", defaultCostPerImageUSD)
+}
+
+// imagePricingOverride resolves the most specific configured per-image
+// price for the provider/model at size/quality — the exact size.quality
+// key first, then the model's default entry.
+func (e *CostEstimator) imagePricingOverride(ctx context.Context, provider, model, size, quality string) (float64, bool) {
+	if provider == "" || model == "" {
+		return 0, false
+	}
+
+	table, ok := e.loadImagePricingOverrides(ctx)[provider+"."+model]
+	if !ok {
+		return 0, false
+	}
+
+	if size != "" && quality != "" {
+		if v, ok := table[size+"."+quality]; ok && v >= 0 {
+			return v, true
+		}
+	}
+
+	if v, ok := table["default"]; ok && v >= 0 {
+		return v, true
+	}
+
+	return 0, false
 }
 
 // loadImagePricingOverrides parses the ai.image_pricing_overrides JSON map:

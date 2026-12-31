@@ -204,6 +204,25 @@ func (s *Service) CaptureScreenshot(ctx context.Context, req ScreenshotCaptureRe
 		return ScreenshotCapture{}, fmt.Errorf("%w: render circuit open", ErrScreenshotUnavailable)
 	}
 
+	httpReq, format, cancel, err := s.buildScreenshotRequest(ctx, serviceURL, req)
+	if err != nil {
+		return ScreenshotCapture{}, err
+	}
+	defer cancel()
+
+	respBody, err := s.executeScreenshotRequest(ctx, httpReq)
+	if err != nil {
+		return ScreenshotCapture{}, err
+	}
+
+	return s.decodeScreenshotResponse(ctx, respBody, req.URL, format)
+}
+
+// buildScreenshotRequest validates capture parameters and constructs the
+// service call. The returned cancel func releases the request deadline —
+// the total exceeds the capture timeout because goto, settle, and
+// rasterization each consume budget inside the service.
+func (s *Service) buildScreenshotRequest(ctx context.Context, serviceURL string, req ScreenshotCaptureRequest) (*http.Request, string, context.CancelFunc, error) {
 	timeoutMs := req.TimeoutMs
 	if timeoutMs <= 0 && s.settings != nil {
 		timeoutMs = s.settings.GetIntOr(ctx, "media.screenshot.timeout_ms", 30000)
@@ -219,7 +238,7 @@ func (s *Service) CaptureScreenshot(ctx context.Context, req ScreenshotCaptureRe
 	}
 
 	if format != "png" && format != "jpeg" {
-		return ScreenshotCapture{}, fmt.Errorf("%w: format must be png or jpeg", errpkg.ErrInvalid)
+		return nil, "", nil, fmt.Errorf("%w: format must be png or jpeg", errpkg.ErrInvalid)
 	}
 
 	body, err := json.Marshal(screenshotServiceRequest{
@@ -232,17 +251,15 @@ func (s *Service) CaptureScreenshot(ctx context.Context, req ScreenshotCaptureRe
 		Format:         format,
 	})
 	if err != nil {
-		return ScreenshotCapture{}, fmt.Errorf("screenshot: marshal request: %w", err)
+		return nil, "", nil, fmt.Errorf("screenshot: marshal request: %w", err)
 	}
 
-	// The total deadline exceeds the capture timeout — goto, settle, and
-	// rasterization each consume budget inside the service.
 	reqCtx, cancel := context.WithTimeout(ctx, time.Duration(timeoutMs)*time.Millisecond+15*time.Second)
-	defer cancel()
 
 	httpReq, err := http.NewRequestWithContext(reqCtx, http.MethodPost, serviceURL+screenshotPath, bytes.NewReader(body))
 	if err != nil {
-		return ScreenshotCapture{}, fmt.Errorf("screenshot: build request: %w", err)
+		cancel()
+		return nil, "", nil, fmt.Errorf("screenshot: build request: %w", err)
 	}
 
 	httpReq.Header.Set("Content-Type", "application/json")
@@ -253,29 +270,44 @@ func (s *Service) CaptureScreenshot(ctx context.Context, req ScreenshotCaptureRe
 		}
 	}
 
+	return httpReq, format, cancel, nil
+}
+
+// executeScreenshotRequest performs the service call and applies the
+// shared circuit-breaker failure accounting: transport errors and 5xx
+// feed the breaker, everything else passes through.
+func (s *Service) executeScreenshotRequest(ctx context.Context, httpReq *http.Request) ([]byte, error) {
 	client := &http.Client{}
+
 	resp, err := client.Do(httpReq)
 	if err != nil {
 		s.recordScreenshotServiceFailure(ctx)
-		return ScreenshotCapture{}, fmt.Errorf("screenshot: service call: %w", err)
+		return nil, fmt.Errorf("screenshot: service call: %w", err)
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 
 	respBody, err := readLimited(resp.Body, screenshotMaxResponseBytes)
 	if err != nil {
 		s.recordScreenshotServiceFailure(ctx)
-		return ScreenshotCapture{}, fmt.Errorf("screenshot: read response: %w", err)
+		return nil, fmt.Errorf("screenshot: read response: %w", err)
 	}
 
 	if resp.StatusCode >= 500 {
 		s.recordScreenshotServiceFailure(ctx)
-		return ScreenshotCapture{}, fmt.Errorf("screenshot: service status %d", resp.StatusCode)
+		return nil, fmt.Errorf("screenshot: service status %d", resp.StatusCode)
 	}
 
 	if resp.StatusCode != http.StatusOK {
-		return ScreenshotCapture{}, fmt.Errorf("screenshot: service status %d: %s", resp.StatusCode, truncateForError(respBody, 200))
+		return nil, fmt.Errorf("screenshot: service status %d: %s", resp.StatusCode, truncateForError(respBody, 200))
 	}
 
+	return respBody, nil
+}
+
+// decodeScreenshotResponse unpacks the capture contract: walled targets
+// are first-class capture failures, a successful round-trip resets the
+// consecutive-failure counter either way.
+func (s *Service) decodeScreenshotResponse(ctx context.Context, respBody []byte, capturedURL, format string) (ScreenshotCapture, error) {
 	var out screenshotServiceResponse
 	if err := json.Unmarshal(respBody, &out); err != nil {
 		return ScreenshotCapture{}, fmt.Errorf("screenshot: decode response: %w", err)
@@ -283,7 +315,7 @@ func (s *Service) CaptureScreenshot(ctx context.Context, req ScreenshotCaptureRe
 
 	if out.WallDetected {
 		s.resetScreenshotServiceFailures(ctx)
-		return ScreenshotCapture{}, fmt.Errorf("%w: %s", ErrScreenshotWalled, req.URL)
+		return ScreenshotCapture{}, fmt.Errorf("%w: %s", ErrScreenshotWalled, capturedURL)
 	}
 
 	if out.ImageBase64 == "" {
@@ -298,12 +330,13 @@ func (s *Service) CaptureScreenshot(ctx context.Context, req ScreenshotCaptureRe
 
 	s.resetScreenshotServiceFailures(ctx)
 
-	mimeType := "image/png"
+	mimeType := MIMEImagePNG
 	if format == "jpeg" {
-		mimeType = "image/jpeg"
+		mimeType = MIMEImageJPEG
 	}
 
 	capturedAt := time.Now().UTC()
+
 	if out.CapturedAt != "" {
 		if ts, perr := time.Parse(time.RFC3339, out.CapturedAt); perr == nil {
 			capturedAt = ts
@@ -316,7 +349,7 @@ func (s *Service) CaptureScreenshot(ctx context.Context, req ScreenshotCaptureRe
 		Width:       out.Width,
 		Height:      out.Height,
 		FinalURL:    out.FinalURL,
-		CapturedURL: req.URL,
+		CapturedURL: capturedURL,
 		CapturedAt:  capturedAt,
 	}, nil
 }
@@ -331,9 +364,9 @@ func (s *Service) CaptureAndStoreScreenshot(ctx context.Context, uploaderID pgty
 		return pgtype.UUID{}, ScreenshotCapture{}, err
 	}
 
-	ext := ".png"
-	if capture.MIMEType == "image/jpeg" {
-		ext = ".jpg"
+	ext := extPNG
+	if capture.MIMEType == MIMEImageJPEG {
+		ext = extJPEG
 	}
 
 	filename := screenshotFilename(capture, ext)

@@ -46,6 +46,19 @@ var ErrScreenshotTargetWalled = errors.New("screenshot target walled the capture
 // validation before delegation.
 var ErrScreenshotTargetInvalid = errors.New("screenshot target invalid")
 
+// Response payload keys — hoisted because the multi-image response shapes
+// and provenance records repeat them.
+const (
+	imgToolKeyMediaID   = "media_id"
+	imgToolKeyProvider  = "provider"
+	imgToolKeyModel     = "model"
+	imgToolKeyPrompt    = "prompt"
+	imgToolKeyCount     = "count"
+	imgToolKeyMedia     = "media"
+	imgToolKeyMIMEType  = "mime_type"
+	imgToolKeyFileBytes = "file_size_bytes"
+)
+
 // ---------------------------------------------------------------------------
 // media.capture_screenshot
 // ---------------------------------------------------------------------------
@@ -59,6 +72,26 @@ type mediaCaptureScreenshotArgs struct {
 	ViewportHeight int     `json:"viewport_height,omitempty"`
 	WaitSelector   string  `json:"wait_selector,omitempty"`
 	Format         string  `json:"format,omitempty"`
+}
+
+// screenshotCaptureErrorResult translates capture-flow failures into
+// honest tool outcomes. Every failure here is mutation-free — capture
+// failures mean no bytes ever reached ingestion, ingestion failure means
+// the single insert never committed — so the idempotency key is released
+// and a corrected retry re-executes.
+func screenshotCaptureErrorResult(err error) *ToolResult {
+	switch {
+	case errors.Is(err, ErrScreenshotCaptureUnavailable):
+		return errorToolResultWriteFree("screenshot_capture_unavailable", "screenshot capture is unavailable — no render service is configured or the service circuit breaker is open; retry later or use media.ingest_url/media.ingest_bytes")
+	case errors.Is(err, ErrScreenshotTargetWalled):
+		return errorToolResultWriteFree("screenshot_target_walled", "the target page presented a bot wall — editorial capture never escalates around walls, so this page cannot be captured by the platform; capture it on your host and use media.ingest_bytes, or choose a different page")
+	case errors.Is(err, ErrScreenshotTargetInvalid):
+		return errorToolResultWriteFree("invalid_arguments", err.Error())
+	case errors.Is(err, ErrIngestTypeRestricted):
+		return errorToolResultWriteFree("media_type_restricted", "the platform's media upload policy does not allow this asset type")
+	}
+
+	return errorToolResultWriteFree("screenshot_capture_failed", err.Error())
 }
 
 // MediaCaptureScreenshotHandler implements media.capture_screenshot —
@@ -95,27 +128,12 @@ func MediaCaptureScreenshotHandler(deps *ToolDeps) ToolHandler {
 			Format:         a.Format,
 		})
 		if err != nil {
-			// Every failure here is mutation-free — capture failures mean
-			// no bytes ever reached ingestion, ingestion failure means the
-			// single insert never committed — so the idempotency key is
-			// released and a corrected retry re-executes.
-			switch {
-			case errors.Is(err, ErrScreenshotCaptureUnavailable):
-				return errorToolResultWriteFree("screenshot_capture_unavailable", "screenshot capture is unavailable — no render service is configured or the service circuit breaker is open; retry later or use media.ingest_url/media.ingest_bytes"), nil
-			case errors.Is(err, ErrScreenshotTargetWalled):
-				return errorToolResultWriteFree("screenshot_target_walled", "the target page presented a bot wall — editorial capture never escalates around walls, so this page cannot be captured by the platform; capture it on your host and use media.ingest_bytes, or choose a different page"), nil
-			case errors.Is(err, ErrScreenshotTargetInvalid):
-				return errorToolResultWriteFree("invalid_arguments", err.Error()), nil
-			case errors.Is(err, ErrIngestTypeRestricted):
-				return errorToolResultWriteFree("media_type_restricted", "the platform's media upload policy does not allow this asset type"), nil
-			}
-
-			return errorToolResultWriteFree("screenshot_capture_failed", err.Error()), nil
+			return screenshotCaptureErrorResult(err), nil
 		}
 
 		out := map[string]any{
-			"media_id":      uuidString(mediaID),
-			"scan_enqueued": true,
+			imgToolKeyMediaID: uuidString(mediaID),
+			"scan_enqueued":   true,
 		}
 
 		if capture != nil {
@@ -128,6 +146,7 @@ func MediaCaptureScreenshotHandler(deps *ToolDeps) ToolHandler {
 		// Alt text/caption apply post-insert through the owner-scoped
 		// metadata update — same as media.ingest_url.
 		metadataWarning := ""
+
 		alt := strings.TrimSpace(a.AltText)
 		if err := deps.Media.UpdateMetadataOwn(ctx, userID, mediaID, &alt, a.Caption, nil, nil, nil, pgtype.UUID{}); err != nil {
 			metadataWarning = err.Error()
@@ -172,37 +191,9 @@ func MediaGenerateImageHandler(deps *ToolDeps) ToolHandler {
 			return errorToolResult("image_generation_unavailable", "image generation is not configured on this platform"), nil
 		}
 
-		var a mediaGenerateImageArgs
-		if err := json.Unmarshal(args, &a); err != nil {
-			return errorToolResultWriteFree("invalid_arguments", fmt.Sprintf("invalid arguments: %v", err)), nil
-		}
-
-		if strings.TrimSpace(a.Prompt) == "" {
-			return errorToolResultWriteFree("invalid_arguments", "prompt is required"), nil
-		}
-
-		if strings.TrimSpace(a.AltText) == "" {
-			return errorToolResultWriteFree("invalid_arguments", "alt_text is required — describe what the illustration shows"), nil
-		}
-
-		if !deps.ImageGeneration.ImageGenerationEnabled(ctx) {
-			return errorToolResultWriteFree("image_generation_disabled", "AI image generation is disabled on this platform (feature.ai_image_generation)"), nil
-		}
-
-		count := a.Count
-		if count <= 0 {
-			count = 1
-		}
-
-		if count > ImageGenerationMaxCount {
-			return errorToolResultWriteFree("invalid_arguments", fmt.Sprintf("count caps at %d images per call", ImageGenerationMaxCount)), nil
-		}
-
-		// The caller's daily cost budget is enforced before dispatch
-		// (spec §10) — generation spends real inference money and a
-		// spent-then-rejected outcome is unacceptable.
-		if err := deps.ImageGeneration.CheckImageCostBudget(ctx, userID); err != nil {
-			return errorToolResultWriteFree("budget_exceeded", "your daily AI spend budget is exhausted — image generation is unavailable until it resets"), nil
+		a, count, fail := validateGenerateImageArgs(ctx, args, deps, userID)
+		if fail != nil {
+			return fail, nil
 		}
 
 		result, err := deps.ImageGeneration.DispatchImage(ctx, ImageGenerationRequest{
@@ -221,125 +212,188 @@ func MediaGenerateImageHandler(deps *ToolDeps) ToolHandler {
 
 		size := a.Size
 		if size == "" {
-			size = "1024x1024"
+			size = imageSizeDefault
 		}
 
 		quality := a.Quality
 		if quality == "" {
-			quality = "medium"
+			quality = imageQualityMedium
 		}
 
-		type generatedEntry struct {
-			mediaID pgtype.UUID
-			width   int
-			height  int
+		entries, ingestFail := ingestGeneratedImages(ctx, deps, userID, result, strings.TrimSpace(a.Prompt), size, quality)
+		if ingestFail != nil {
+			return ingestFail, nil
 		}
 
-		entries := make([]generatedEntry, 0, len(result.Images))
+		costUSD := meterGeneratedImages(ctx, deps, userID, result, size, quality, len(entries))
 
-		for i, img := range result.Images {
-			provenance := map[string]any{
-				"kind":         "generated",
-				"provider":     result.Provider,
-				"model":        result.Model,
-				"prompt":       strings.TrimSpace(a.Prompt),
-				"size":         size,
-				"quality":      quality,
-				"generated_at": nowUTCString(),
-			}
-			if result.RevisedPrompt != "" {
-				provenance["revised_prompt"] = result.RevisedPrompt
-			}
-
-			provRaw, _ := json.Marshal(provenance)
-
-			filename := fmt.Sprintf("generated-%d.png", i+1)
-			mediaID, err := deps.Media.StoreFromBytesWithProvenance(ctx, userID, img.PNGBytes, filename, nil, provRaw)
-			if err != nil {
-				// Write-free only while no image has committed — once any
-				// ingestion succeeded the failure is partial-write and the
-				// key must stay cached against duplication.
-				writeFree := len(entries) == 0
-				code := "ingest_failed"
-				msg := err.Error()
-
-				if errors.Is(err, ErrIngestTypeRestricted) {
-					code = "media_type_restricted"
-					msg = "the platform's media upload policy rejected the generated asset type"
-				}
-
-				if writeFree {
-					return errorToolResultWriteFree(code, msg), nil
-				}
-
-				return errorToolResult(code, msg), nil
-			}
-
-			entries = append(entries, generatedEntry{mediaID: mediaID, width: img.Width, height: img.Height})
-		}
-
-		// Meter the successful generation: per-image cost, zero tokens,
-		// parameters in meta; the unified daily accumulator sees the spend
-		// through RecordImageCost.
-		costUSD := deps.ImageGeneration.EstimateImageCost(ctx, result.Provider, result.Model, size, quality, len(entries))
-
-		meta, _ := json.Marshal(map[string]any{
-			"size":    size,
-			"quality": quality,
-			"count":   len(entries),
-		})
-		deps.ImageGeneration.RecordImageUsage(ctx, userID, result.Provider, result.Model, "media.generate_image", costUSD, meta)
-		deps.ImageGeneration.RecordImageCost(ctx, userID, costUSD)
-
-		images := make([]map[string]any, 0, len(entries))
-		for _, entry := range entries {
-			item := map[string]any{
-				"media_id": uuidString(entry.mediaID),
-				"width":    entry.width,
-				"height":   entry.height,
-				"cost_usd": costUSD / float64(len(entries)),
-			}
-
-			if m, err := deps.Media.GetMediaWriter(ctx, entry.mediaID); err == nil {
-				if url := deps.Media.GetMediaURL(&m); url != "" {
-					item["url"] = url
-				}
-
-				if serveURL := deps.Media.GetMediaServeURL(&m); serveURL != "" {
-					item["serve_url"] = serveURL
-				}
-			}
-
-			images = append(images, item)
-		}
-
-		// Alt text/caption apply per image post-insert.
-		alt := strings.TrimSpace(a.AltText)
-		metadataWarnings := 0
-
-		for _, entry := range entries {
-			if err := deps.Media.UpdateMetadataOwn(ctx, userID, entry.mediaID, &alt, a.Caption, nil, nil, nil, pgtype.UUID{}); err != nil {
-				metadataWarnings++
-			}
-		}
-
-		out := map[string]any{
-			"images":   images,
-			"cost_usd": costUSD,
-			"provider": result.Provider,
-			"model":    result.Model,
-		}
-
-		if result.RevisedPrompt != "" {
-			out["revised_prompt"] = result.RevisedPrompt
-		}
-
-		if metadataWarnings > 0 {
-			out["metadata_warning"] = fmt.Sprintf("alt text/caption application failed for %d image(s) — retry with media.update", metadataWarnings)
-		}
-
-		return successToolResult(out), nil
+		return successToolResult(buildGenerationResponse(ctx, deps, userID, entries, result, costUSD, strings.TrimSpace(a.AltText), a.Caption)), nil
 	}
+}
+
+// validateGenerateImageArgs parses and validates the generation arguments
+// plus the pre-dispatch gates (feature flag, count cap, cost budget).
+// A non-nil ToolResult is the failure response — every pre-dispatch
+// failure is mutation-free by construction.
+func validateGenerateImageArgs(ctx context.Context, args json.RawMessage, deps *ToolDeps, userID pgtype.UUID) (mediaGenerateImageArgs, int, *ToolResult) {
+	var a mediaGenerateImageArgs
+	if err := json.Unmarshal(args, &a); err != nil {
+		return a, 0, errorToolResultWriteFree("invalid_arguments", fmt.Sprintf("invalid arguments: %v", err))
+	}
+
+	if strings.TrimSpace(a.Prompt) == "" {
+		return a, 0, errorToolResultWriteFree("invalid_arguments", "prompt is required")
+	}
+
+	if strings.TrimSpace(a.AltText) == "" {
+		return a, 0, errorToolResultWriteFree("invalid_arguments", "alt_text is required — describe what the illustration shows")
+	}
+
+	if !deps.ImageGeneration.ImageGenerationEnabled(ctx) {
+		return a, 0, errorToolResultWriteFree("image_generation_disabled", "AI image generation is disabled on this platform (feature.ai_image_generation)")
+	}
+
+	count := a.Count
+	if count <= 0 {
+		count = 1
+	}
+
+	if count > ImageGenerationMaxCount {
+		return a, 0, errorToolResultWriteFree("invalid_arguments", fmt.Sprintf("count caps at %d images per call", ImageGenerationMaxCount))
+	}
+
+	// The caller's daily cost budget is enforced before dispatch
+	// (spec §10) — generation spends real inference money and a
+	// spent-then-rejected outcome is unacceptable.
+	if err := deps.ImageGeneration.CheckImageCostBudget(ctx, userID); err != nil {
+		return a, 0, errorToolResultWriteFree("budget_exceeded", err.Error()+" — image generation is unavailable until the budget resets")
+	}
+
+	return a, count, nil
+}
+
+// generatedImageEntry is one ingested generation result.
+type generatedImageEntry struct {
+	mediaID pgtype.UUID
+	width   int
+	height  int
+}
+
+// ingestGeneratedImages stores every generated image with its generation
+// provenance. A failure before any insert is write-free; once entries
+// exist the failure is partial-write and the idempotency key must stay
+// cached against duplication.
+func ingestGeneratedImages(ctx context.Context, deps *ToolDeps, userID pgtype.UUID, result ImageGenerationResult, promptText, size, quality string) ([]generatedImageEntry, *ToolResult) {
+	entries := make([]generatedImageEntry, 0, len(result.Images))
+
+	for i, img := range result.Images {
+		provenance := map[string]any{
+			"kind":             "generated",
+			imgToolKeyProvider: result.Provider,
+			imgToolKeyModel:    result.Model,
+			imgToolKeyPrompt:   promptText,
+			"size":             size,
+			"quality":          quality,
+			"generated_at":     nowUTCString(),
+		}
+		if result.RevisedPrompt != "" {
+			provenance["revised_prompt"] = result.RevisedPrompt
+		}
+
+		provRaw, _ := json.Marshal(provenance)
+
+		filename := fmt.Sprintf("generated-%d.png", i+1)
+
+		mediaID, err := deps.Media.StoreFromBytesWithProvenance(ctx, userID, img.PNGBytes, filename, nil, provRaw)
+		if err != nil {
+			code := "ingest_failed"
+			msg := err.Error()
+
+			if errors.Is(err, ErrIngestTypeRestricted) {
+				code = "media_type_restricted"
+				msg = "the platform's media upload policy rejected the generated asset type"
+			}
+
+			if len(entries) == 0 {
+				return nil, errorToolResultWriteFree(code, msg)
+			}
+
+			return nil, errorToolResult(code, msg)
+		}
+
+		entries = append(entries, generatedImageEntry{mediaID: mediaID, width: img.Width, height: img.Height})
+	}
+
+	return entries, nil
+}
+
+// meterGeneratedImages records the successful generation's spend: per-image
+// cost with zero token counts and parameters in meta, plus the unified
+// daily cost accumulator.
+func meterGeneratedImages(ctx context.Context, deps *ToolDeps, userID pgtype.UUID, result ImageGenerationResult, size, quality string, count int) float64 {
+	costUSD := deps.ImageGeneration.EstimateImageCost(ctx, result.Provider, result.Model, size, quality, count)
+
+	meta, _ := json.Marshal(map[string]any{
+		"size":          size,
+		"quality":       quality,
+		imgToolKeyCount: count,
+	})
+	deps.ImageGeneration.RecordImageUsage(ctx, userID, result.Provider, result.Model, "media.generate_image", costUSD, meta)
+	deps.ImageGeneration.RecordImageCost(ctx, userID, costUSD)
+
+	return costUSD
+}
+
+// buildGenerationResponse serializes the per-image results with URLs and
+// applies alt text/caption post-insert.
+func buildGenerationResponse(ctx context.Context, deps *ToolDeps, userID pgtype.UUID, entries []generatedImageEntry, result ImageGenerationResult, costUSD float64, alt string, caption *string) map[string]any {
+	images := make([]map[string]any, 0, len(entries))
+	for _, entry := range entries {
+		item := map[string]any{
+			imgToolKeyMediaID: uuidString(entry.mediaID),
+			"width":           entry.width,
+			"height":          entry.height,
+			"cost_usd":        costUSD / float64(len(entries)),
+		}
+
+		if m, err := deps.Media.GetMediaWriter(ctx, entry.mediaID); err == nil {
+			if url := deps.Media.GetMediaURL(&m); url != "" {
+				item["url"] = url
+			}
+
+			if serveURL := deps.Media.GetMediaServeURL(&m); serveURL != "" {
+				item["serve_url"] = serveURL
+			}
+		}
+
+		images = append(images, item)
+	}
+
+	// Alt text/caption apply per image post-insert.
+	metadataWarnings := 0
+
+	for _, entry := range entries {
+		if err := deps.Media.UpdateMetadataOwn(ctx, userID, entry.mediaID, &alt, caption, nil, nil, nil, pgtype.UUID{}); err != nil {
+			metadataWarnings++
+		}
+	}
+
+	out := map[string]any{
+		"images":           images,
+		"cost_usd":         costUSD,
+		imgToolKeyProvider: result.Provider,
+		imgToolKeyModel:    result.Model,
+	}
+
+	if result.RevisedPrompt != "" {
+		out["revised_prompt"] = result.RevisedPrompt
+	}
+
+	if metadataWarnings > 0 {
+		out["metadata_warning"] = fmt.Sprintf("alt text/caption application failed for %d image(s) — retry with media.update", metadataWarnings)
+	}
+
+	return out
 }
 
 // ---------------------------------------------------------------------------
@@ -353,14 +407,33 @@ type mediaIngestBytesArgs struct {
 	Caption    *string `json:"caption,omitempty"`
 }
 
-// base64InflationNumerator/base64InflationDenominator approximate the
-// base64 size inflation (4/3 plus padding) for the pre-decode honesty
-// check — a payload that cannot fit the upload cap is rejected before
-// decoding rather than after allocating the full decode buffer.
-const (
-	base64InflationNumerator   = 4
-	base64InflationDenominator = 3
-)
+// validateIngestBytesArgs parses and validates the byte-ingestion
+// arguments, decoding the base64 payload. Every failure is mutation-free.
+func validateIngestBytesArgs(args json.RawMessage) (mediaIngestBytesArgs, []byte, *ToolResult) {
+	var a mediaIngestBytesArgs
+	if err := json.Unmarshal(args, &a); err != nil {
+		return a, nil, errorToolResultWriteFree("invalid_arguments", fmt.Sprintf("invalid arguments: %v", err))
+	}
+
+	if strings.TrimSpace(a.DataBase64) == "" {
+		return a, nil, errorToolResultWriteFree("invalid_arguments", "data_base64 is required")
+	}
+
+	if strings.TrimSpace(a.Filename) == "" {
+		return a, nil, errorToolResultWriteFree("invalid_arguments", "filename is required")
+	}
+
+	data, err := base64.StdEncoding.DecodeString(a.DataBase64)
+	if err != nil {
+		return a, nil, errorToolResultWriteFree("invalid_arguments", fmt.Sprintf("data_base64 is not valid base64: %v", err))
+	}
+
+	if len(data) == 0 {
+		return a, nil, errorToolResultWriteFree("invalid_arguments", "data_base64 decoded to zero bytes")
+	}
+
+	return a, data, nil
+}
 
 // MediaIngestBytesHandler implements media.ingest_bytes — the
 // terminal-lane byte ingestion path. Bytes flow through the identical
@@ -372,29 +445,12 @@ func MediaIngestBytesHandler(deps *ToolDeps) ToolHandler {
 			return errorToolResult("media_unavailable", "media service is not configured"), nil
 		}
 
-		var a mediaIngestBytesArgs
-		if err := json.Unmarshal(args, &a); err != nil {
-			return errorToolResultWriteFree("invalid_arguments", fmt.Sprintf("invalid arguments: %v", err)), nil
+		a, data, fail := validateIngestBytesArgs(args)
+		if fail != nil {
+			return fail, nil
 		}
 
-		if strings.TrimSpace(a.DataBase64) == "" {
-			return errorToolResultWriteFree("invalid_arguments", "data_base64 is required"), nil
-		}
-
-		if strings.TrimSpace(a.Filename) == "" {
-			return errorToolResultWriteFree("invalid_arguments", "filename is required"), nil
-		}
-
-		data, err := base64.StdEncoding.DecodeString(a.DataBase64)
-		if err != nil {
-			return errorToolResultWriteFree("invalid_arguments", fmt.Sprintf("data_base64 is not valid base64: %v", err)), nil
-		}
-
-		if len(data) == 0 {
-			return errorToolResultWriteFree("invalid_arguments", "data_base64 decoded to zero bytes"), nil
-		}
-
-		mediaID, err := deps.Media.StoreFromBytes(ctx, userID, data, a.Filename, nil)
+		mediaID, err := deps.Media.StoreFromBytes(ctx, userID, data, strings.TrimSpace(a.Filename), nil)
 		if err != nil {
 			// Single-mutation tool — failure means the insert never
 			// committed, so the key releases for a corrected retry.
@@ -406,11 +462,12 @@ func MediaIngestBytesHandler(deps *ToolDeps) ToolHandler {
 		}
 
 		out := map[string]any{
-			"media_id":      uuidString(mediaID),
-			"scan_enqueued": true,
+			imgToolKeyMediaID: uuidString(mediaID),
+			"scan_enqueued":   true,
 		}
 
 		metadataWarning := ""
+
 		if a.AltText != nil || a.Caption != nil {
 			if err := deps.Media.UpdateMetadataOwn(ctx, userID, mediaID, a.AltText, a.Caption, nil, nil, nil, pgtype.UUID{}); err != nil {
 				metadataWarning = err.Error()

@@ -32,7 +32,7 @@ type stubImageGeneration struct {
 	costPerImage  float64
 }
 
-func (s *stubImageGeneration) DispatchImage(ctx context.Context, req ImageGenerationRequest) (ImageGenerationResult, error) {
+func (s *stubImageGeneration) DispatchImage(_ context.Context, req ImageGenerationRequest) (ImageGenerationResult, error) {
 	s.dispatchCalls++
 	s.lastRequest = req
 
@@ -43,33 +43,33 @@ func (s *stubImageGeneration) DispatchImage(ctx context.Context, req ImageGenera
 	return s.result, nil
 }
 
-func (s *stubImageGeneration) ImageGenerationEnabled(ctx context.Context) bool {
+func (s *stubImageGeneration) ImageGenerationEnabled(_ context.Context) bool {
 	return s.enabled
 }
 
-func (s *stubImageGeneration) EstimateImageCost(ctx context.Context, provider, model, size, quality string, count int) float64 {
+func (s *stubImageGeneration) EstimateImageCost(_ context.Context, _, _, _, _ string, count int) float64 {
 	return s.costPerImage * float64(count)
 }
 
-func (s *stubImageGeneration) RecordImageUsage(ctx context.Context, userID pgtype.UUID, provider, model, requestRef string, costUSD float64, meta json.RawMessage) {
+func (s *stubImageGeneration) RecordImageUsage(_ context.Context, _ pgtype.UUID, _, _, _ string, _ float64, _ json.RawMessage) {
 	s.usageRows++
 }
 
-func (s *stubImageGeneration) CheckImageCostBudget(ctx context.Context, userID pgtype.UUID) error {
+func (s *stubImageGeneration) CheckImageCostBudget(_ context.Context, _ pgtype.UUID) error {
 	return s.budgetErr
 }
 
-func (s *stubImageGeneration) RecordImageCost(ctx context.Context, userID pgtype.UUID, costUSD float64) {
+func (s *stubImageGeneration) RecordImageCost(_ context.Context, _ pgtype.UUID, costUSD float64) {
 	s.recordedCost = costUSD
 }
 
 func imageryTestDeps() (*ToolDeps, *stubMediaService) {
 	svc := &stubMediaService{
 		media: gen.Medium{
-			ID:           pgtype.UUID{Bytes: [16]byte{1, 2, 3}, Valid: true},
-			MimeType:     "image/png",
+			ID:            pgtype.UUID{Bytes: [16]byte{1, 2, 3}, Valid: true},
+			MimeType:      imageMIMETypePNG,
 			StorageBucket: "media",
-			StoragePath:  "x/y.png",
+			StoragePath:   "x/y.png",
 		},
 	}
 
@@ -167,7 +167,7 @@ func TestMediaCaptureScreenshotUnavailable(t *testing.T) {
 func generationResult() ImageGenerationResult {
 	return ImageGenerationResult{
 		Images: []GeneratedImage{
-			{PNGBytes: []byte{0x89, 0x50, 0x4e, 0x47, 1, 2, 3}, MIMEType: "image/png", Width: 1024, Height: 1024},
+			{PNGBytes: []byte{0x89, 0x50, 0x4e, 0x47, 1, 2, 3}, MIMEType: imageMIMETypePNG, Width: 1024, Height: 1024},
 		},
 		RevisedPrompt: "A flat editorial illustration of a moving box",
 		Provider:      "openai-images",
@@ -183,6 +183,7 @@ func TestMediaGenerateImageSuccess(t *testing.T) {
 	deps.ImageGeneration = genSvc
 
 	handler := MediaGenerateImageHandler(deps)
+
 	res, err := handler(context.Background(), json.RawMessage(`{"prompt":"a moving box on a doorstep","alt_text":"Illustration of a moving box"}`), userUUID())
 	if err != nil {
 		t.Fatalf("handler error: %v", err)
@@ -234,6 +235,7 @@ func TestMediaGenerateImageFlagOff(t *testing.T) {
 	deps.ImageGeneration = genSvc
 
 	handler := MediaGenerateImageHandler(deps)
+
 	res, _ := handler(context.Background(), json.RawMessage(`{"prompt":"x","alt_text":"x"}`), userUUID())
 	if res.Status != ToolCallStatusError {
 		t.Fatal("disabled feature must error honestly")
@@ -252,6 +254,7 @@ func TestMediaGenerateImageBudgetExceeded(t *testing.T) {
 	deps.ImageGeneration = genSvc
 
 	handler := MediaGenerateImageHandler(deps)
+
 	res, _ := handler(context.Background(), json.RawMessage(`{"prompt":"x","alt_text":"x"}`), userUUID())
 	if res.Status != ToolCallStatusError {
 		t.Fatal("exhausted budget must error before dispatch")
@@ -270,6 +273,7 @@ func TestMediaGenerateImageCountCap(t *testing.T) {
 	deps.ImageGeneration = genSvc
 
 	handler := MediaGenerateImageHandler(deps)
+
 	res, _ := handler(context.Background(), json.RawMessage(`{"prompt":"x","alt_text":"x","count":9}`), userUUID())
 	if res.Status != ToolCallStatusError {
 		t.Fatal("over-cap count must error")
@@ -291,6 +295,7 @@ func TestMediaIngestBytesSuccess(t *testing.T) {
 	handler := MediaIngestBytesHandler(deps)
 
 	payload := base64.StdEncoding.EncodeToString([]byte{0x89, 0x50, 0x4e, 0x47, 1, 2, 3, 4})
+
 	res, err := handler(context.Background(), json.RawMessage(`{"data_base64":"`+payload+`","filename":"capture.png","alt_text":"Host-captured portal screenshot"}`), userUUID())
 	if err != nil {
 		t.Fatalf("handler error: %v", err)
@@ -333,6 +338,7 @@ func TestMediaIngestBytesTypeRestricted(t *testing.T) {
 	handler := MediaIngestBytesHandler(deps)
 
 	payload := base64.StdEncoding.EncodeToString([]byte{1, 2, 3})
+
 	res, _ := handler(context.Background(), json.RawMessage(`{"data_base64":"`+payload+`","filename":"evil.exe"}`), userUUID())
 	if res.Status != ToolCallStatusError {
 		t.Fatal("policy-rejected types must error")
@@ -356,7 +362,7 @@ func TestMediaRowToMapIncludesServeURL(t *testing.T) {
 
 	row := gen.Medium{
 		ID:            pgtype.UUID{Bytes: [16]byte{1}, Valid: true},
-		MimeType:      "image/png",
+		MimeType:      imageMIMETypePNG,
 		StorageBucket: "media",
 		StoragePath:   "x/y.png",
 	}

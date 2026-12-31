@@ -964,14 +964,17 @@ func (s *Service) StoreFromBytesWithProvenance(ctx context.Context, uploaderID p
 	return s.storeFromBytesProvenance(ctx, uploaderID, data, filename, attribution, policy, provenance)
 }
 
-func (s *Service) storeFromBytesProvenance(ctx context.Context, uploaderID pgtype.UUID, data []byte, filename string, attribution *MediaAttribution, policy IngestionPolicy, provenance json.RawMessage) (pgtype.UUID, error) {
+// prepareIngestedBytes runs the shared ingestion gates over raw bytes:
+// size caps, content-sniffed MIME validation, raster optimization, and the
+// member-upload type policy. Returns the final stored bytes and MIME type.
+func (s *Service) prepareIngestedBytes(ctx context.Context, data []byte, filename string, policy IngestionPolicy) ([]byte, string, error) {
 	if len(data) == 0 {
-		return pgtype.UUID{}, errors.New("data is empty")
+		return nil, "", errors.New("data is empty")
 	}
 	// Max upload size from system_settings 'media.max_upload_mb' (Rule 3).
 	maxBytes := s.MaxUploadBytes(ctx)
 	if int64(len(data)) > maxBytes {
-		return pgtype.UUID{}, fmt.Errorf("data too large: %d bytes exceeds limit of %d bytes", len(data), maxBytes)
+		return nil, "", fmt.Errorf("data too large: %d bytes exceeds limit of %d bytes", len(data), maxBytes)
 	}
 
 	// Sniff MIME type from content (never the client-supplied header).
@@ -981,7 +984,7 @@ func (s *Service) storeFromBytesProvenance(ctx context.Context, uploaderID pgtyp
 	// fetches that return HTML error pages, archives, or executables are
 	// rejected rather than stored as undetectable .bin blobs.
 	if !isStorableMediaMIME(mimeType) {
-		return pgtype.UUID{}, fmt.Errorf("unsupported content type %q for media storage", mimeType)
+		return nil, "", fmt.Errorf("unsupported content type %q for media storage", mimeType)
 	}
 
 	// Compress oversized raster images before storage — curated/ingested
@@ -995,7 +998,16 @@ func (s *Service) storeFromBytesProvenance(ctx context.Context, uploaderID pgtyp
 	// because the policy governs what types exist in the library — a
 	// re-encoded raster is judged by what it became, not what it was.
 	if policy == IngestionMember && !s.isMemberIngestMIMEAllowed(ctx, mimeType) {
-		return pgtype.UUID{}, fmt.Errorf("%w: %q", ErrIngestTypeRestricted, mimeType)
+		return nil, "", fmt.Errorf("%w: %q", ErrIngestTypeRestricted, mimeType)
+	}
+
+	return data, mimeType, nil
+}
+
+func (s *Service) storeFromBytesProvenance(ctx context.Context, uploaderID pgtype.UUID, data []byte, filename string, attribution *MediaAttribution, policy IngestionPolicy, provenance json.RawMessage) (pgtype.UUID, error) {
+	data, mimeType, err := s.prepareIngestedBytes(ctx, data, filename, policy)
+	if err != nil {
+		return pgtype.UUID{}, err
 	}
 
 	// Generate unique storage path.
@@ -1053,6 +1065,7 @@ func (s *Service) storeFromBytesProvenance(ctx context.Context, uploaderID pgtyp
 		params.SourceLicenseUrl = &attribution.SourceLicenseURL
 		params.SourcePhotoID = &attribution.SourcePhotoID
 	}
+
 	if len(provenance) > 0 {
 		params.Provenance = provenance
 	}
@@ -1237,6 +1250,7 @@ func (s *Service) isMemberIngestMIMEAllowed(ctx context.Context, mimeType string
 
 	return true
 }
+
 func isStorableMediaMIME(mimeType string) bool {
 	c := CanonicalMIMEType(mimeType)
 
