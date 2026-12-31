@@ -28,33 +28,35 @@ type stubMediaService struct {
 	capturedURL      string
 	captureErr       error
 	storeBytesErr    error
+	scanEnqueued     bool
+	scanStateSet     bool
 	storeBytesCalls  int
 	// storeBytesSucceedFirst lets the first N byte-ingests succeed before
 	// storeBytesErr fires — partial multi-image failure injection.
 	storeBytesSucceedFirst int
-	storeErr         error
-	media           gen.Medium
-	getErr          error
-	updatedAlt      *string
-	updatedCaption  *string
-	updateErr       error
-	deleteErr       error
-	deletedID       pgtype.UUID
-	listItems       []gen.Medium
-	listTotal       int32
-	listErr         error
-	listUploaderArg *pgtype.UUID
+	storeErr               error
+	media                  gen.Medium
+	getErr                 error
+	updatedAlt             *string
+	updatedCaption         *string
+	updateErr              error
+	deleteErr              error
+	deletedID              pgtype.UUID
+	listItems              []gen.Medium
+	listTotal              int32
+	listErr                error
+	listUploaderArg        *pgtype.UUID
 }
 
-func (s *stubMediaService) StoreFromURLWithAttribution(ctx context.Context, uploaderID pgtype.UUID, sourceURL, filename string, attribution *MediaAttributionInput) (pgtype.UUID, error) {
+func (s *stubMediaService) StoreFromURLWithAttribution(_ context.Context, _ pgtype.UUID, sourceURL, filename string, attribution *MediaAttributionInput) (pgtype.UUID, bool, error) {
 	if s.storeErr != nil {
-		return pgtype.UUID{}, s.storeErr
+		return pgtype.UUID{}, false, s.storeErr
 	}
 	s.storedURL = sourceURL
 	s.storedFilename = filename
 	s.storedAttr = attribution
 
-	return s.media.ID, nil
+	return s.media.ID, s.scanState(), nil
 }
 
 func (s *stubMediaService) GetMedia(ctx context.Context, mediaID pgtype.UUID) (gen.Medium, error) {
@@ -108,9 +110,9 @@ func (s *stubMediaService) GetMediaServeURL(m *gen.Medium) string {
 	return "/media/serve/" + m.StorageBucket + "/" + m.StoragePath
 }
 
-func (s *stubMediaService) CaptureAndStoreScreenshot(_ context.Context, _ pgtype.UUID, req MediaScreenshotInput) (pgtype.UUID, *MediaScreenshotResult, error) {
+func (s *stubMediaService) CaptureAndStoreScreenshot(_ context.Context, _ pgtype.UUID, req MediaScreenshotInput) (pgtype.UUID, *MediaScreenshotResult, bool, error) {
 	if s.captureErr != nil {
-		return pgtype.UUID{}, nil, s.captureErr
+		return pgtype.UUID{}, nil, false, s.captureErr
 	}
 
 	s.capturedURL = req.URL
@@ -120,44 +122,56 @@ func (s *stubMediaService) CaptureAndStoreScreenshot(_ context.Context, _ pgtype
 		Height:     900,
 		FinalURL:   req.URL,
 		CapturedAt: "2026-01-15T10:00:00Z",
-	}, nil
+	}, s.scanState(), nil
 }
 
-func (s *stubMediaService) StoreFromBytes(_ context.Context, _ pgtype.UUID, data []byte, filename string, _ *MediaAttributionInput) (pgtype.UUID, error) {
+func (s *stubMediaService) StoreFromBytes(_ context.Context, _ pgtype.UUID, data []byte, filename string, _ *MediaAttributionInput) (pgtype.UUID, bool, error) {
 	if s.storeBytesErr != nil {
-		return pgtype.UUID{}, s.storeBytesErr
+		return pgtype.UUID{}, false, s.storeBytesErr
 	}
 
 	s.storedBytesLen = len(data)
 	s.storedFilename = filename
 
-	return s.media.ID, nil
+	return s.media.ID, s.scanState(), nil
 }
 
-func (s *stubMediaService) StoreFromBytesWithProvenance(_ context.Context, _ pgtype.UUID, data []byte, filename string, _ *MediaAttributionInput, provenance json.RawMessage) (pgtype.UUID, error) {
+func (s *stubMediaService) StoreFromBytesWithProvenance(_ context.Context, _ pgtype.UUID, data []byte, filename string, _ *MediaAttributionInput, provenance json.RawMessage) (pgtype.UUID, bool, error) {
 	s.storeBytesCalls++
 
 	if s.storeBytesErr != nil && s.storeBytesCalls > s.storeBytesSucceedFirst {
-		return pgtype.UUID{}, s.storeBytesErr
+		return pgtype.UUID{}, false, s.storeBytesErr
 	}
 
 	s.storedBytesLen = len(data)
 	s.storedFilename = filename
 	s.storedProvenance = provenance
 
-	return s.media.ID, nil
+	return s.media.ID, s.scanState(), nil
 }
 
 func (s *stubMediaService) MaxUploadBytes(_ context.Context) int64 {
 	return 10 << 20 // 10 MiB test cap
 }
 
+// scanState resolves the reported scan-enqueue acceptance — true unless a
+// test explicitly unset it, because the armed pipeline is the realistic
+// default and false-reportage tests set scanEnqueued=false deliberately
+// via scanStateSet.
+func (s *stubMediaService) scanState() bool {
+	if s.scanStateSet {
+		return s.scanEnqueued
+	}
+
+	return true
+}
+
 type stubTagsService struct {
-	slugMap   map[string]pgtype.UUID
+	slugMap    map[string]pgtype.UUID
 	resolveErr error
-	listRows  []gen.ListTagsPaginatedRow
-	listErr   error
-	count     int
+	listRows   []gen.ListTagsPaginatedRow
+	listErr    error
+	count      int
 }
 
 func (s *stubTagsService) GetOrCreateTagSlugs(ctx context.Context, slugs []string) (map[string]pgtype.UUID, error) {

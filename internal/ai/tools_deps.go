@@ -970,7 +970,9 @@ type MediaAttributionInput struct {
 type MediaService interface {
 	// StoreFromURLWithAttribution ingests a remote URL into the caller's
 	// library through the SSRF-guarded fetch path (§103 media.ingest_url).
-	StoreFromURLWithAttribution(ctx context.Context, uploaderID pgtype.UUID, sourceURL, filename string, attribution *MediaAttributionInput) (pgtype.UUID, error)
+	// The bool is scan-enqueue acceptance — responses report scan_enqueued
+	// as fact (spec 2026-12-31 §10), never boilerplate.
+	StoreFromURLWithAttribution(ctx context.Context, uploaderID pgtype.UUID, sourceURL, filename string, attribution *MediaAttributionInput) (pgtype.UUID, bool, error)
 	// GetMedia reads a single media row (no ownership filter — the
 	// handler enforces the caller's envelope).
 	GetMedia(ctx context.Context, mediaID pgtype.UUID) (gen.Medium, error)
@@ -996,14 +998,14 @@ type MediaService interface {
 	// CaptureAndStoreScreenshot captures one page through the render
 	// service and ingests it as caller-owned media in a single flow —
 	// provenance written at insert (§5.2/§10 media.capture_screenshot).
-	CaptureAndStoreScreenshot(ctx context.Context, uploaderID pgtype.UUID, req MediaScreenshotInput) (pgtype.UUID, *MediaScreenshotResult, error)
+	CaptureAndStoreScreenshot(ctx context.Context, uploaderID pgtype.UUID, req MediaScreenshotInput) (pgtype.UUID, *MediaScreenshotResult, bool, error)
 	// StoreFromBytes ingests caller-supplied bytes through the member
 	// ingestion policy — content-sniffed MIME validation, size cap,
 	// raster optimization, virus-scan enqueue (media.ingest_bytes).
-	StoreFromBytes(ctx context.Context, uploaderID pgtype.UUID, data []byte, filename string, attribution *MediaAttributionInput) (pgtype.UUID, error)
+	StoreFromBytes(ctx context.Context, uploaderID pgtype.UUID, data []byte, filename string, attribution *MediaAttributionInput) (pgtype.UUID, bool, error)
 	// StoreFromBytesWithProvenance is the provenance-carrying byte path for
 	// AI-generated imagery — the generation metadata lands at insert.
-	StoreFromBytesWithProvenance(ctx context.Context, uploaderID pgtype.UUID, data []byte, filename string, attribution *MediaAttributionInput, provenance json.RawMessage) (pgtype.UUID, error)
+	StoreFromBytesWithProvenance(ctx context.Context, uploaderID pgtype.UUID, data []byte, filename string, attribution *MediaAttributionInput, provenance json.RawMessage) (pgtype.UUID, bool, error)
 	// MaxUploadBytes is the effective upload cap (media.max_upload_mb) —
 	// the byte-ingestion pre-decode honesty check sizes against it.
 	MaxUploadBytes(ctx context.Context) int64

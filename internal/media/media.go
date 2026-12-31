@@ -112,10 +112,14 @@ func (s *Service) SetAsynqClient(c *asynq.Client) {
 }
 
 // enqueueScanTask enqueues a content:scan_media task for a media row —
-// fire-and-forget, errors are logged only.
-func (s *Service) enqueueScanTask(mediaID pgtype.UUID) {
+// fire-and-forget, errors are logged only. Returns whether the queue
+// accepted the task: ingestion responses report scan_enqueued honestly
+// (spec 2026-12-31-content-imagery §10) rather than claiming certainty
+// the platform does not have — false means the nightly security:scan
+// sweep is the asset's coverage.
+func (s *Service) enqueueScanTask(mediaID pgtype.UUID) bool {
 	if s.asynqClient == nil {
-		return
+		return false
 	}
 
 	payload, _ := json.Marshal(map[string]string{"media_id": mediaID.String()})
@@ -124,7 +128,10 @@ func (s *Service) enqueueScanTask(mediaID pgtype.UUID) {
 		asynq.Queue(worker.QueueForTask(worker.TypeMediaScan)),
 	); err != nil {
 		slog.Warn("media: failed to enqueue scan task", "media_id", mediaID.String(), "error", err)
+		return false
 	}
+
+	return true
 }
 
 // storageBucket returns the bucket uploads are stored under: the configured

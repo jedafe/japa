@@ -39,6 +39,9 @@ const (
 	// service failures open the shared breaker.
 	renderCircuitThreshold = 3
 
+	// screenshotMaxTimeoutMs mirrors MAX_TIMEOUT_MS in services/render —
+	// the client clamps to the same ceiling the service enforces.
+	screenshotMaxTimeoutMs = 120_000
 	// screenshotMaxResponseBytes caps the JSON response read. Full-page
 	// captures cap at 8000px tall, keeping typical responses under 15MB;
 	// the cap exists so a misbehaving service cannot stream unbounded
@@ -239,6 +242,14 @@ func (s *Service) buildScreenshotRequest(ctx context.Context, serviceURL string,
 		timeoutMs = 30000
 	}
 
+	// Clamp to the service ceiling (MAX_TIMEOUT_MS in services/render):
+	// the value is caller-controlled through media.capture_screenshot, and
+	// the client deadline is timeout + headroom — an unclamped input is a
+	// goroutine parked for the caller's choice of forever.
+	if timeoutMs > screenshotMaxTimeoutMs {
+		timeoutMs = screenshotMaxTimeoutMs
+	}
+
 	format := req.Format
 	if format == "" {
 		format = "png"
@@ -378,10 +389,12 @@ func (s *Service) decodeScreenshotResponse(ctx context.Context, respBody []byte,
 // caller's media library through StoreFromBytes — content-sniffed MIME,
 // size caps, raster optimization, virus scan enqueue — with screenshot
 // provenance written at insert (spec 2026-12-31-content-imagery §4/§5.3).
-func (s *Service) CaptureAndStoreScreenshot(ctx context.Context, uploaderID pgtype.UUID, req ScreenshotCaptureRequest, policy IngestionPolicy) (pgtype.UUID, ScreenshotCapture, error) {
+// The scan-enqueue acceptance comes back with the ingestion: responses
+// report scan_enqueued as fact (spec §10).
+func (s *Service) CaptureAndStoreScreenshot(ctx context.Context, uploaderID pgtype.UUID, req ScreenshotCaptureRequest, policy IngestionPolicy) (pgtype.UUID, ScreenshotCapture, bool, error) {
 	capture, err := s.CaptureScreenshot(ctx, req)
 	if err != nil {
-		return pgtype.UUID{}, ScreenshotCapture{}, err
+		return pgtype.UUID{}, ScreenshotCapture{}, false, err
 	}
 
 	ext := extPNG
@@ -393,12 +406,12 @@ func (s *Service) CaptureAndStoreScreenshot(ctx context.Context, uploaderID pgty
 
 	provenance := screenshotProvenance(capture, req)
 
-	mediaID, err := s.storeFromBytesProvenance(ctx, uploaderID, capture.ImageBytes, filename, nil, policy, provenance)
+	mediaID, scanEnqueued, err := s.storeFromBytesProvenance(ctx, uploaderID, capture.ImageBytes, filename, nil, policy, provenance)
 	if err != nil {
-		return pgtype.UUID{}, ScreenshotCapture{}, err
+		return pgtype.UUID{}, ScreenshotCapture{}, false, err
 	}
 
-	return mediaID, capture, nil
+	return mediaID, capture, scanEnqueued, nil
 }
 
 // screenshotProvenance builds the media.provenance bag for a capture

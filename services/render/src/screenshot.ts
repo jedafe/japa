@@ -159,7 +159,7 @@ export function authWallRedirect(requestedURL: string, finalURL: string): boolea
 // "net::ERR_*". A target that cannot be navigated says nothing about
 // service health, so the endpoint answers 422 and the failure never
 // feeds the shared circuit.
-const TARGET_NAVIGATION_ERROR = /net::ERR_(NAME_NOT_RESOLVED|CONNECTION_REFUSED|CONNECTION_RESET|CONNECTION_CLOSED|ADDRESS_UNREACHABLE|HOST_UNREACHABLE|NETWORK_UNREACHABLE|CERT_|SSL_|ABORTED|EMPTY_RESPONSE|INVALID_URL)/i;
+const TARGET_NAVIGATION_ERROR = /net::ERR_(NAME_NOT_RESOLVED|CONNECTION_REFUSED|CONNECTION_RESET|CONNECTION_CLOSED|ADDRESS_UNREACHABLE|HOST_UNREACHABLE|NETWORK_UNREACHABLE|CERT_|SSL_|ABORTED|EMPTY_RESPONSE|INVALID_URL|TIMED_OUT|CONNECTION_TIMED_OUT)/i;
 
 export function isTargetNavigationError(msg: string): boolean {
   return TARGET_NAVIGATION_ERROR.test(msg);

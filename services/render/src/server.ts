@@ -48,6 +48,10 @@ const SESSION_TTL_MS = intEnv("RENDER_SESSION_TTL_MS", 15 * 60 * 1000);
 const SOLVE_WAIT_MS = intEnv("RENDER_SOLVE_WAIT_MS", 12 * 1000);
 const MAX_SESSIONS = intEnv("RENDER_MAX_SESSIONS", 64);
 const MAX_TIMEOUT_MS = 120_000;
+// MIN_USEFUL_CAPTURE_MS is the smallest budget a capture can do any
+// work in — one navigation plus one rasterization. Below it, starting
+// is strictly waste.
+const MIN_USEFUL_CAPTURE_MS = 2_000;
 const MAX_BODY_BYTES = 64 * 1024;
 
 interface RenderRequest {
@@ -273,17 +277,41 @@ async function captureScreenshot(req: ScreenshotRequest): Promise<{ status: numb
 
   const params = norm.params;
   const timeoutMs = Math.min(Math.max(req.timeout_ms || 30_000, 1_000), MAX_TIMEOUT_MS);
+  // A budget too small at admission is a caller input error, not
+  // saturation (spec §5.1): retrying the identical request never helps,
+  // so it is 400 — only budget eaten by queue wait is 503. Rejecting
+  // here also keeps the impossible-budget request out of the semaphore
+  // entirely — it was never going to produce pixels.
+  if (timeoutMs < MIN_USEFUL_CAPTURE_MS) {
+    return { status: 400, body: { error: `timeout_ms below the minimum useful capture budget (${MIN_USEFUL_CAPTURE_MS}ms) — a navigation plus one rasterization cannot fit; raise the budget` } };
+  }
   // timeout_ms is the TOTAL capture budget (spec §5.1) — navigation,
   // selector wait, settle, and rasterization share it. Per-phase timeouts
   // would let the service outlive the Go client's deadline by up to 3×,
   // turning slow-but-viable captures into phantom service failures that
   // feed the shared circuit. Each phase receives the remaining budget.
   const deadline = Date.now() + timeoutMs;
-  const remaining = (floor: number): number => Math.max(deadline - Date.now(), floor);
+  // Strict total budget (spec §5.1): no phase receives overrun time
+  // beyond the deadline. The 1ms floor exists only because playwright
+  // treats timeout:0 as "no timeout" — it is a transport mechanic,
+  // never a budget grant. An exhausted budget fails the in-flight
+  // phase immediately; borderline success borrowed from overrun time
+  // is exactly what the total-budget contract forbids.
+  const remaining = (): number => Math.max(deadline - Date.now(), 1);
   const release = await sem.acquire();
 
   if (!release) {
     return { status: 503, body: { error: "render queue saturated" } };
+  }
+
+  // Doomed captures never start: queue time is budget time (the
+  // caller's deadline ticks while the request waits), so a request
+  // whose remaining budget cannot even cover a navigation plus a
+  // rasterization is rejected here instead of burning a render slot
+  // on guaranteed failure — the slot passes to the next waiter.
+  if (remaining() < MIN_USEFUL_CAPTURE_MS) {
+    release();
+    return { status: 503, body: { error: "capture budget exhausted in queue — render service saturated" } };
   }
 
   try {
@@ -295,7 +323,7 @@ async function captureScreenshot(req: ScreenshotRequest): Promise<{ status: numb
       const page = await ctx.newPage();
       try {
         await page.setViewportSize({ width: params.viewportWidth, height: params.viewportHeight });
-        await page.goto(req.url, { waitUntil: "domcontentloaded", timeout: remaining(1_000) });
+        await page.goto(req.url, { waitUntil: "domcontentloaded", timeout: remaining() });
 
         if (req.wait_selector) {
           // The selector wait is a HARD contract when the caller asks for
@@ -304,13 +332,15 @@ async function captureScreenshot(req: ScreenshotRequest): Promise<{ status: numb
           // remaining budget minus a raster reserve — it must not starve
           // the capture it precedes — and its timeout propagates as a
           // target-content failure (422), never a service failure.
-          const selectorBudget = Math.max(remaining(1) - 4_000, 1_000);
+          // The rasterization reserve keeps the wait from starving the
+          // capture it precedes — but never grants time beyond the deadline.
+          const selectorBudget = Math.max(remaining() - 4_000, 1);
           await page.waitForSelector(req.wait_selector, { timeout: selectorBudget });
         }
 
         // Settle is part of the budget, capped so a nearly-exhausted
         // deadline still leaves rasterization a share.
-        await page.waitForTimeout(Math.min(500, remaining(1) / 4)).catch(() => {});
+        await page.waitForTimeout(Math.min(500, remaining() / 4)).catch(() => {});
 
         // Wall scan on the rendered DOM — a capture of a CAPTCHA wall or
         // bot challenge is garbage imagery. The response carries
@@ -358,13 +388,13 @@ async function captureScreenshot(req: ScreenshotRequest): Promise<{ status: numb
             if (targetHeight !== params.viewportHeight) {
               await page.setViewportSize({ width: params.viewportWidth, height: targetHeight });
               // Layout and lazy content need a beat after the resize.
-              await page.waitForTimeout(Math.min(250, remaining(1) / 4)).catch(() => {});
+              await page.waitForTimeout(Math.min(250, remaining() / 4)).catch(() => {});
             }
 
             shot = await page.screenshot({
               type: params.format,
               quality: params.format === "jpeg" ? params.quality : undefined,
-              timeout: remaining(1_000),
+              timeout: remaining(),
             });
           } else {
             // Measurement failed (broken page context) — best-effort
@@ -373,14 +403,14 @@ async function captureScreenshot(req: ScreenshotRequest): Promise<{ status: numb
               type: params.format,
               quality: params.format === "jpeg" ? params.quality : undefined,
               fullPage: true,
-              timeout: remaining(1_000),
+              timeout: remaining(),
             });
           }
         } else {
           shot = await page.screenshot({
             type: params.format,
             quality: params.format === "jpeg" ? params.quality : undefined,
-            timeout: remaining(1_000),
+            timeout: remaining(),
           });
         }
 

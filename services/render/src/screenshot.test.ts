@@ -210,3 +210,24 @@ describe("isSelectorParseError", () => {
     expect(isSelectorParseError("net::ERR_CONNECTION_REFUSED")).toBe(false);
   });
 });
+
+describe("target navigation error taxonomy", () => {
+  test("network-level timeout errors are target-side", () => {
+    // ERR_TIMED_OUT / ERR_CONNECTION_TIMED_OUT are kernel-level connect
+    // expiry — specific evidence about the path to one target, unlike
+    // wall-clock budget timeouts which stay conservatively 504 (spec §5.1).
+    expect(isTargetNavigationError("page.goto: net::ERR_TIMED_OUT at https://dead.example/")).toBe(true);
+    expect(isTargetNavigationError("page.goto: net::ERR_CONNECTION_TIMED_OUT at https://dead.example/")).toBe(true);
+  });
+
+  test("wall-clock playwright timeouts are not target navigation errors", () => {
+    expect(isTargetNavigationError("page.goto: Timeout 8000ms exceeded.")).toBe(false);
+  });
+
+  test("timed_out strings do not trip the wall-clock timeout matcher", () => {
+    // The 504 classifier keys on /timeout/i — ERR_TIMED_OUT must NOT
+    // match it, or the 422 classification would never be reached.
+    expect(/timeout/i.test("net::ERR_TIMED_OUT")).toBe(false);
+    expect(/timeout/i.test("net::ERR_CONNECTION_TIMED_OUT")).toBe(false);
+  });
+});

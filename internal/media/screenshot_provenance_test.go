@@ -8,6 +8,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -160,4 +161,39 @@ func startMediaTestValkey(t *testing.T) valkeycompat.Cmdable {
 	t.Cleanup(func() { client.Close() })
 
 	return valkeycompat.NewAdapter(client)
+}
+
+func TestScreenshotTimeoutClampedToServiceCeiling(t *testing.T) {
+	t.Parallel()
+
+	// timeout_ms is caller-controlled through media.capture_screenshot —
+	// unclamped, the client deadline (timeout + headroom) parks a
+	// goroutine for the caller's choice of forever. The clamp mirrors
+	// MAX_TIMEOUT_MS in services/render.
+	var gotBody []byte
+
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotBody, _ = io.ReadAll(r.Body)
+
+		w.WriteHeader(http.StatusUnprocessableEntity) // fail fast — we only care about the request shape
+	}))
+	t.Cleanup(upstream.Close)
+
+	svc := &Service{settings: fakeSettings{"media.screenshot.service_url": upstream.URL}}
+
+	_, _ = svc.CaptureScreenshot(context.Background(), ScreenshotCaptureRequest{
+		URL:       "https://example.com/",
+		TimeoutMs: 999_999_999,
+	})
+
+	var reqBody struct {
+		TimeoutMs int `json:"timeout_ms"`
+	}
+	if err := json.Unmarshal(gotBody, &reqBody); err != nil {
+		t.Fatalf("request body unparseable: %v", err)
+	}
+
+	if reqBody.TimeoutMs != screenshotMaxTimeoutMs {
+		t.Fatalf("timeout not clamped to the service ceiling: %d", reqBody.TimeoutMs)
+	}
 }

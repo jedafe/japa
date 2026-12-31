@@ -5415,7 +5415,7 @@ func (a *agentReleaseAdapter) ListEntries(ctx context.Context, f ai.RoadmapEntry
 // attribution mirror-type conversion plus the zero-option GetMediaURL form.
 type agentMediaAdapter struct{ svc *media.Service }
 
-func (a *agentMediaAdapter) StoreFromURLWithAttribution(ctx context.Context, uploaderID pgtype.UUID, sourceURL, filename string, attribution *ai.MediaAttributionInput) (pgtype.UUID, error) {
+func (a *agentMediaAdapter) StoreFromURLWithAttribution(ctx context.Context, uploaderID pgtype.UUID, sourceURL, filename string, attribution *ai.MediaAttributionInput) (pgtype.UUID, bool, error) {
 	var attr *media.MediaAttribution
 	if attribution != nil {
 		attr = &media.MediaAttribution{
@@ -5432,12 +5432,12 @@ func (a *agentMediaAdapter) StoreFromURLWithAttribution(ctx context.Context, upl
 	// owner picks the URL), so the admin-configured member-upload policy
 	// binds — media.allowed_video_types and content.allowed_upload_types
 	// (§103 ingestion MIME policy).
-	id, err := a.svc.StoreFromURLWithAttribution(ctx, uploaderID, sourceURL, filename, attr, media.IngestionMember)
+	id, scanEnqueued, err := a.svc.StoreFromURLWithAttribution(ctx, uploaderID, sourceURL, filename, attr, media.IngestionMember)
 	if errors.Is(err, media.ErrIngestTypeRestricted) {
-		return pgtype.UUID{}, ai.ErrIngestTypeRestricted
+		return pgtype.UUID{}, false, ai.ErrIngestTypeRestricted
 	}
 
-	return id, err
+	return id, scanEnqueued, err
 }
 
 func (a *agentMediaAdapter) GetMedia(ctx context.Context, mediaID pgtype.UUID) (gen.Medium, error) {
@@ -5487,8 +5487,8 @@ func (a *agentMediaAdapter) GetMediaServeURL(m *gen.Medium) string {
 // tools distinguish unavailable/walled/invalid-target outcomes for honest
 // caller guidance. IngestionMember binds: the key owner picks the capture
 // target exactly as they pick ingest URLs.
-func (a *agentMediaAdapter) CaptureAndStoreScreenshot(ctx context.Context, uploaderID pgtype.UUID, req ai.MediaScreenshotInput) (pgtype.UUID, *ai.MediaScreenshotResult, error) {
-	mediaID, capture, err := a.svc.CaptureAndStoreScreenshot(ctx, uploaderID, media.ScreenshotCaptureRequest{
+func (a *agentMediaAdapter) CaptureAndStoreScreenshot(ctx context.Context, uploaderID pgtype.UUID, req ai.MediaScreenshotInput) (pgtype.UUID, *ai.MediaScreenshotResult, bool, error) {
+	mediaID, capture, scanEnqueued, err := a.svc.CaptureAndStoreScreenshot(ctx, uploaderID, media.ScreenshotCaptureRequest{
 		URL:            req.URL,
 		WaitSelector:   req.WaitSelector,
 		TimeoutMs:      req.TimeoutMs,
@@ -5500,18 +5500,18 @@ func (a *agentMediaAdapter) CaptureAndStoreScreenshot(ctx context.Context, uploa
 	if err != nil {
 		switch {
 		case errors.Is(err, media.ErrScreenshotUnavailable):
-			return pgtype.UUID{}, nil, ai.ErrScreenshotCaptureUnavailable
+			return pgtype.UUID{}, nil, false, ai.ErrScreenshotCaptureUnavailable
 		case errors.Is(err, media.ErrScreenshotTargetUnreachable):
-			return pgtype.UUID{}, nil, fmt.Errorf("%w: %s", ai.ErrScreenshotTargetUnreachable, err.Error())
+			return pgtype.UUID{}, nil, false, fmt.Errorf("%w: %s", ai.ErrScreenshotTargetUnreachable, err.Error())
 		case errors.Is(err, media.ErrScreenshotWalled):
-			return pgtype.UUID{}, nil, ai.ErrScreenshotTargetWalled
+			return pgtype.UUID{}, nil, false, ai.ErrScreenshotTargetWalled
 		case errors.Is(err, media.ErrScreenshotTargetInvalid):
-			return pgtype.UUID{}, nil, fmt.Errorf("%w: %s", ai.ErrScreenshotTargetInvalid, err.Error())
+			return pgtype.UUID{}, nil, false, fmt.Errorf("%w: %s", ai.ErrScreenshotTargetInvalid, err.Error())
 		case errors.Is(err, media.ErrIngestTypeRestricted):
-			return pgtype.UUID{}, nil, ai.ErrIngestTypeRestricted
+			return pgtype.UUID{}, nil, false, ai.ErrIngestTypeRestricted
 		}
 
-		return pgtype.UUID{}, nil, err
+		return pgtype.UUID{}, nil, false, err
 	}
 
 	return mediaID, &ai.MediaScreenshotResult{
@@ -5519,18 +5519,21 @@ func (a *agentMediaAdapter) CaptureAndStoreScreenshot(ctx context.Context, uploa
 		Height:     capture.Height,
 		FinalURL:   capture.FinalURL,
 		CapturedAt: capture.CapturedAt.UTC().Format("2006-01-02T15:04:05Z"),
-	}, nil
+	}, scanEnqueued, nil
 }
 
 // StoreFromBytes ingests caller-supplied bytes under the member policy —
 // the terminal-lane byte path (spec 2026-12-31 §10).
-func (a *agentMediaAdapter) StoreFromBytes(ctx context.Context, uploaderID pgtype.UUID, data []byte, filename string, attribution *ai.MediaAttributionInput) (pgtype.UUID, error) {
-	id, err := a.svc.StoreFromBytes(ctx, uploaderID, data, filename, mediaAttributionFromInput(attribution), media.IngestionMember)
+func (a *agentMediaAdapter) StoreFromBytes(ctx context.Context, uploaderID pgtype.UUID, data []byte, filename string, attribution *ai.MediaAttributionInput) (pgtype.UUID, bool, error) {
+	// The scan-state variant — plain StoreFromBytes discards the enqueue
+	// outcome internally, and scan_enqueued in the tool response must be
+	// fact (spec §10), not boilerplate.
+	id, scanEnqueued, err := a.svc.StoreFromBytesWithProvenance(ctx, uploaderID, data, filename, mediaAttributionFromInput(attribution), media.IngestionMember, nil)
 	if errors.Is(err, media.ErrIngestTypeRestricted) {
-		return pgtype.UUID{}, ai.ErrIngestTypeRestricted
+		return pgtype.UUID{}, false, ai.ErrIngestTypeRestricted
 	}
 
-	return id, err
+	return id, scanEnqueued, err
 }
 
 // MaxUploadBytes delegates the effective upload cap — the byte-ingestion
@@ -5541,13 +5544,13 @@ func (a *agentMediaAdapter) MaxUploadBytes(ctx context.Context) int64 {
 
 // StoreFromBytesWithProvenance is the generation path — provenance lands
 // at insert so the media row carries its generation metadata from birth.
-func (a *agentMediaAdapter) StoreFromBytesWithProvenance(ctx context.Context, uploaderID pgtype.UUID, data []byte, filename string, attribution *ai.MediaAttributionInput, provenance json.RawMessage) (pgtype.UUID, error) {
-	id, err := a.svc.StoreFromBytesWithProvenance(ctx, uploaderID, data, filename, mediaAttributionFromInput(attribution), media.IngestionMember, provenance)
+func (a *agentMediaAdapter) StoreFromBytesWithProvenance(ctx context.Context, uploaderID pgtype.UUID, data []byte, filename string, attribution *ai.MediaAttributionInput, provenance json.RawMessage) (pgtype.UUID, bool, error) {
+	id, scanEnqueued, err := a.svc.StoreFromBytesWithProvenance(ctx, uploaderID, data, filename, mediaAttributionFromInput(attribution), media.IngestionMember, provenance)
 	if errors.Is(err, media.ErrIngestTypeRestricted) {
-		return pgtype.UUID{}, ai.ErrIngestTypeRestricted
+		return pgtype.UUID{}, false, ai.ErrIngestTypeRestricted
 	}
 
-	return id, err
+	return id, scanEnqueued, err
 }
 
 // mediaAttributionFromInput converts the ai mirror attribution type.

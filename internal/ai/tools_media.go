@@ -118,7 +118,7 @@ func MediaIngestURLHandler(deps *ToolDeps) ToolHandler {
 			}
 		}
 
-		mediaID, err := deps.Media.StoreFromURLWithAttribution(ctx, userID, a.URL, filename, attribution)
+		mediaID, scanEnqueued, err := deps.Media.StoreFromURLWithAttribution(ctx, userID, a.URL, filename, attribution)
 		if err != nil {
 			if errors.Is(err, ErrIngestTypeRestricted) {
 				return errorToolResult("media_type_restricted", "the platform's media upload policy does not allow this asset type (video types are limited and admins may restrict formats) — choose a different asset; retrying this URL never helps"), nil
@@ -139,8 +139,11 @@ func MediaIngestURLHandler(deps *ToolDeps) ToolHandler {
 		}
 
 		out := map[string]any{
-			"media_id":      uuidString(mediaID),
-			"scan_enqueued": true,
+			imgToolKeyMediaID: uuidString(mediaID),
+			// Reportage, not boilerplate (spec 2026-12-31 §10): true only
+			// when the scan task was accepted; false means the nightly
+			// sweep is the asset's coverage.
+			imgToolKeyScanEnqueued: scanEnqueued,
 		}
 
 		if m, err := deps.Media.GetMediaWriter(ctx, mediaID); err == nil {

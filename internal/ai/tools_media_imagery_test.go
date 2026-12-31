@@ -616,3 +616,73 @@ func TestScreenshotCaptureErrorResultTaxonomy(t *testing.T) {
 		}
 	}
 }
+
+func TestMediaIngestBytesReportsScanStateHonestly(t *testing.T) {
+	t.Parallel()
+
+	// scan_enqueued is reportage (spec §10): when the scan pipeline did
+	// not accept the task, the response says false — never boilerplate.
+	deps, svc := imageryTestDeps()
+	svc.scanEnqueued = false
+	svc.scanStateSet = true
+
+	handler := MediaIngestBytesHandler(deps)
+
+	payload := map[string]any{
+		"data_base64": "iVBORw0KGgo=",
+		"filename":    "capture.png",
+	}
+	raw, _ := json.Marshal(payload)
+
+	res, err := handler(context.Background(), json.RawMessage(raw), userUUID())
+	if err != nil {
+		t.Fatalf("handler error: %v", err)
+	}
+
+	if res.Status == ToolCallStatusError {
+		t.Fatalf("unexpected error: %v", res)
+	}
+
+	var out map[string]any
+	if err := json.Unmarshal([]byte(res.Content), &out); err != nil {
+		t.Fatalf("unparseable response: %v", err)
+	}
+
+	if out["scan_enqueued"] != false {
+		t.Fatalf("scan_enqueued must report the real outcome: %v", out["scan_enqueued"])
+	}
+}
+
+func TestMediaCaptureScreenshotRejectsDegenerateTimeout(t *testing.T) {
+	t.Parallel()
+
+	// Sub-minimum budgets are input errors at the tool boundary (spec
+	// §5.1) — the render service cannot fit a navigation plus one
+	// rasterization under ~2s, so the failure must surface here, not
+	// after a doomed round trip.
+	deps, svc := imageryTestDeps()
+	handler := MediaCaptureScreenshotHandler(deps)
+
+	raw, _ := json.Marshal(mediaCaptureScreenshotArgs{
+		URL:       "https://example.com/page",
+		AltText:   "Portal screenshot",
+		TimeoutMs: 1500,
+	})
+
+	res, err := handler(context.Background(), json.RawMessage(raw), userUUID())
+	if err != nil {
+		t.Fatalf("handler error: %v", err)
+	}
+
+	if res.Status != ToolCallStatusError {
+		t.Fatalf("degenerate budget must be an input error, got: %v", res.Content)
+	}
+
+	if !strings.Contains(res.Content, "timeout_ms below 2000") {
+		t.Fatalf("expected the budget-floor validation message, got: %v", res.Content)
+	}
+
+	if svc.capturedURL != "" {
+		t.Fatal("degenerate budget must never reach the capture adapter")
+	}
+}

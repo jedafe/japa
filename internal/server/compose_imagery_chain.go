@@ -221,7 +221,7 @@ func (p *composeScreenshotImageProvider) ComposeImages(ctx context.Context, req 
 			continue
 		}
 
-		mediaID, capture, err := p.media.CaptureAndStoreScreenshot(ctx, p.uploaderID, media.ScreenshotCaptureRequest{
+		mediaID, capture, _, err := p.media.CaptureAndStoreScreenshot(ctx, p.uploaderID, media.ScreenshotCaptureRequest{
 			URL: pageURL,
 		}, media.IngestionSystem)
 		if err != nil {
@@ -374,7 +374,7 @@ func (p *composeGeneratedImageProvider) ingestGeneratedImages(ctx context.Contex
 	for _, generated := range result.Images {
 		provenance := generatedImageProvenance(result, subject, composeGeneratedImageSize, composeGeneratedImageQuality)
 
-		mediaID, err := p.media.StoreFromBytesWithProvenance(ctx, p.uploaderID, generated.PNGBytes, "ai-illustration.png", nil, media.IngestionSystem, provenance)
+		mediaID, _, err := p.media.StoreFromBytesWithProvenance(ctx, p.uploaderID, generated.PNGBytes, "ai-illustration.png", nil, media.IngestionSystem, provenance)
 		if err != nil {
 			slog.Warn("composer imagery: generated image ingestion failed", "error", err)
 			continue

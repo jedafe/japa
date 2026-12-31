@@ -55,14 +55,15 @@ var ErrScreenshotTargetInvalid = errors.New("screenshot target invalid")
 // Response payload keys — hoisted because the multi-image response shapes
 // and provenance records repeat them.
 const (
-	imgToolKeyMediaID   = "media_id"
-	imgToolKeyProvider  = "provider"
-	imgToolKeyModel     = "model"
-	imgToolKeyPrompt    = "prompt"
-	imgToolKeyCount     = "count"
-	imgToolKeyMedia     = "media"
-	imgToolKeyMIMEType  = "mime_type"
-	imgToolKeyFileBytes = "file_size_bytes"
+	imgToolKeyMediaID      = "media_id"
+	imgToolKeyScanEnqueued = "scan_enqueued"
+	imgToolKeyProvider     = "provider"
+	imgToolKeyModel        = "model"
+	imgToolKeyPrompt       = "prompt"
+	imgToolKeyCount        = "count"
+	imgToolKeyMedia        = "media"
+	imgToolKeyMIMEType     = "mime_type"
+	imgToolKeyFileBytes    = "file_size_bytes"
 )
 
 // ---------------------------------------------------------------------------
@@ -77,6 +78,7 @@ type mediaCaptureScreenshotArgs struct {
 	ViewportWidth  int     `json:"viewport_width,omitempty"`
 	ViewportHeight int     `json:"viewport_height,omitempty"`
 	WaitSelector   string  `json:"wait_selector,omitempty"`
+	TimeoutMs      int     `json:"timeout_ms,omitempty"`
 	Format         string  `json:"format,omitempty"`
 }
 
@@ -102,6 +104,31 @@ func screenshotCaptureErrorResult(err error) *ToolResult {
 	return errorToolResultWriteFree("screenshot_capture_failed", err.Error())
 }
 
+// validateCaptureScreenshotArgs runs the input gates for capture: the URL
+// and alt-text requirements plus the budget floor — sub-minimum budgets are
+// rejected at the boundary (spec §5.1) because a navigation plus one
+// rasterization cannot fit under ~2s, so the render service would fail the
+// capture before it starts. The honest input error belongs here, not after
+// a doomed round trip.
+func validateCaptureScreenshotArgs(a *mediaCaptureScreenshotArgs) *ToolResult {
+	if strings.TrimSpace(a.URL) == "" {
+		return errorToolResultWriteFree("invalid_arguments", "url is required")
+	}
+
+	// Alt text is a required input (spec §10) — accessibility is not
+	// optional, and a capture the caller cannot describe should not
+	// enter the library.
+	if strings.TrimSpace(a.AltText) == "" {
+		return errorToolResultWriteFree("invalid_arguments", "alt_text is required — describe what the capture shows")
+	}
+
+	if a.TimeoutMs != 0 && a.TimeoutMs < 2000 {
+		return errorToolResultWriteFree("invalid_arguments", "timeout_ms below 2000 cannot cover a navigation plus rasterization — raise the budget or omit it for the default")
+	}
+
+	return nil
+}
+
 // MediaCaptureScreenshotHandler implements media.capture_screenshot —
 // capture a real page through the render service and ingest the capture as
 // caller-owned media with screenshot provenance.
@@ -116,20 +143,14 @@ func MediaCaptureScreenshotHandler(deps *ToolDeps) ToolHandler {
 			return errorToolResultWriteFree("invalid_arguments", fmt.Sprintf("invalid arguments: %v", err)), nil
 		}
 
-		if strings.TrimSpace(a.URL) == "" {
-			return errorToolResultWriteFree("invalid_arguments", "url is required"), nil
+		if validationErr := validateCaptureScreenshotArgs(&a); validationErr != nil {
+			return validationErr, nil
 		}
 
-		// Alt text is a required input (spec §10) — accessibility is not
-		// optional, and a capture the caller cannot describe should not
-		// enter the library.
-		if strings.TrimSpace(a.AltText) == "" {
-			return errorToolResultWriteFree("invalid_arguments", "alt_text is required — describe what the capture shows"), nil
-		}
-
-		mediaID, capture, err := deps.Media.CaptureAndStoreScreenshot(ctx, userID, MediaScreenshotInput{
+		mediaID, capture, scanEnqueued, err := deps.Media.CaptureAndStoreScreenshot(ctx, userID, MediaScreenshotInput{
 			URL:            a.URL,
 			WaitSelector:   a.WaitSelector,
+			TimeoutMs:      a.TimeoutMs,
 			ViewportWidth:  a.ViewportWidth,
 			ViewportHeight: a.ViewportHeight,
 			FullPage:       a.FullPage,
@@ -140,8 +161,8 @@ func MediaCaptureScreenshotHandler(deps *ToolDeps) ToolHandler {
 		}
 
 		out := map[string]any{
-			imgToolKeyMediaID: uuidString(mediaID),
-			"scan_enqueued":   true,
+			imgToolKeyMediaID:      uuidString(mediaID),
+			imgToolKeyScanEnqueued: scanEnqueued,
 		}
 
 		if capture != nil {
@@ -296,9 +317,10 @@ func validateGenerateImageArgs(ctx context.Context, args json.RawMessage, deps *
 
 // generatedImageEntry is one ingested generation result.
 type generatedImageEntry struct {
-	mediaID pgtype.UUID
-	width   int
-	height  int
+	mediaID      pgtype.UUID
+	width        int
+	height       int
+	scanEnqueued bool
 }
 
 // ingestGeneratedImages stores every generated image with its generation
@@ -326,7 +348,7 @@ func ingestGeneratedImages(ctx context.Context, deps *ToolDeps, userID pgtype.UU
 
 		filename := fmt.Sprintf("generated-%d.png", i+1)
 
-		mediaID, err := deps.Media.StoreFromBytesWithProvenance(ctx, userID, img.PNGBytes, filename, nil, provRaw)
+		mediaID, scanEnqueued, err := deps.Media.StoreFromBytesWithProvenance(ctx, userID, img.PNGBytes, filename, nil, provRaw)
 		if err != nil {
 			code := "ingest_failed"
 			msg := err.Error()
@@ -345,7 +367,7 @@ func ingestGeneratedImages(ctx context.Context, deps *ToolDeps, userID pgtype.UU
 			return nil, ingestionFailureResult(code, msg, entries)
 		}
 
-		entries = append(entries, generatedImageEntry{mediaID: mediaID, width: img.Width, height: img.Height})
+		entries = append(entries, generatedImageEntry{mediaID: mediaID, width: img.Width, height: img.Height, scanEnqueued: scanEnqueued})
 	}
 
 	return entries, nil
@@ -404,10 +426,11 @@ func buildGenerationResponse(ctx context.Context, deps *ToolDeps, userID pgtype.
 	images := make([]map[string]any, 0, len(entries))
 	for _, entry := range entries {
 		item := map[string]any{
-			imgToolKeyMediaID: uuidString(entry.mediaID),
-			"width":           entry.width,
-			"height":          entry.height,
-			"cost_usd":        costUSD / float64(len(entries)),
+			imgToolKeyMediaID:      uuidString(entry.mediaID),
+			"width":                entry.width,
+			"height":               entry.height,
+			"cost_usd":             costUSD / float64(len(entries)),
+			imgToolKeyScanEnqueued: entry.scanEnqueued,
 		}
 
 		if m, err := deps.Media.GetMediaWriter(ctx, entry.mediaID); err == nil {
@@ -514,7 +537,7 @@ func MediaIngestBytesHandler(deps *ToolDeps) ToolHandler {
 			return fail, nil
 		}
 
-		mediaID, err := deps.Media.StoreFromBytes(ctx, userID, data, strings.TrimSpace(a.Filename), nil)
+		mediaID, scanEnqueued, err := deps.Media.StoreFromBytes(ctx, userID, data, strings.TrimSpace(a.Filename), nil)
 		if err != nil {
 			// Single-mutation tool — failure means the insert never
 			// committed, so the key releases for a corrected retry.
@@ -526,8 +549,8 @@ func MediaIngestBytesHandler(deps *ToolDeps) ToolHandler {
 		}
 
 		out := map[string]any{
-			imgToolKeyMediaID: uuidString(mediaID),
-			"scan_enqueued":   true,
+			imgToolKeyMediaID:      uuidString(mediaID),
+			imgToolKeyScanEnqueued: scanEnqueued,
 		}
 
 		metadataWarning := ""

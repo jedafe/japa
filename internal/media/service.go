@@ -953,14 +953,18 @@ func (s *Service) DirectUpload(ctx context.Context, uploaderID pgtype.UUID, file
 // tasks, IngestionMember for user-directed ingestion (agent media.ingest_url)
 // where the admin-configured member-upload restrictions additionally bind.
 func (s *Service) StoreFromBytes(ctx context.Context, uploaderID pgtype.UUID, data []byte, filename string, attribution *MediaAttribution, policy IngestionPolicy) (pgtype.UUID, error) {
-	return s.storeFromBytesProvenance(ctx, uploaderID, data, filename, attribution, policy, nil)
+	id, _, err := s.storeFromBytesProvenance(ctx, uploaderID, data, filename, attribution, policy, nil)
+	return id, err
 }
 
 // StoreFromBytesWithProvenance is StoreFromBytes plus machine provenance
 // for non-stock imagery (spec 2026-12-31-content-imagery §4): screenshot
 // and generated assets carry their capture/generation metadata in the
 // media.provenance jsonb. Nil provenance writes the empty bag default.
-func (s *Service) StoreFromBytesWithProvenance(ctx context.Context, uploaderID pgtype.UUID, data []byte, filename string, attribution *MediaAttribution, policy IngestionPolicy, provenance json.RawMessage) (pgtype.UUID, error) {
+// StoreFromBytesWithProvenance additionally returns whether the virus-scan
+// task was accepted — ingestion responses report scan_enqueued as fact,
+// not boilerplate (spec 2026-12-31-content-imagery §10).
+func (s *Service) StoreFromBytesWithProvenance(ctx context.Context, uploaderID pgtype.UUID, data []byte, filename string, attribution *MediaAttribution, policy IngestionPolicy, provenance json.RawMessage) (pgtype.UUID, bool, error) {
 	return s.storeFromBytesProvenance(ctx, uploaderID, data, filename, attribution, policy, provenance)
 }
 
@@ -1004,10 +1008,10 @@ func (s *Service) prepareIngestedBytes(ctx context.Context, data []byte, filenam
 	return data, mimeType, nil
 }
 
-func (s *Service) storeFromBytesProvenance(ctx context.Context, uploaderID pgtype.UUID, data []byte, filename string, attribution *MediaAttribution, policy IngestionPolicy, provenance json.RawMessage) (pgtype.UUID, error) {
+func (s *Service) storeFromBytesProvenance(ctx context.Context, uploaderID pgtype.UUID, data []byte, filename string, attribution *MediaAttribution, policy IngestionPolicy, provenance json.RawMessage) (pgtype.UUID, bool, error) {
 	data, mimeType, err := s.prepareIngestedBytes(ctx, data, filename, policy)
 	if err != nil {
-		return pgtype.UUID{}, err
+		return pgtype.UUID{}, false, err
 	}
 
 	// Generate unique storage path.
@@ -1044,7 +1048,7 @@ func (s *Service) storeFromBytesProvenance(ctx context.Context, uploaderID pgtyp
 
 	if !stored {
 		if err := storeLocalMediaFile(bucket, storagePath, data); err != nil {
-			return pgtype.UUID{}, fmt.Errorf("storing to local fallback: %w", err)
+			return pgtype.UUID{}, false, fmt.Errorf("storing to local fallback: %w", err)
 		}
 	}
 
@@ -1072,20 +1076,20 @@ func (s *Service) storeFromBytesProvenance(ctx context.Context, uploaderID pgtyp
 
 	m, err := s.store.InsertMedia(ctx, params)
 	if err != nil {
-		return pgtype.UUID{}, fmt.Errorf("inserting media record: %w", err)
+		return pgtype.UUID{}, false, fmt.Errorf("inserting media record: %w", err)
 	}
 
 	if err := s.store.ConfirmMedia(ctx, m.ID); err != nil {
-		return pgtype.UUID{}, fmt.Errorf("confirming media: %w", err)
+		return pgtype.UUID{}, false, fmt.Errorf("confirming media: %w", err)
 	}
 
 	// Enqueue a virus scan — the same content:scan_media task user uploads
 	// get via enqueueMediaTasks. Confirmation is not deferred on it: the
 	// scan runs post-confirmation exactly like user uploads, and can still
 	// quarantine the row (QuarantineMediaByID has no confirmed filter).
-	s.enqueueScanTask(m.ID)
-
-	return m.ID, nil
+	// Acceptance is part of the ingestion result: scan_enqueued in tool
+	// responses is fact, not boilerplate.
+	return m.ID, s.enqueueScanTask(m.ID), nil
 }
 
 // StoreFromURL downloads content from a remote URL, sniffs the MIME type
@@ -1095,7 +1099,8 @@ func (s *Service) storeFromBytesProvenance(ctx context.Context, uploaderID pgtyp
 //
 // The uploaderID is the system/admin user ID to attribute the media to.
 func (s *Service) StoreFromURL(ctx context.Context, uploaderID pgtype.UUID, sourceURL, filename string) (pgtype.UUID, error) {
-	return s.StoreFromURLWithAttribution(ctx, uploaderID, sourceURL, filename, nil, IngestionSystem)
+	id, _, err := s.StoreFromURLWithAttribution(ctx, uploaderID, sourceURL, filename, nil, IngestionSystem)
+	return id, err
 }
 
 // StoreFromURLWithAttribution is StoreFromURL with optional source
@@ -1106,7 +1111,7 @@ func (s *Service) StoreFromURL(ctx context.Context, uploaderID pgtype.UUID, sour
 // fetch; trusted system tasks pass IngestionSystem.
 // Ref: japaconnect-engineering/sections/103-ai-agent-executor.md (Media
 // Library Agent Tools).
-func (s *Service) StoreFromURLWithAttribution(ctx context.Context, uploaderID pgtype.UUID, sourceURL, filename string, attribution *MediaAttribution, policy IngestionPolicy) (pgtype.UUID, error) {
+func (s *Service) StoreFromURLWithAttribution(ctx context.Context, uploaderID pgtype.UUID, sourceURL, filename string, attribution *MediaAttribution, policy IngestionPolicy) (pgtype.UUID, bool, error) {
 	// SSRF guard — same rules as ProxyRemote: http(s) only, no userinfo,
 	// and every dial validates resolved IPs as public. Ingestion callers
 	// pass URLs from external metadata (Wikidata, stock APIs), so a
@@ -1116,12 +1121,12 @@ func (s *Service) StoreFromURLWithAttribution(ctx context.Context, uploaderID pg
 	u, err := url.Parse(sourceURL)
 	if err != nil || u == nil || u.Host == "" || u.User != nil ||
 		(u.Scheme != "https" && u.Scheme != "http") {
-		return pgtype.UUID{}, errors.New("invalid source url")
+		return pgtype.UUID{}, false, errors.New("invalid source url")
 	}
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, sourceURL, nil)
 	if err != nil {
-		return pgtype.UUID{}, fmt.Errorf("creating download request: %w", err)
+		return pgtype.UUID{}, false, fmt.Errorf("creating download request: %w", err)
 	}
 
 	req.Header.Set("User-Agent", "JapaConnect/1.0 (university:fetch_logo)")
@@ -1132,25 +1137,25 @@ func (s *Service) StoreFromURLWithAttribution(ctx context.Context, uploaderID pg
 
 	resp, err := client.Do(req)
 	if err != nil {
-		return pgtype.UUID{}, fmt.Errorf("downloading media from %s: %w", sourceURL, err)
+		return pgtype.UUID{}, false, fmt.Errorf("downloading media from %s: %w", sourceURL, err)
 	}
 
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
-		return pgtype.UUID{}, fmt.Errorf("download returned %d for %s", resp.StatusCode, sourceURL)
+		return pgtype.UUID{}, false, fmt.Errorf("download returned %d for %s", resp.StatusCode, sourceURL)
 	}
 
 	body, err := readLimited(resp.Body, MaxFileSizeBytes)
 	if err != nil {
-		return pgtype.UUID{}, fmt.Errorf("reading body from %s: %w", sourceURL, err)
+		return pgtype.UUID{}, false, fmt.Errorf("reading body from %s: %w", sourceURL, err)
 	}
 
 	if len(body) == 0 {
-		return pgtype.UUID{}, fmt.Errorf("body is empty from %s", sourceURL)
+		return pgtype.UUID{}, false, fmt.Errorf("body is empty from %s", sourceURL)
 	}
 
-	return s.StoreFromBytes(ctx, uploaderID, body, filename, attribution, policy)
+	return s.StoreFromBytesWithProvenance(ctx, uploaderID, body, filename, attribution, policy, nil)
 }
 
 // DetectStorageMIME determines the content type of raw bytes by content
