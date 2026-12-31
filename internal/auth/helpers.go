@@ -1,12 +1,12 @@
 package auth
 
 import (
-	"github.com/jedafe/japa/internal/cookies"
 	"context"
 	"net/http"
 	"strings"
 	"time"
 
+	"github.com/jedafe/japa/internal/cookies"
 	"github.com/jedafe/japa/internal/csrf"
 	errpkg "github.com/jedafe/japa/internal/errors"
 )

@@ -39,10 +39,10 @@ func TestCanViewJCEComparison_MembersAudience(t *testing.T) {
 	viewer := uuidFromGoogle(uuid.New())
 
 	cases := []struct {
-		name                       string
-		status, visibility, depth  string
-		viewer                     pgtype.UUID
-		want                       bool
+		name                      string
+		status, visibility, depth string
+		viewer                    pgtype.UUID
+		want                      bool
 	}{
 		{"members detailed non-owner member", "published", "members", "detailed", viewer, true},
 		{"members detailed owner", "published", "members", "detailed", owner, true},

@@ -202,7 +202,7 @@ func TestParsePageParams(t *testing.T) {
 	t.Parallel()
 
 	tests := []struct {
-		name      string
+		name       string
 		query      string
 		wantPage   int32
 		wantLimit  int32

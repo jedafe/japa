@@ -9,7 +9,6 @@
 package csrf
 
 import (
-	"github.com/jedafe/japa/internal/cookies"
 	"crypto/rand"
 	"crypto/subtle"
 	"encoding/hex"
@@ -17,6 +16,7 @@ import (
 	"net/http"
 	"strings"
 
+	"github.com/jedafe/japa/internal/cookies"
 	errpkg "github.com/jedafe/japa/internal/errors"
 )
 
@@ -99,7 +99,7 @@ type OriginAllowFunc func(origin string) bool
 // middlewareConfig holds optional CSRF middleware behaviour configured via
 // functional options.
 type middlewareConfig struct {
-	cookiePrefix string
+	cookiePrefix  string
 	originAllowed OriginAllowFunc
 }
 

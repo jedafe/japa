@@ -230,7 +230,7 @@ func TestIntegrationReindexSkipsAndSweeps(t *testing.T) {
 
 	root := writeIntegrationCorpus(t, map[string]string{
 		integrationAlphaFile: "# Alpha\n\nfirst alpha section.\n\n## Details\n\nalpha detail body.",
-		"beta.md":  "# Beta\n\nbeta body without subsections.",
+		"beta.md":            "# Beta\n\nbeta body without subsections.",
 	})
 
 	stats := reindexOrFail(ctx, t, svc, root)

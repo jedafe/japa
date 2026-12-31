@@ -208,7 +208,6 @@ func (s *Store) ListAchievements(ctx context.Context, f ListAchievementsFilter) 
 	return out, total, nil
 }
 
-
 func strPtr(v string) *string {
 	return &v
 }
@@ -288,7 +287,6 @@ func adminAchievementRowFromGen(row gen.AdminListAchievementsRow) AchievementRow
 		row.DestSpaceCode, row.IsAnonymous, row.AuthorName, row.AuthorAvatar, row.AuthorVerified,
 		row.AuthorVerificationType, row.SeoIndexable)
 }
-
 
 // GetBySlug returns a single achievement by its slug. Only published
 // achievements are visible to the public; an unpublished (e.g. admin-

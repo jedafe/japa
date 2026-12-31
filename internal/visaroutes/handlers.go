@@ -34,8 +34,8 @@ import (
 	"github.com/jedafe/japa/internal/auth"
 	"github.com/jedafe/japa/internal/config"
 	errpkg "github.com/jedafe/japa/internal/errors"
-	"github.com/jedafe/japa/internal/pagination"
 	"github.com/jedafe/japa/internal/literals"
+	"github.com/jedafe/japa/internal/pagination"
 )
 
 // maxCompareIDs is the maximum number of routes the compare endpoint

@@ -163,9 +163,9 @@ func TestComparisonJSONLDCellValueFallbacks(t *testing.T) {
 	floatPtr := func(v float64) *float64 { return &v }
 
 	cases := []struct {
-		name  string
-		dim   ComparisonMatrixDimension
-		want  any
+		name   string
+		dim    ComparisonMatrixDimension
+		want   any
 		wantOK bool
 	}{
 		{

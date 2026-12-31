@@ -5413,6 +5413,17 @@ func (a *agentReleaseAdapter) ListEntries(ctx context.Context, f ai.RoadmapEntry
 
 // agentMediaAdapter adapts media.Service to the ai.MediaService interface:
 // attribution mirror-type conversion plus the zero-option GetMediaURL form.
+// resurfaceScreenshotSentinel translates a media-layer sentinel error to
+// its ai-layer counterpart without duplicating the sentinel text: the
+// media error's message already begins with the same words, so a naive
+// %w: %s wrap reads "screenshot ingestion failed: screenshot ingestion
+// failed: …". The detail survives intact and errors.Is still resolves
+// the ai sentinel.
+func resurfaceScreenshotSentinel(err, mediaSentinel, aiSentinel error) error {
+	detail := strings.TrimPrefix(err.Error(), mediaSentinel.Error()+": ")
+	return fmt.Errorf("%w: %s", aiSentinel, detail)
+}
+
 type agentMediaAdapter struct{ svc *media.Service }
 
 func (a *agentMediaAdapter) StoreFromURLWithAttribution(ctx context.Context, uploaderID pgtype.UUID, sourceURL, filename string, attribution *ai.MediaAttributionInput) (pgtype.UUID, bool, error) {
@@ -5502,15 +5513,15 @@ func (a *agentMediaAdapter) CaptureAndStoreScreenshot(ctx context.Context, uploa
 		case errors.Is(err, media.ErrScreenshotUnavailable):
 			return pgtype.UUID{}, nil, false, ai.ErrScreenshotCaptureUnavailable
 		case errors.Is(err, media.ErrScreenshotTargetUnreachable):
-			return pgtype.UUID{}, nil, false, fmt.Errorf("%w: %s", ai.ErrScreenshotTargetUnreachable, err.Error())
+			return pgtype.UUID{}, nil, false, resurfaceScreenshotSentinel(err, media.ErrScreenshotTargetUnreachable, ai.ErrScreenshotTargetUnreachable)
 		case errors.Is(err, media.ErrScreenshotWalled):
 			return pgtype.UUID{}, nil, false, ai.ErrScreenshotTargetWalled
 		case errors.Is(err, media.ErrScreenshotTargetInvalid):
-			return pgtype.UUID{}, nil, false, fmt.Errorf("%w: %s", ai.ErrScreenshotTargetInvalid, err.Error())
+			return pgtype.UUID{}, nil, false, resurfaceScreenshotSentinel(err, media.ErrScreenshotTargetInvalid, ai.ErrScreenshotTargetInvalid)
 		case errors.Is(err, media.ErrIngestTypeRestricted):
 			return pgtype.UUID{}, nil, false, ai.ErrIngestTypeRestricted
 		case errors.Is(err, media.ErrScreenshotIngestion):
-			return pgtype.UUID{}, nil, false, fmt.Errorf("%w: %s", ai.ErrScreenshotIngestion, err.Error())
+			return pgtype.UUID{}, nil, false, resurfaceScreenshotSentinel(err, media.ErrScreenshotIngestion, ai.ErrScreenshotIngestion)
 		}
 
 		return pgtype.UUID{}, nil, false, err

@@ -248,8 +248,8 @@ type CreateCouponInput struct {
 	// ValidUntil is the legacy wire spelling kept for older admin/main clients;
 	// expires_at is canonical because it matches the coupons column and every
 	// public response payload.
-	ValidUntil    *pgtype.Timestamptz `json:"valid_until,omitempty"`
-	Details       json.RawMessage     `json:"details,omitempty"`
+	ValidUntil *pgtype.Timestamptz `json:"valid_until,omitempty"`
+	Details    json.RawMessage     `json:"details,omitempty"`
 }
 
 // normalizeCouponInput folds the legacy valid_until spelling into expires_at.

@@ -1,7 +1,6 @@
 package users
 
 import (
-	"github.com/jedafe/japa/internal/cookies"
 	"context"
 	"encoding/json"
 	"errors"
@@ -17,6 +16,7 @@ import (
 	"golang.org/x/crypto/bcrypt"
 
 	"github.com/jedafe/japa/internal/auth"
+	"github.com/jedafe/japa/internal/cookies"
 	"github.com/jedafe/japa/internal/db/gen"
 	errpkg "github.com/jedafe/japa/internal/errors"
 	"github.com/jedafe/japa/internal/valkey"

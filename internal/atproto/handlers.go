@@ -18,11 +18,11 @@ import (
 
 // Handlers holds dependencies for the atproto HTTP handlers.
 type Handlers struct {
-	service  *Service
-	kr       *auth.KeyRotation // A6-5 consent: member jc_token validation
-	vk       valkeycompat.Cmdable
-	siteURL  string
-	siteName string
+	service      *Service
+	kr           *auth.KeyRotation // A6-5 consent: member jc_token validation
+	vk           valkeycompat.Cmdable
+	siteURL      string
+	siteName     string
 	cookiePrefix string // §02 environment-scoped cookie names
 }
 

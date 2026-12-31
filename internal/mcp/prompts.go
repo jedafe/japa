@@ -25,7 +25,7 @@ type promptArgument struct {
 	// Default is server-side rendering input only — the MCP PromptArgument
 	// wire shape is exactly {name, description?, required?}, so this field
 	// must never serialize into prompts/list output.
-	Default     string `json:"-"`
+	Default string `json:"-"`
 }
 
 type promptDefinition struct {

@@ -4,7 +4,6 @@
 package mcp
 
 import (
-	"github.com/jedafe/japa/internal/cookies"
 	"context"
 	"crypto/hmac"
 	"crypto/sha256"
@@ -24,6 +23,7 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jedafe/japa/internal/auth"
 	"github.com/jedafe/japa/internal/clientip"
+	"github.com/jedafe/japa/internal/cookies"
 	errpkg "github.com/jedafe/japa/internal/errors"
 	"github.com/jedafe/japa/internal/oauthscopes"
 	"github.com/jedafe/japa/internal/publicapi"

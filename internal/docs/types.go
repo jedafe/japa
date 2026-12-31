@@ -7,11 +7,11 @@ import "encoding/json"
 
 // DocPage is the API response for a documentation page.
 type DocPage struct {
-	ID             string          `json:"id"`
-	Title          string          `json:"title"`
-	Slug           string          `json:"slug"`
-	Audience       string          `json:"audience"`
-	Content        json.RawMessage `json:"content"`
+	ID       string          `json:"id"`
+	Title    string          `json:"title"`
+	Slug     string          `json:"slug"`
+	Audience string          `json:"audience"`
+	Content  json.RawMessage `json:"content"`
 	// AI provenance (ADR-088) — admin-only; public endpoints strip these
 	// fields so generated-page metadata never leaks into the docs app.
 	AIGenerated   bool    `json:"ai_generated,omitempty"`
@@ -20,16 +20,16 @@ type DocPage struct {
 	// HitlReviewed* records the first human review of an AI-generated page.
 	HitlReviewedBy *string `json:"hitl_reviewed_by,omitempty"`
 	HitlReviewedAt *string `json:"hitl_reviewed_at,omitempty"`
-	ReviewStatus   string          `json:"review_status"`
-	LastReviewedBy *string         `json:"last_reviewed_by,omitempty"`
-	LastReviewedAt *string         `json:"last_reviewed_at,omitempty"`
-	ParentID       *string         `json:"parent_id,omitempty"`
-	Position       int32           `json:"position"`
-	Category       *string         `json:"category,omitempty"`
-	Subcategory    *string         `json:"subcategory,omitempty"`
-	HelpfulYes     int32           `json:"helpful_yes"`
-	HelpfulNo      int32           `json:"helpful_no"`
-	ContentLang    string          `json:"content_lang"`
+	ReviewStatus   string  `json:"review_status"`
+	LastReviewedBy *string `json:"last_reviewed_by,omitempty"`
+	LastReviewedAt *string `json:"last_reviewed_at,omitempty"`
+	ParentID       *string `json:"parent_id,omitempty"`
+	Position       int32   `json:"position"`
+	Category       *string `json:"category,omitempty"`
+	Subcategory    *string `json:"subcategory,omitempty"`
+	HelpfulYes     int32   `json:"helpful_yes"`
+	HelpfulNo      int32   `json:"helpful_no"`
+	ContentLang    string  `json:"content_lang"`
 	// §44 amendment 5: media-library feature image — FeatureImageURL is the
 	// computed served URL (imgproxy), "" when unset.
 	FeatureImageID  *string `json:"feature_image_id,omitempty"`
@@ -72,19 +72,19 @@ type DocPageSummary struct {
 
 // CreateDocPageRequest is the JSON body for POST /api/v1/admin/docs.
 type CreateDocPageRequest struct {
-	Title        string          `json:"title"`
-	Slug         string          `json:"slug"`
-	Audience     string          `json:"audience"`
-	Content      json.RawMessage `json:"content"`
-	AIGenerated  bool            `json:"ai_generated"`
+	Title       string          `json:"title"`
+	Slug        string          `json:"slug"`
+	Audience    string          `json:"audience"`
+	Content     json.RawMessage `json:"content"`
+	AIGenerated bool            `json:"ai_generated"`
 	// AIModel is set by the Content Agent draft path (ADR-088) — human
 	// creates leave it empty.
-	AIModel *string `json:"ai_model,omitempty"`
-	ReviewStatus string          `json:"review_status"`
-	ParentID     *string         `json:"parent_id,omitempty"`
-	Position     int32           `json:"position"`
-	Category     *string         `json:"category,omitempty"`
-	Subcategory  *string         `json:"subcategory,omitempty"`
+	AIModel      *string `json:"ai_model,omitempty"`
+	ReviewStatus string  `json:"review_status"`
+	ParentID     *string `json:"parent_id,omitempty"`
+	Position     int32   `json:"position"`
+	Category     *string `json:"category,omitempty"`
+	Subcategory  *string `json:"subcategory,omitempty"`
 	// §44 amendment 5: media id for the page's feature image; Summary is
 	// recorded on the created revision.
 	FeatureImageID *string `json:"feature_image_id,omitempty"`

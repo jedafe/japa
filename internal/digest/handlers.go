@@ -88,7 +88,7 @@ func parsePageParams(r *http.Request) (page, limit, offset int32) {
 
 	if v := q.Get("page_offset"); v != "" {
 		if n, err := strconv.Atoi(v); err == nil && n >= 0 {
-			offset = int32(n)        // #nosec
+			offset = int32(n) // #nosec
 			page = offset/limit + 1
 			return page, limit, offset
 		}

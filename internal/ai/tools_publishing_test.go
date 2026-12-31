@@ -1,11 +1,11 @@
 package ai
 
 import (
-	"fmt"
-	"strings"
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"strings"
 	"testing"
 
 	"github.com/jackc/pgx/v5/pgtype"
@@ -333,7 +333,6 @@ func TestPublishingVerifyUnknownEntityType(t *testing.T) {
 		t.Fatalf("expected invalid_entity_type, got %v", out["code"])
 	}
 }
-
 
 func TestContentCreateRejectsInvalidVisibility(t *testing.T) {
 	deps := &ToolDeps{Content: &stubContentService{}}

@@ -52,14 +52,14 @@ type CalendarEntryDTO struct {
 	// Timezone is the IANA zone the wall time was entered against — render
 	// occurs_at/ends_at in this zone so every viewer sees the destination-
 	// local wall time (§86/ADR-094 destination-tz modeling).
-	Timezone             string `json:"timezone,omitempty"`
-	IsRecurring          bool   `json:"is_recurring"`
-	RecurrencePattern    string `json:"recurrence_pattern,omitempty"`
-	SourceURL            string `json:"source_url,omitempty"`
-	Status               string `json:"status,omitempty"`
-	SubmittedBy          string `json:"submitted_by,omitempty"`
-	ReviewedBy           string `json:"reviewed_by,omitempty"`
-	ReviewedAt           string `json:"reviewed_at,omitempty"`
+	Timezone          string `json:"timezone,omitempty"`
+	IsRecurring       bool   `json:"is_recurring"`
+	RecurrencePattern string `json:"recurrence_pattern,omitempty"`
+	SourceURL         string `json:"source_url,omitempty"`
+	Status            string `json:"status,omitempty"`
+	SubmittedBy       string `json:"submitted_by,omitempty"`
+	ReviewedBy        string `json:"reviewed_by,omitempty"`
+	ReviewedAt        string `json:"reviewed_at,omitempty"`
 	// ADR-088 universal AI content generation columns.
 	AiGenerated     bool   `json:"ai_generated"`
 	AiModel         string `json:"ai_model,omitempty"`

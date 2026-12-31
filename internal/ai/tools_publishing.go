@@ -239,6 +239,20 @@ func PublishingVerifyHandler(deps *ToolDeps) ToolHandler {
 	}
 }
 
+// pubVerifyKey* are the shared verification-payload keys — the multi-surface
+// verify shapes (academy track/module/lesson, wiki, docs) repeat them.
+const (
+	pubVerifyKeyIsPublished = "is_published"
+	pubVerifyKeyExists      = "exists"
+	pubVerifyKeyID          = "id"
+	pubVerifyKeyModuleID    = "module_id"
+	pubVerifyKeyTitle       = "title"
+	pubVerifyKeySlug        = "slug"
+	pubVerifyKeyLive        = "live"
+	pubVerifyKeyLessonType  = "lesson_type"
+	pubVerifyKeyContent     = "content_present"
+	pubVerifyKeyProblems    = "problems"
+)
 
 // verifyNonContentEntity routes publishing.verify to the academy/wiki/docs
 // verification paths (§103 "Multi-Surface publishing.verify"). Every path
@@ -343,16 +357,16 @@ func verifyAcademyTrack(ctx context.Context, deps *ToolDeps, a publishingVerifyA
 	live := track.IsPublished && publishedLessons > 0
 
 	return successToolResult(map[string]any{
-		"exists":             true,
-		"id":                 uuidString(track.ID),
-		"title":              track.Title,
-		"slug":               track.Slug,
-		"is_published":       track.IsPublished,
-		"module_count":       len(modules),
-		"lesson_count":       lessonCount,
-		"published_lessons":  publishedLessons,
-		"live":               live,
-		"problems":           problems,
+		pubVerifyKeyExists:      true,
+		pubVerifyKeyID:          uuidString(track.ID),
+		pubVerifyKeyTitle:       track.Title,
+		pubVerifyKeySlug:        track.Slug,
+		pubVerifyKeyIsPublished: track.IsPublished,
+		"module_count":          len(modules),
+		"lesson_count":          lessonCount,
+		"published_lessons":     publishedLessons,
+		pubVerifyKeyLive:        live,
+		pubVerifyKeyProblems:    problems,
 	}), nil
 }
 
@@ -482,16 +496,16 @@ func verifyAcademyLesson(ctx context.Context, deps *ToolDeps, a publishingVerify
 	live := lesson.IsPublished && contentPresent
 
 	return successToolResult(map[string]any{
-		"exists":          true,
-		"id":              uuidString(lesson.ID),
-		"module_id":       uuidString(lesson.ModuleID),
-		"title":           lesson.Title,
-		"slug":            lesson.Slug,
-		"lesson_type":     lesson.LessonType,
-		"is_published":    lesson.IsPublished,
-		"content_present": contentPresent,
-		"live":            live,
-		"problems":        problems,
+		pubVerifyKeyExists:      true,
+		pubVerifyKeyID:          uuidString(lesson.ID),
+		pubVerifyKeyModuleID:    uuidString(lesson.ModuleID),
+		pubVerifyKeyTitle:       lesson.Title,
+		pubVerifyKeySlug:        lesson.Slug,
+		pubVerifyKeyLessonType:  lesson.LessonType,
+		pubVerifyKeyIsPublished: lesson.IsPublished,
+		pubVerifyKeyContent:     contentPresent,
+		pubVerifyKeyLive:        live,
+		pubVerifyKeyProblems:    problems,
 	}), nil
 }
 

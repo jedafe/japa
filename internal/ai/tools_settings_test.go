@@ -9,6 +9,9 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 )
 
+// settingTypeString is the catalog type token for string-valued settings.
+const settingTypeString = "string"
+
 // stubSettingsStore implements SettingsStore for the settings tool tests.
 type stubSettingsStore struct {
 	values   map[string]string
@@ -63,10 +66,10 @@ func settingsDeps() *ToolDeps {
 		},
 		SettingsCatalog: &stubSettingsCatalog{
 			meta: map[string]AgentSettingInfo{
-				"docs.categories":           {Known: true, Type: "json", Public: true},
+				"docs.categories":             {Known: true, Type: "json", Public: true},
 				"security.max_login_attempts": {Known: true, Type: "int"},
-				"secret.key":                {Known: true, Type: "string", Sensitive: true},
-				"old.flag":                  {Known: true, Type: "bool", Deprecated: true},
+				"secret.key":                  {Known: true, Type: settingTypeString, Sensitive: true},
+				"old.flag":                    {Known: true, Type: "bool", Deprecated: true},
 			},
 		},
 	}

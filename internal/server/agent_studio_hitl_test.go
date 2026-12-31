@@ -7,10 +7,10 @@
 package server
 
 import (
-	"fmt"
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -903,7 +903,7 @@ func TestResolveRegenerationPersona_ChainOrder(t *testing.T) {
 	t.Run("provenance wins when present", func(t *testing.T) {
 		a := mkAdapter(&stubPersonaResolverSrv{persona: personaRow})
 		existing := gen.GetContentByIDRow{
-			AuthorID: authorUserID,
+			AuthorID:    authorUserID,
 			FieldValues: []byte(`{"_ai_provenance":{"ai_persona_id":"` + provenanceID.String() + `"}}`),
 		}
 		_, id, err := a.resolveRegenerationPersona(t.Context(), existing)

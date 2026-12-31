@@ -1,9 +1,9 @@
 package worker
 
 import (
-	"log/slog"
 	"context"
 	"errors"
+	"log/slog"
 	"time"
 
 	"github.com/hibiken/asynq"
