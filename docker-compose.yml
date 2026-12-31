@@ -103,6 +103,7 @@ services:
       - "127.0.0.1:7700:7700"
     volumes:
       - meili-data:/meili_data
+    restart: unless-stopped
     healthcheck:
       test: ["CMD", "wget", "--no-verbose", "--tries=1", "--spider", "http://127.0.0.1:7700/health"]
       interval: 5s
@@ -119,6 +120,7 @@ services:
       - "127.0.0.1:23646:23646"
     volumes:
       - seaweedfs-data:/data
+    restart: unless-stopped
     healthcheck:
       test: ["CMD", "wget", "--no-verbose", "--tries=1", "--spider", "http://127.0.0.1:8333/status"]
       interval: 5s
@@ -232,6 +234,7 @@ services:
     environment:
       MP_SMTP_AUTH_ACCEPT_ANY: 1
       MP_SMTP_AUTH_ALLOW_INSECURE: 1
+    restart: unless-stopped
 
   # Go API — the JapaConnect backend, built from the Dockerfile.
   go-api:
