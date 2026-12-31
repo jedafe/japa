@@ -1,0 +1,103 @@
+// Screenshot parameter normalization + capture-image dimension reading
+// for the POST /screenshot contract (spec 2026-12-31-content-imagery
+// §5.1). Pure functions — the endpoint in server.ts owns all browser
+// interaction so these stay unit-testable without chromium.
+
+export const DEFAULT_VIEWPORT_WIDTH = 1440;
+export const DEFAULT_VIEWPORT_HEIGHT = 900;
+export const MIN_VIEWPORT_WIDTH = 320;
+export const MAX_VIEWPORT_WIDTH = 1920;
+export const MIN_VIEWPORT_HEIGHT = 200;
+export const MAX_VIEWPORT_HEIGHT = 4000;
+// Full-page captures are height-capped so a runaway infinite-scroll page
+// cannot produce a 50MB PNG. 8000 CSS px covers any real portal page
+// while bounding memory inside chromium's captureBeyondViewport.
+export const MAX_FULL_PAGE_HEIGHT = 8000;
+
+export interface ScreenshotParams {
+  viewportWidth: number;
+  viewportHeight: number;
+  fullPage: boolean;
+  format: "png" | "jpeg";
+  quality: number;
+}
+
+export interface ScreenshotRaw {
+  viewport_width?: unknown;
+  viewport_height?: unknown;
+  full_page?: unknown;
+  format?: unknown;
+  quality?: unknown;
+}
+
+function clampInt(v: unknown, fallback: number, min: number, max: number): number {
+  const n = typeof v === "number" ? v : typeof v === "string" ? parseInt(v, 10) : NaN;
+  if (!Number.isFinite(n)) return fallback;
+  return Math.min(Math.max(Math.round(n), min), max);
+}
+
+// normalizeScreenshotParams validates enum-like fields strictly (unknown
+// formats are a caller bug and deserve a 400, not a silent substitution)
+// while clamping numeric fields into their supported ranges — mirroring
+// the render endpoint's timeout clamping posture.
+export function normalizeScreenshotParams(raw: ScreenshotRaw): { params?: ScreenshotParams; error?: string } {
+  let format: "png" | "jpeg" = "png";
+  if (raw.format !== undefined && raw.format !== null && raw.format !== "") {
+    if (raw.format !== "png" && raw.format !== "jpeg") {
+      return { error: "format must be png or jpeg" };
+    }
+    format = raw.format;
+  }
+
+  return {
+    params: {
+      viewportWidth: clampInt(raw.viewport_width, DEFAULT_VIEWPORT_WIDTH, MIN_VIEWPORT_WIDTH, MAX_VIEWPORT_WIDTH),
+      viewportHeight: clampInt(raw.viewport_height, DEFAULT_VIEWPORT_HEIGHT, MIN_VIEWPORT_HEIGHT, MAX_VIEWPORT_HEIGHT),
+      fullPage: raw.full_page === true,
+      format,
+      quality: clampInt(raw.quality, 80, 1, 100),
+    },
+  };
+}
+
+// imageDimensions reads the pixel dimensions out of captured bytes —
+// PNG via the IHDR header, JPEG by scanning for a start-of-frame marker.
+// The Go ingestion side stores width/height on the media row, so the
+// capture contract reports real dimensions rather than requested ones
+// (full-page captures can differ from the viewport in both axes).
+export function imageDimensions(buf: Buffer, format: "png" | "jpeg"): { width: number; height: number } | null {
+  if (format === "png") {
+    // 8-byte signature + 4-byte length + "IHDR" + width/height big-endian.
+    if (buf.length < 24 || buf.readUInt32BE(12) !== 0x49484452) return null;
+    return { width: buf.readUInt32BE(16), height: buf.readUInt32BE(20) };
+  }
+
+  // JPEG: walk markers until a start-of-frame (SOF0-SOF15 except DHT/DAC
+  // 0xC4/0xCC) carrying height+width.
+  if (buf.length < 4 || buf[0] !== 0xff || buf[1] !== 0xd8) return null;
+
+  let off = 2;
+  while (off + 9 < buf.length) {
+    if (buf[off] !== 0xff) {
+      off++;
+      continue;
+    }
+
+    const marker = buf[off + 1];
+
+    if (marker >= 0xc0 && marker <= 0xcf && marker !== 0xc4 && marker !== 0xc8 && marker !== 0xcc) {
+      return { height: buf.readUInt16BE(off + 5), width: buf.readUInt16BE(off + 7) };
+    }
+
+    if (marker === 0xd8 || marker === 0x01 || (marker >= 0xd0 && marker <= 0xd7)) {
+      off += 2; // stand-alone markers carry no length
+      continue;
+    }
+
+    const len = buf.readUInt16BE(off + 2);
+    if (len < 2) return null;
+    off += 2 + len;
+  }
+
+  return null;
+}

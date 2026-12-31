@@ -1,12 +1,19 @@
 // Render service — minimal headless renderer implementing the Go
 // RenderFetcher's POST /render contract
-// (internal/intelligence/fetcher/render.go):
+// (internal/intelligence/fetcher/render.go) plus the editorial
+// screenshot contract (spec 2026-12-31-content-imagery §5.1):
 //
 //   POST /render  {url, wait_selector?, timeout_ms?, a11y?, stealth?,
 //                  solve?, proxy_group?, session_id?}
 //   → 200 {html, a11y_text?, final_url, wall_detected}
 //   → 400 bad request            (caller does not count the circuit)
 //   → 500/503/504 render failure (feeds jc:intel:render:circuit)
+//
+//   POST /screenshot {url, wait_selector?, timeout_ms?, viewport_width?,
+//                     viewport_height?, full_page?, format?, quality?}
+//   → 200 {image_base64, final_url, width, height, captured_at,
+//          wall_detected} — wall_detected:true carries NO image bytes
+//   → 400/5xx same circuit semantics as /render
 //   GET /healthz → 200
 //
 // Anti-bot semantics (mirrors the Go contract):
@@ -30,6 +37,7 @@ import { createServer, type IncomingMessage, type ServerResponse } from "node:ht
 import { BrowserPool } from "./browser.ts";
 import { isPrivateLiteral, resolvesToPrivate } from "./guard.ts";
 import { detectWall } from "./wall.ts";
+import { imageDimensions, MAX_FULL_PAGE_HEIGHT, normalizeScreenshotParams } from "./screenshot.ts";
 
 const PORT = intEnv("RENDER_PORT", 8300);
 const AUTH_TOKEN = process.env.RENDER_AUTH_TOKEN || "";
@@ -194,6 +202,163 @@ async function render(req: RenderRequest): Promise<{ status: number; body: unkno
   }
 }
 
+interface ScreenshotRequest {
+  url: string;
+  wait_selector?: string;
+  timeout_ms?: number;
+  viewport_width?: number;
+  viewport_height?: number;
+  full_page?: boolean;
+  format?: string;
+  quality?: number;
+}
+
+// captureScreenshot implements the POST /screenshot contract (spec
+// 2026-12-31-content-imagery §5.1) — editorial captures of real pages for
+// instructional content imagery. Unlike /render there are deliberately
+// NO anti-bot escalation fields: stealth/solve/proxy/session never apply
+// to editorial capture, every capture is an anonymous fresh context, and
+// a page that walls the honest capture is simply not captured.
+async function captureScreenshot(req: ScreenshotRequest): Promise<{ status: number; body: unknown }> {
+  let target: URL;
+  try {
+    target = new URL(req.url);
+    if (target.protocol !== "http:" && target.protocol !== "https:") throw new Error("scheme");
+    if (target.username || target.password) throw new Error("credentials");
+  } catch {
+    return { status: 400, body: { error: "url must be an http(s) URL without credentials" } };
+  }
+
+  if (isPrivateLiteral(target.hostname)) {
+    return { status: 400, body: { error: "url must not target a private address" } };
+  }
+
+  if (await resolvesToPrivate(target.hostname)) {
+    return { status: 400, body: { error: "url must not target a private address" } };
+  }
+
+  const norm = normalizeScreenshotParams(req);
+  if (!norm.params) {
+    return { status: 400, body: { error: norm.error } };
+  }
+
+  const params = norm.params;
+  const timeoutMs = Math.min(Math.max(req.timeout_ms || 30_000, 1_000), MAX_TIMEOUT_MS);
+  const release = await sem.acquire();
+
+  if (!release) {
+    return { status: 503, body: { error: "render queue saturated" } };
+  }
+
+  try {
+    // Anonymous owned context always — no stealth, no proxy group, no
+    // session reuse (the pool receives no escalation options at all).
+    const { ctx, owned } = await pool.context({});
+
+    try {
+      const page = await ctx.newPage();
+      try {
+        await page.setViewportSize({ width: params.viewportWidth, height: params.viewportHeight });
+        await page.goto(req.url, { waitUntil: "domcontentloaded", timeout: timeoutMs });
+
+        if (req.wait_selector) {
+          await page.waitForSelector(req.wait_selector, { timeout: timeoutMs }).catch(() => {});
+        }
+
+        await page.waitForTimeout(500).catch(() => {});
+
+        // Wall scan on the rendered DOM — a capture of a CAPTCHA wall or
+        // bot challenge is garbage imagery. The response carries
+        // wall_detected with NO image bytes: the contract is that walled
+        // pages are never ingestible, so shipping the bytes would only
+        // invite misuse.
+        const html = await page.content().catch(() => "");
+
+        if (html && detectWall(html)) {
+          return { status: 200, body: { final_url: page.url(), wall_detected: true } };
+        }
+
+        // Full-page capture is a viewport resize, NOT playwright's
+        // fullPage+clip: a clip crops only after the full unbounded page
+        // has been rasterized, so very tall pages (infinite scroll,
+        // long articles) blow past every timeout before the clip ever
+        // applies. Resizing the viewport to min(content height, cap)
+        // makes the raster work proportional to the cap by construction —
+        // and is what chromium's captureBeyondViewport does internally
+        // anyway, minus the unbounded height.
+        let shot: Buffer;
+
+        if (params.fullPage) {
+          const contentHeight = await page
+            .evaluate(() =>
+              Math.max(
+                document.body?.scrollHeight ?? 0,
+                document.documentElement?.scrollHeight ?? 0,
+              ),
+            )
+            .catch(() => 0);
+
+          if (contentHeight > 0) {
+            const targetHeight = Math.min(Math.max(contentHeight, params.viewportHeight), MAX_FULL_PAGE_HEIGHT);
+
+            if (targetHeight !== params.viewportHeight) {
+              await page.setViewportSize({ width: params.viewportWidth, height: targetHeight });
+              // Layout and lazy content need a beat after the resize.
+              await page.waitForTimeout(250).catch(() => {});
+            }
+
+            shot = await page.screenshot({
+              type: params.format,
+              quality: params.format === "jpeg" ? params.quality : undefined,
+              timeout: timeoutMs,
+            });
+          } else {
+            // Measurement failed (broken page context) — best-effort
+            // native capture rather than failing the request outright.
+            shot = await page.screenshot({
+              type: params.format,
+              quality: params.format === "jpeg" ? params.quality : undefined,
+              fullPage: true,
+              timeout: timeoutMs,
+            });
+          }
+        } else {
+          shot = await page.screenshot({
+            type: params.format,
+            quality: params.format === "jpeg" ? params.quality : undefined,
+            timeout: timeoutMs,
+          });
+        }
+
+        const dims = imageDimensions(shot, params.format);
+        const capturedAt = new Date().toISOString();
+
+        return {
+          status: 200,
+          body: {
+            image_base64: shot.toString("base64"),
+            final_url: page.url(),
+            width: dims?.width ?? params.viewportWidth,
+            height: dims?.height ?? params.viewportHeight,
+            captured_at: capturedAt,
+            wall_detected: false,
+          },
+        };
+      } finally {
+        await page.close().catch(() => {});
+      }
+    } finally {
+      if (owned) await ctx.close().catch(() => {});
+    }
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    const timeout = /timeout/i.test(msg);
+    return { status: timeout ? 504 : 500, body: { error: msg } };
+  } finally {
+    release();
+  }
+}
+
 // a11yText serializes the accessibility tree when available, falling back
 // to rendered innerText — the contract's a11y_text is a text extraction
 // surface, not a strict AX audit.
@@ -269,6 +434,25 @@ const server = createServer(async (req, res) => {
       }
 
       const out = await render(parsed);
+      json(res, out.status, out.body);
+      return;
+    }
+
+    if (req.method === "POST" && req.url === "/screenshot") {
+      let parsed: ScreenshotRequest;
+      try {
+        parsed = JSON.parse(await readBody(req));
+      } catch {
+        json(res, 400, { error: "invalid JSON body" });
+        return;
+      }
+
+      if (!parsed || typeof parsed.url !== "string") {
+        json(res, 400, { error: "url is required" });
+        return;
+      }
+
+      const out = await captureScreenshot(parsed);
       json(res, out.status, out.body);
       return;
     }

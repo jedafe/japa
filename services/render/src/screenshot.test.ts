@@ -1,0 +1,113 @@
+import { describe, expect, test } from "bun:test";
+import {
+  DEFAULT_VIEWPORT_HEIGHT,
+  DEFAULT_VIEWPORT_WIDTH,
+  MAX_FULL_PAGE_HEIGHT,
+  MAX_VIEWPORT_HEIGHT,
+  MAX_VIEWPORT_WIDTH,
+  MIN_VIEWPORT_WIDTH,
+  imageDimensions,
+  normalizeScreenshotParams,
+} from "./screenshot.ts";
+
+describe("normalizeScreenshotParams", () => {
+  test("defaults apply when nothing is provided", () => {
+    const { params, error } = normalizeScreenshotParams({});
+    expect(error).toBeUndefined();
+    expect(params).toEqual({
+      viewportWidth: DEFAULT_VIEWPORT_WIDTH,
+      viewportHeight: DEFAULT_VIEWPORT_HEIGHT,
+      fullPage: false,
+      format: "png",
+      quality: 80,
+    });
+  });
+
+  test("format accepts jpeg and png", () => {
+    expect(normalizeScreenshotParams({ format: "jpeg" }).params?.format).toBe("jpeg");
+    expect(normalizeScreenshotParams({ format: "png" }).params?.format).toBe("png");
+  });
+
+  test("unknown format is a 400-class error, never a silent substitution", () => {
+    const { params, error } = normalizeScreenshotParams({ format: "webp" });
+    expect(params).toBeUndefined();
+    expect(error).toMatch(/png or jpeg/);
+  });
+
+  test("viewport dimensions clamp into supported bounds", () => {
+    const wide = normalizeScreenshotParams({ viewport_width: 9999, viewport_height: 1 }).params;
+    expect(wide?.viewportWidth).toBe(MAX_VIEWPORT_WIDTH);
+    expect(wide?.viewportHeight).toBe(200);
+
+    const narrow = normalizeScreenshotParams({ viewport_width: 10, viewport_height: 99999 }).params;
+    expect(narrow?.viewportWidth).toBe(MIN_VIEWPORT_WIDTH);
+    expect(narrow?.viewportHeight).toBe(MAX_VIEWPORT_HEIGHT);
+  });
+
+  test("full_page requires an explicit boolean true", () => {
+    expect(normalizeScreenshotParams({ full_page: true }).params?.fullPage).toBe(true);
+    expect(normalizeScreenshotParams({ full_page: "true" }).params?.fullPage).toBe(false);
+    expect(normalizeScreenshotParams({}).params?.fullPage).toBe(false);
+  });
+
+  test("quality clamps to 1..100", () => {
+    expect(normalizeScreenshotParams({ quality: 0 }).params?.quality).toBe(1);
+    expect(normalizeScreenshotParams({ quality: 500 }).params?.quality).toBe(100);
+    expect(normalizeScreenshotParams({ quality: 65 }).params?.quality).toBe(65);
+  });
+
+  test("string-encoded numerics are coerced", () => {
+    const { params } = normalizeScreenshotParams({ viewport_width: "1280" });
+    expect(params?.viewportWidth).toBe(1280);
+  });
+});
+
+describe("imageDimensions", () => {
+  // Minimal valid PNG: signature + IHDR length/type + width/height.
+  function pngWith(width: number, height: number): Buffer {
+    const buf = Buffer.alloc(33);
+    buf.writeUInt32BE(0x89504e47, 0); // PNG signature high bytes
+    buf.writeUInt32BE(13, 8); // IHDR chunk length
+    buf.writeUInt32BE(0x49484452, 12); // "IHDR"
+    buf.writeUInt32BE(width, 16);
+    buf.writeUInt32BE(height, 20);
+    return buf;
+  }
+
+  test("reads PNG dimensions from the IHDR header", () => {
+    const dims = imageDimensions(pngWith(1440, 900), "png");
+    expect(dims).toEqual({ width: 1440, height: 900 });
+  });
+
+  test("returns null for truncated PNG", () => {
+    expect(imageDimensions(Buffer.alloc(10), "png")).toBeNull();
+  });
+
+  test("reads JPEG dimensions from the SOF0 marker", () => {
+    // SOI + APP0 (len 16) + SOF0 with height/width.
+    const buf = Buffer.alloc(64);
+    buf[0] = 0xff;
+    buf[1] = 0xd8; // SOI
+    buf[2] = 0xff;
+    buf[3] = 0xe0; // APP0
+    buf.writeUInt16BE(16, 4); // APP0 length → next marker at 2+2+16=20
+    buf[20] = 0xff;
+    buf[21] = 0xc0; // SOF0
+    buf.writeUInt16BE(17, 22); // SOF0 segment length
+    buf[24] = 8; // precision
+    buf.writeUInt16BE(600, 25); // height at offset+5
+    buf.writeUInt16BE(800, 27); // width at offset+7
+    const dims = imageDimensions(buf, "jpeg");
+    expect(dims).toEqual({ width: 800, height: 600 });
+  });
+
+  test("returns null for non-jpeg bytes", () => {
+    expect(imageDimensions(Buffer.from("not a jpeg"), "jpeg")).toBeNull();
+  });
+});
+
+describe("full-page height cap", () => {
+  test("cap constant is the spec'd 8000px", () => {
+    expect(MAX_FULL_PAGE_HEIGHT).toBe(8000);
+  });
+});
