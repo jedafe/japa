@@ -19,6 +19,11 @@ import (
 	"github.com/valkey-io/valkey-go/valkeycompat"
 )
 
+const (
+	screenshotTestServiceURLKey = "media.screenshot.service_url"
+	screenshotTestTargetURL     = "https://example.com/x"
+)
+
 func TestScreenshotProvenanceViewportIsRequestedNotImageDims(t *testing.T) {
 	t.Parallel()
 
@@ -85,11 +90,11 @@ func TestScreenshotTargetFailureDoesNotFeedCircuit(t *testing.T) {
 
 	svc := &Service{
 		vk:       vk,
-		settings: fakeSettings{"media.screenshot.service_url": upstream.URL},
+		settings: fakeSettings{screenshotTestServiceURLKey: upstream.URL},
 	}
 
 	for range renderCircuitThreshold + 2 {
-		_, err := svc.CaptureScreenshot(context.Background(), ScreenshotCaptureRequest{URL: "https://example.com/x"})
+		_, err := svc.CaptureScreenshot(context.Background(), ScreenshotCaptureRequest{URL: screenshotTestTargetURL})
 		if !errors.Is(err, ErrScreenshotTargetUnreachable) {
 			t.Fatalf("expected target-unreachable sentinel, got %v", err)
 		}
@@ -119,11 +124,11 @@ func TestScreenshotServiceFailureFeedsCircuit(t *testing.T) {
 
 	svc := &Service{
 		vk:       vk,
-		settings: fakeSettings{"media.screenshot.service_url": upstream.URL},
+		settings: fakeSettings{screenshotTestServiceURLKey: upstream.URL},
 	}
 
 	for range renderCircuitThreshold {
-		_, _ = svc.CaptureScreenshot(context.Background(), ScreenshotCaptureRequest{URL: "https://example.com/x"})
+		_, _ = svc.CaptureScreenshot(context.Background(), ScreenshotCaptureRequest{URL: screenshotTestTargetURL})
 	}
 
 	if !svc.screenshotCircuitOpen(context.Background()) {
@@ -132,7 +137,7 @@ func TestScreenshotServiceFailureFeedsCircuit(t *testing.T) {
 
 	// With the circuit open, further captures short-circuit BEFORE hitting
 	// the upstream — the error must be the unavailability sentinel.
-	_, err := svc.CaptureScreenshot(context.Background(), ScreenshotCaptureRequest{URL: "https://example.com/x"})
+	_, err := svc.CaptureScreenshot(context.Background(), ScreenshotCaptureRequest{URL: screenshotTestTargetURL})
 	if !errors.Is(err, ErrScreenshotUnavailable) {
 		t.Fatalf("expected circuit-open sentinel, got %v", err)
 	}
@@ -179,7 +184,7 @@ func TestScreenshotTimeoutClampedToServiceCeiling(t *testing.T) {
 	}))
 	t.Cleanup(upstream.Close)
 
-	svc := &Service{settings: fakeSettings{"media.screenshot.service_url": upstream.URL}}
+	svc := &Service{settings: fakeSettings{screenshotTestServiceURLKey: upstream.URL}}
 
 	_, _ = svc.CaptureScreenshot(context.Background(), ScreenshotCaptureRequest{
 		URL:       "https://example.com/",
@@ -195,5 +200,37 @@ func TestScreenshotTimeoutClampedToServiceCeiling(t *testing.T) {
 
 	if reqBody.TimeoutMs != screenshotMaxTimeoutMs {
 		t.Fatalf("timeout not clamped to the service ceiling: %d", reqBody.TimeoutMs)
+	}
+}
+
+func TestScreenshotEmptyImageFeedsCircuit(t *testing.T) {
+	t.Parallel()
+
+	// A non-wall 200 without image bytes violates the capture contract —
+	// walled pages are the only legitimate no-bytes response. Like an
+	// undecodable payload, it is service malfunction and must feed the
+	// breaker, not reset it.
+	vk := startMediaTestValkey(t)
+
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"image_base64":"","final_url":"https://example.com","width":1440,"height":900,"captured_at":"2026-01-15T10:00:00Z","wall_detected":false}`))
+	}))
+	t.Cleanup(upstream.Close)
+
+	svc := &Service{
+		vk:       vk,
+		settings: fakeSettings{screenshotTestServiceURLKey: upstream.URL},
+	}
+
+	for range renderCircuitThreshold {
+		_, err := svc.CaptureScreenshot(context.Background(), ScreenshotCaptureRequest{URL: screenshotTestTargetURL})
+		if err == nil {
+			t.Fatal("empty-image response must be an error")
+		}
+	}
+
+	if !svc.screenshotCircuitOpen(context.Background()) {
+		t.Fatal("empty-image contract violations did not feed the shared circuit")
 	}
 }

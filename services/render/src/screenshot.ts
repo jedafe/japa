@@ -155,11 +155,16 @@ export function authWallRedirect(requestedURL: string, finalURL: string): boolea
 // TARGET_NAVIGATION_ERROR matches chromium's net-error strings for
 // failures inherent to the target host rather than the render service —
 // DNS, refused/reset connections, unreachable addresses, certificate
-// validity. Playwright surfaces them inside the goto error message as
-// "net::ERR_*". A target that cannot be navigated says nothing about
-// service health, so the endpoint answers 422 and the failure never
-// feeds the shared circuit.
-const TARGET_NAVIGATION_ERROR = /net::ERR_(NAME_NOT_RESOLVED|CONNECTION_REFUSED|CONNECTION_RESET|CONNECTION_CLOSED|ADDRESS_UNREACHABLE|HOST_UNREACHABLE|NETWORK_UNREACHABLE|CERT_|SSL_|ABORTED|EMPTY_RESPONSE|INVALID_URL|TIMED_OUT|CONNECTION_TIMED_OUT)/i;
+// validity, and the target server's own behavior (redirect loops,
+// malformed or oversized responses, broken encoding or framing,
+// chromium-blocked ports). Over TLS, in-transit corruption is
+// cryptographically impossible, so framing/decoding errors can only
+// originate at the target. Playwright surfaces them inside the goto
+// error message as "net::ERR_*". A target that cannot be navigated
+// says nothing about service health, so the endpoint answers 422 and
+// the failure never feeds the shared circuit.
+
+const TARGET_NAVIGATION_ERROR = /net::ERR_(NAME_NOT_RESOLVED|CONNECTION_REFUSED|CONNECTION_RESET|CONNECTION_CLOSED|ADDRESS_UNREACHABLE|HOST_UNREACHABLE|NETWORK_UNREACHABLE|CERT_|SSL_|ABORTED|EMPTY_RESPONSE|INVALID_URL|TIMED_OUT|CONNECTION_TIMED_OUT|TOO_MANY_REDIRECTS|INVALID_RESPONSE|RESPONSE_HEADERS_TOO_BIG|CONTENT_DECODING_FAILED|CONTENT_LENGTH_MISMATCH|INCOMPLETE_CHUNKED_ENCODING|HTTP2_PROTOCOL_ERROR|UNSAFE_PORT)/i;
 
 export function isTargetNavigationError(msg: string): boolean {
   return TARGET_NAVIGATION_ERROR.test(msg);

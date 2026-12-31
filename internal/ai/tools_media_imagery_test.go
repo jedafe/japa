@@ -727,3 +727,29 @@ func TestMediaCaptureScreenshotReportsScanState(t *testing.T) {
 		t.Fatalf("scan_enqueued must reflect the acceptance outcome: %v", got)
 	}
 }
+
+func TestScreenshotCaptureErrorResultIngestionFailureStaysCached(t *testing.T) {
+	t.Parallel()
+
+	// Ingestion can be a partial write — a media row may exist unconfirmed
+	// — so ingestion failures must never release the idempotency key: a
+	// same-key retry would duplicate the asset (§103 step 4). Capture-phase
+	// failures stay write-free because nothing was written.
+	ingestErr := fmt.Errorf("%w: %w", ErrScreenshotIngestion, errors.New("insert media row: connection reset"))
+
+	res := screenshotCaptureErrorResult(ingestErr)
+	if res.ReleaseOperationKey {
+		t.Fatal("ingestion failure must not release the idempotency key")
+	}
+
+	if !strings.Contains(res.Content, "ingest_failed") {
+		t.Fatalf("expected ingest_failed classification, got %v", res.Content)
+	}
+
+	captureErr := errors.New("screenshot: service status 500")
+
+	res2 := screenshotCaptureErrorResult(captureErr)
+	if !res2.ReleaseOperationKey {
+		t.Fatal("capture-phase failure is mutation-free — the key must release for retry")
+	}
+}

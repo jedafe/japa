@@ -5509,6 +5509,8 @@ func (a *agentMediaAdapter) CaptureAndStoreScreenshot(ctx context.Context, uploa
 			return pgtype.UUID{}, nil, false, fmt.Errorf("%w: %s", ai.ErrScreenshotTargetInvalid, err.Error())
 		case errors.Is(err, media.ErrIngestTypeRestricted):
 			return pgtype.UUID{}, nil, false, ai.ErrIngestTypeRestricted
+		case errors.Is(err, media.ErrScreenshotIngestion):
+			return pgtype.UUID{}, nil, false, fmt.Errorf("%w: %s", ai.ErrScreenshotIngestion, err.Error())
 		}
 
 		return pgtype.UUID{}, nil, false, err

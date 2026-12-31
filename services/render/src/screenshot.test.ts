@@ -234,6 +234,30 @@ describe("target navigation error taxonomy", () => {
   });
 });
 
+describe("isTargetNavigationError — server-behavior classes", () => {
+  // Redirect loops, broken encoding, malformed responses: over TLS these
+  // cannot be manufactured in transit, so they are unambiguous evidence
+  // about the target — never service health (spec §5.1 amendment).
+  test.each([
+    "page.goto: net::ERR_TOO_MANY_REDIRECTS at https://loop.example",
+    "page.goto: net::ERR_CONTENT_DECODING_FAILED at https://broken-gzip.example",
+    "page.goto: net::ERR_INVALID_RESPONSE at https://x.example",
+    "page.goto: net::ERR_RESPONSE_HEADERS_TOO_BIG at https://x.example",
+    "page.goto: net::ERR_CONTENT_LENGTH_MISMATCH at https://x.example",
+    "page.goto: net::ERR_INCOMPLETE_CHUNKED_ENCODING at https://x.example",
+    "page.goto: net::ERR_HTTP2_PROTOCOL_ERROR at https://x.example",
+    "page.goto: net::ERR_UNSAFE_PORT at https://x.example:6000",
+  ])("classifies %s as target-side", (msg) => {
+    expect(isTargetNavigationError(msg)).toBe(true);
+  });
+
+  test("none of them match the conservative wall-clock timeout class", () => {
+    // The taxonomy's load-bearing ordering: these must fall THROUGH the
+    // /timeout/i check to reach the target classifier.
+    expect(/timeout/i.test("net::ERR_TOO_MANY_REDIRECTS")).toBe(false);
+  });
+});
+
 describe("scalarTypeError", () => {
   test("accepts absent and valid scalars", () => {
     expect(scalarTypeError({})).toBeNull();

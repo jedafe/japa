@@ -52,6 +52,13 @@ var ErrScreenshotTargetWalled = errors.New("screenshot target walled the capture
 // validation before delegation.
 var ErrScreenshotTargetInvalid = errors.New("screenshot target invalid")
 
+// ErrScreenshotIngestion is the wiring-layer translation of
+// media.ErrScreenshotIngestion — the capture succeeded but writing the
+// asset into the library failed. Distinct from capture-phase failures
+// because ingestion can be a partial write: the failure must stay cached
+// against duplication rather than releasing the idempotency key.
+var ErrScreenshotIngestion = errors.New("screenshot ingestion failed")
+
 // Response payload keys — hoisted because the multi-image response shapes
 // and provenance records repeat them.
 const (
@@ -99,6 +106,12 @@ func screenshotCaptureErrorResult(err error) *ToolResult {
 		return errorToolResultWriteFree("invalid_arguments", err.Error())
 	case errors.Is(err, ErrIngestTypeRestricted):
 		return errorToolResultWriteFree("media_type_restricted", "the platform's media upload policy does not allow this asset type")
+	case errors.Is(err, ErrScreenshotIngestion):
+		// Ingestion can be a partial write (a row may exist unconfirmed),
+		// so this failure is NEVER write-free — releasing the key would
+		// let a same-key retry duplicate the asset. Capture-phase failures
+		// above stay write-free: nothing was written.
+		return errorToolResult("ingest_failed", "the capture succeeded but writing it into the library failed: "+err.Error())
 	}
 
 	return errorToolResultWriteFree("screenshot_capture_failed", err.Error())
@@ -324,9 +337,10 @@ type generatedImageEntry struct {
 }
 
 // ingestGeneratedImages stores every generated image with its generation
-// provenance. A failure before any insert is write-free; once entries
-// exist the failure is partial-write and the idempotency key must stay
-// cached against duplication.
+// provenance. Ingestion failures are NEVER write-free, even before the
+// first insert: metering already recorded the generation spend before
+// ingestion began, so the call is never mutation-free and the idempotency
+// key must stay cached against a double-billing retry (§103 step 4).
 func ingestGeneratedImages(ctx context.Context, deps *ToolDeps, userID pgtype.UUID, result ImageGenerationResult, promptText, size, quality string) ([]generatedImageEntry, *ToolResult) {
 	entries := make([]generatedImageEntry, 0, len(result.Images))
 

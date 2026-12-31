@@ -71,6 +71,14 @@ var ErrScreenshotTargetInvalid = errors.New("screenshot target invalid")
 // contract deliberately keeps these out of the service circuit.
 var ErrScreenshotTargetUnreachable = errors.New("screenshot target unreachable")
 
+// ErrScreenshotIngestion wraps failures of the ingestion phase of
+// CaptureAndStoreScreenshot. The distinction matters to the agent-tool
+// error taxonomy: capture-phase failures are mutation-free (nothing was
+// written — the idempotency key can release for retry), while ingestion
+// failures can be partial writes (a confirmed row may exist) and must
+// stay cached against duplication (§103 step 4).
+var ErrScreenshotIngestion = errors.New("screenshot ingestion failed")
+
 // ScreenshotCaptureRequest describes one editorial capture.
 type ScreenshotCaptureRequest struct {
 	URL            string
@@ -350,7 +358,11 @@ func (s *Service) decodeScreenshotResponse(ctx context.Context, respBody []byte,
 	}
 
 	if out.ImageBase64 == "" {
-		s.resetScreenshotServiceFailures(ctx)
+		// A non-wall 200 without image bytes violates the capture contract
+		// (walled pages are the only legitimate no-bytes response, and the
+		// wall branch already returned) — service malfunction, same circuit
+		// accounting as an undecodable payload.
+		s.recordScreenshotServiceFailure(ctx)
 		return ScreenshotCapture{}, fmt.Errorf("screenshot: service returned no image: %s", truncateForError([]byte(out.Error), 200))
 	}
 
@@ -410,7 +422,7 @@ func (s *Service) CaptureAndStoreScreenshot(ctx context.Context, uploaderID pgty
 
 	mediaID, scanEnqueued, err := s.storeFromBytesProvenance(ctx, uploaderID, capture.ImageBytes, filename, nil, policy, provenance)
 	if err != nil {
-		return pgtype.UUID{}, ScreenshotCapture{}, false, err
+		return pgtype.UUID{}, ScreenshotCapture{}, false, fmt.Errorf("%w: %w", ErrScreenshotIngestion, err)
 	}
 
 	return mediaID, capture, scanEnqueued, nil

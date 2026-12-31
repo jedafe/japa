@@ -121,7 +121,7 @@ func MediaIngestURLHandler(deps *ToolDeps) ToolHandler {
 		mediaID, scanEnqueued, err := deps.Media.StoreFromURLWithAttribution(ctx, userID, a.URL, filename, attribution)
 		if err != nil {
 			if errors.Is(err, ErrIngestTypeRestricted) {
-				return errorToolResult("media_type_restricted", "the platform's media upload policy does not allow this asset type (video types are limited and admins may restrict formats) — choose a different asset; retrying this URL never helps"), nil
+				return errorToolResultWriteFree("media_type_restricted", "the platform's media upload policy does not allow this asset type (video types are limited and admins may restrict formats) — choose a different asset; retrying this URL never helps"), nil
 			}
 
 			return errorToolResult("ingest_failed", err.Error()), nil
