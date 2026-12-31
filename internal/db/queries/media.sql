@@ -6,7 +6,7 @@
 -- =====================
 
 -- name: InsertMedia :one
-INSERT INTO media (uploader_user_id, original_filename, mime_type, file_size_bytes, storage_path, storage_bucket, source_platform, source_photographer, source_photographer_url, source_license, source_license_url, source_photo_id) VALUES (@uploader_user_id, @original_filename, @mime_type, @file_size_bytes, @storage_path, @storage_bucket, @source_platform, @source_photographer, @source_photographer_url, @source_license, @source_license_url, @source_photo_id)
+INSERT INTO media (uploader_user_id, original_filename, mime_type, file_size_bytes, storage_path, storage_bucket, source_platform, source_photographer, source_photographer_url, source_license, source_license_url, source_photo_id, provenance) VALUES (@uploader_user_id, @original_filename, @mime_type, @file_size_bytes, @storage_path, @storage_bucket, @source_platform, @source_photographer, @source_photographer_url, @source_license, @source_license_url, @source_photo_id, COALESCE(@provenance, '{}'::jsonb))
 
 RETURNING *;
 

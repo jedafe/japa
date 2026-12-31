@@ -298,7 +298,7 @@ func (q *Queries) CountSearchMedia(ctx context.Context, query *string) (int32, e
 
 const getMediaByID = `-- name: GetMediaByID :one
 
-SELECT id, uploader_user_id, original_filename, mime_type, file_size_bytes, width_px, height_px, duration_secs, storage_path, storage_bucket, alt_text, caption, confirmed, deleted_at, created_at, quarantine_reason, quarantined_at, reviewed_by, reviewed_at, user_group_id, source_platform, source_photographer, source_photographer_url, source_license, source_license_url, source_photo_id, rejected_at, flagged, missing_at FROM media WHERE id = $1 AND deleted_at IS NULL
+SELECT id, uploader_user_id, original_filename, mime_type, file_size_bytes, width_px, height_px, duration_secs, storage_path, storage_bucket, alt_text, caption, confirmed, deleted_at, created_at, quarantine_reason, quarantined_at, reviewed_by, reviewed_at, user_group_id, source_platform, source_photographer, source_photographer_url, source_license, source_license_url, source_photo_id, rejected_at, flagged, missing_at, provenance FROM media WHERE id = $1 AND deleted_at IS NULL
 `
 
 // =====================
@@ -337,12 +337,13 @@ func (q *Queries) GetMediaByID(ctx context.Context, id pgtype.UUID) (Medium, err
 		&i.RejectedAt,
 		&i.Flagged,
 		&i.MissingAt,
+		&i.Provenance,
 	)
 	return i, err
 }
 
 const getMediaByIDAny = `-- name: GetMediaByIDAny :one
-SELECT id, uploader_user_id, original_filename, mime_type, file_size_bytes, width_px, height_px, duration_secs, storage_path, storage_bucket, alt_text, caption, confirmed, deleted_at, created_at, quarantine_reason, quarantined_at, reviewed_by, reviewed_at, user_group_id, source_platform, source_photographer, source_photographer_url, source_license, source_license_url, source_photo_id, rejected_at, flagged, missing_at FROM media WHERE id = $1
+SELECT id, uploader_user_id, original_filename, mime_type, file_size_bytes, width_px, height_px, duration_secs, storage_path, storage_bucket, alt_text, caption, confirmed, deleted_at, created_at, quarantine_reason, quarantined_at, reviewed_by, reviewed_at, user_group_id, source_platform, source_photographer, source_photographer_url, source_license, source_license_url, source_photo_id, rejected_at, flagged, missing_at, provenance FROM media WHERE id = $1
 `
 
 func (q *Queries) GetMediaByIDAny(ctx context.Context, id pgtype.UUID) (Medium, error) {
@@ -378,12 +379,13 @@ func (q *Queries) GetMediaByIDAny(ctx context.Context, id pgtype.UUID) (Medium, 
 		&i.RejectedAt,
 		&i.Flagged,
 		&i.MissingAt,
+		&i.Provenance,
 	)
 	return i, err
 }
 
 const getMediaByIDs = `-- name: GetMediaByIDs :many
-SELECT id, uploader_user_id, original_filename, mime_type, file_size_bytes, width_px, height_px, duration_secs, storage_path, storage_bucket, alt_text, caption, confirmed, deleted_at, created_at, quarantine_reason, quarantined_at, reviewed_by, reviewed_at, user_group_id, source_platform, source_photographer, source_photographer_url, source_license, source_license_url, source_photo_id, rejected_at, flagged, missing_at FROM media WHERE id = ANY($1::uuid[]) AND deleted_at IS NULL
+SELECT id, uploader_user_id, original_filename, mime_type, file_size_bytes, width_px, height_px, duration_secs, storage_path, storage_bucket, alt_text, caption, confirmed, deleted_at, created_at, quarantine_reason, quarantined_at, reviewed_by, reviewed_at, user_group_id, source_platform, source_photographer, source_photographer_url, source_license, source_license_url, source_photo_id, rejected_at, flagged, missing_at, provenance FROM media WHERE id = ANY($1::uuid[]) AND deleted_at IS NULL
 `
 
 // Batch fetch for card-grid resolution (§80 directory cards) — one query for
@@ -427,6 +429,7 @@ func (q *Queries) GetMediaByIDs(ctx context.Context, ids []pgtype.UUID) ([]Mediu
 			&i.RejectedAt,
 			&i.Flagged,
 			&i.MissingAt,
+			&i.Provenance,
 		); err != nil {
 			return nil, err
 		}
@@ -439,7 +442,7 @@ func (q *Queries) GetMediaByIDs(ctx context.Context, ids []pgtype.UUID) ([]Mediu
 }
 
 const getMediaByStoragePath = `-- name: GetMediaByStoragePath :one
-SELECT id, uploader_user_id, original_filename, mime_type, file_size_bytes, width_px, height_px, duration_secs, storage_path, storage_bucket, alt_text, caption, confirmed, deleted_at, created_at, quarantine_reason, quarantined_at, reviewed_by, reviewed_at, user_group_id, source_platform, source_photographer, source_photographer_url, source_license, source_license_url, source_photo_id, rejected_at, flagged, missing_at FROM media WHERE storage_path = $1 AND deleted_at IS NULL
+SELECT id, uploader_user_id, original_filename, mime_type, file_size_bytes, width_px, height_px, duration_secs, storage_path, storage_bucket, alt_text, caption, confirmed, deleted_at, created_at, quarantine_reason, quarantined_at, reviewed_by, reviewed_at, user_group_id, source_platform, source_photographer, source_photographer_url, source_license, source_license_url, source_photo_id, rejected_at, flagged, missing_at, provenance FROM media WHERE storage_path = $1 AND deleted_at IS NULL
 `
 
 func (q *Queries) GetMediaByStoragePath(ctx context.Context, storagePath string) (Medium, error) {
@@ -475,6 +478,7 @@ func (q *Queries) GetMediaByStoragePath(ctx context.Context, storagePath string)
 		&i.RejectedAt,
 		&i.Flagged,
 		&i.MissingAt,
+		&i.Provenance,
 	)
 	return i, err
 }
@@ -582,9 +586,9 @@ func (q *Queries) HardDeleteMedia(ctx context.Context, id pgtype.UUID) (int64, e
 const insertMedia = `-- name: InsertMedia :one
 
 
-INSERT INTO media (uploader_user_id, original_filename, mime_type, file_size_bytes, storage_path, storage_bucket, source_platform, source_photographer, source_photographer_url, source_license, source_license_url, source_photo_id) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+INSERT INTO media (uploader_user_id, original_filename, mime_type, file_size_bytes, storage_path, storage_bucket, source_platform, source_photographer, source_photographer_url, source_license, source_license_url, source_photo_id, provenance) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, COALESCE($13, '{}'::jsonb))
 
-RETURNING id, uploader_user_id, original_filename, mime_type, file_size_bytes, width_px, height_px, duration_secs, storage_path, storage_bucket, alt_text, caption, confirmed, deleted_at, created_at, quarantine_reason, quarantined_at, reviewed_by, reviewed_at, user_group_id, source_platform, source_photographer, source_photographer_url, source_license, source_license_url, source_photo_id, rejected_at, flagged, missing_at
+RETURNING id, uploader_user_id, original_filename, mime_type, file_size_bytes, width_px, height_px, duration_secs, storage_path, storage_bucket, alt_text, caption, confirmed, deleted_at, created_at, quarantine_reason, quarantined_at, reviewed_by, reviewed_at, user_group_id, source_platform, source_photographer, source_photographer_url, source_license, source_license_url, source_photo_id, rejected_at, flagged, missing_at, provenance
 `
 
 type InsertMediaParams struct {
@@ -600,6 +604,7 @@ type InsertMediaParams struct {
 	SourceLicense         *string     `json:"source_license"`
 	SourceLicenseUrl      *string     `json:"source_license_url"`
 	SourcePhotoID         *string     `json:"source_photo_id"`
+	Provenance            interface{} `json:"provenance"`
 }
 
 // Media system queries (Section 34).
@@ -621,6 +626,7 @@ func (q *Queries) InsertMedia(ctx context.Context, arg InsertMediaParams) (Mediu
 		arg.SourceLicense,
 		arg.SourceLicenseUrl,
 		arg.SourcePhotoID,
+		arg.Provenance,
 	)
 	var i Medium
 	err := row.Scan(
@@ -653,12 +659,13 @@ func (q *Queries) InsertMedia(ctx context.Context, arg InsertMediaParams) (Mediu
 		&i.RejectedAt,
 		&i.Flagged,
 		&i.MissingAt,
+		&i.Provenance,
 	)
 	return i, err
 }
 
 const listMedia = `-- name: ListMedia :many
-SELECT id, uploader_user_id, original_filename, mime_type, file_size_bytes, width_px, height_px, duration_secs, storage_path, storage_bucket, alt_text, caption, confirmed, deleted_at, created_at, quarantine_reason, quarantined_at, reviewed_by, reviewed_at, user_group_id, source_platform, source_photographer, source_photographer_url, source_license, source_license_url, source_photo_id, rejected_at, flagged, missing_at FROM media
+SELECT id, uploader_user_id, original_filename, mime_type, file_size_bytes, width_px, height_px, duration_secs, storage_path, storage_bucket, alt_text, caption, confirmed, deleted_at, created_at, quarantine_reason, quarantined_at, reviewed_by, reviewed_at, user_group_id, source_platform, source_photographer, source_photographer_url, source_license, source_license_url, source_photo_id, rejected_at, flagged, missing_at, provenance FROM media
 WHERE deleted_at IS NULL AND missing_at IS NULL
 ORDER BY created_at DESC
 LIMIT $2 OFFSET $1
@@ -708,6 +715,7 @@ func (q *Queries) ListMedia(ctx context.Context, arg ListMediaParams) ([]Medium,
 			&i.RejectedAt,
 			&i.Flagged,
 			&i.MissingAt,
+			&i.Provenance,
 		); err != nil {
 			return nil, err
 		}
@@ -720,7 +728,7 @@ func (q *Queries) ListMedia(ctx context.Context, arg ListMediaParams) ([]Medium,
 }
 
 const listMediaByType = `-- name: ListMediaByType :many
-SELECT id, uploader_user_id, original_filename, mime_type, file_size_bytes, width_px, height_px, duration_secs, storage_path, storage_bucket, alt_text, caption, confirmed, deleted_at, created_at, quarantine_reason, quarantined_at, reviewed_by, reviewed_at, user_group_id, source_platform, source_photographer, source_photographer_url, source_license, source_license_url, source_photo_id, rejected_at, flagged, missing_at FROM media
+SELECT id, uploader_user_id, original_filename, mime_type, file_size_bytes, width_px, height_px, duration_secs, storage_path, storage_bucket, alt_text, caption, confirmed, deleted_at, created_at, quarantine_reason, quarantined_at, reviewed_by, reviewed_at, user_group_id, source_platform, source_photographer, source_photographer_url, source_license, source_license_url, source_photo_id, rejected_at, flagged, missing_at, provenance FROM media
 WHERE mime_type LIKE $1 || '%' AND deleted_at IS NULL AND missing_at IS NULL
 ORDER BY created_at DESC
 LIMIT $3 OFFSET $2
@@ -771,6 +779,7 @@ func (q *Queries) ListMediaByType(ctx context.Context, arg ListMediaByTypeParams
 			&i.RejectedAt,
 			&i.Flagged,
 			&i.MissingAt,
+			&i.Provenance,
 		); err != nil {
 			return nil, err
 		}
@@ -784,7 +793,7 @@ func (q *Queries) ListMediaByType(ctx context.Context, arg ListMediaByTypeParams
 
 const listMediaByUploader = `-- name: ListMediaByUploader :many
 
-SELECT id, uploader_user_id, original_filename, mime_type, file_size_bytes, width_px, height_px, duration_secs, storage_path, storage_bucket, alt_text, caption, confirmed, deleted_at, created_at, quarantine_reason, quarantined_at, reviewed_by, reviewed_at, user_group_id, source_platform, source_photographer, source_photographer_url, source_license, source_license_url, source_photo_id, rejected_at, flagged, missing_at FROM media
+SELECT id, uploader_user_id, original_filename, mime_type, file_size_bytes, width_px, height_px, duration_secs, storage_path, storage_bucket, alt_text, caption, confirmed, deleted_at, created_at, quarantine_reason, quarantined_at, reviewed_by, reviewed_at, user_group_id, source_platform, source_photographer, source_photographer_url, source_license, source_license_url, source_photo_id, rejected_at, flagged, missing_at, provenance FROM media
 WHERE uploader_user_id = $1 AND deleted_at IS NULL AND missing_at IS NULL
 ORDER BY created_at DESC
 LIMIT $3 OFFSET $2
@@ -838,6 +847,7 @@ func (q *Queries) ListMediaByUploader(ctx context.Context, arg ListMediaByUpload
 			&i.RejectedAt,
 			&i.Flagged,
 			&i.MissingAt,
+			&i.Provenance,
 		); err != nil {
 			return nil, err
 		}
@@ -899,7 +909,7 @@ func (q *Queries) ListMediaDeletedForCleanup(ctx context.Context, arg ListMediaD
 
 const listMediaFiltered = `-- name: ListMediaFiltered :many
 
-SELECT id, uploader_user_id, original_filename, mime_type, file_size_bytes, width_px, height_px, duration_secs, storage_path, storage_bucket, alt_text, caption, confirmed, deleted_at, created_at, quarantine_reason, quarantined_at, reviewed_by, reviewed_at, user_group_id, source_platform, source_photographer, source_photographer_url, source_license, source_license_url, source_photo_id, rejected_at, flagged, missing_at FROM media
+SELECT id, uploader_user_id, original_filename, mime_type, file_size_bytes, width_px, height_px, duration_secs, storage_path, storage_bucket, alt_text, caption, confirmed, deleted_at, created_at, quarantine_reason, quarantined_at, reviewed_by, reviewed_at, user_group_id, source_platform, source_photographer, source_photographer_url, source_license, source_license_url, source_photo_id, rejected_at, flagged, missing_at, provenance FROM media
 WHERE (
  CASE $1::text
  WHEN 'only' THEN deleted_at IS NOT NULL
@@ -998,6 +1008,7 @@ func (q *Queries) ListMediaFiltered(ctx context.Context, arg ListMediaFilteredPa
 			&i.RejectedAt,
 			&i.Flagged,
 			&i.MissingAt,
+			&i.Provenance,
 		); err != nil {
 			return nil, err
 		}
@@ -1100,7 +1111,7 @@ func (q *Queries) ListMediaForScanning(ctx context.Context) ([]ListMediaForScann
 }
 
 const listMediaFromOrgPublicPosts = `-- name: ListMediaFromOrgPublicPosts :many
-SELECT m.id, m.uploader_user_id, m.original_filename, m.mime_type, m.file_size_bytes, m.width_px, m.height_px, m.duration_secs, m.storage_path, m.storage_bucket, m.alt_text, m.caption, m.confirmed, m.deleted_at, m.created_at, m.quarantine_reason, m.quarantined_at, m.reviewed_by, m.reviewed_at, m.user_group_id, m.source_platform, m.source_photographer, m.source_photographer_url, m.source_license, m.source_license_url, m.source_photo_id, m.rejected_at, m.flagged, m.missing_at FROM media m
+SELECT m.id, m.uploader_user_id, m.original_filename, m.mime_type, m.file_size_bytes, m.width_px, m.height_px, m.duration_secs, m.storage_path, m.storage_bucket, m.alt_text, m.caption, m.confirmed, m.deleted_at, m.created_at, m.quarantine_reason, m.quarantined_at, m.reviewed_by, m.reviewed_at, m.user_group_id, m.source_platform, m.source_photographer, m.source_photographer_url, m.source_license, m.source_license_url, m.source_photo_id, m.rejected_at, m.flagged, m.missing_at, m.provenance FROM media m
 WHERE m.deleted_at IS NULL
  AND m.missing_at IS NULL
  AND m.confirmed = true
@@ -1163,6 +1174,7 @@ func (q *Queries) ListMediaFromOrgPublicPosts(ctx context.Context, arg ListMedia
 			&i.RejectedAt,
 			&i.Flagged,
 			&i.MissingAt,
+			&i.Provenance,
 		); err != nil {
 			return nil, err
 		}
@@ -1175,7 +1187,7 @@ func (q *Queries) ListMediaFromOrgPublicPosts(ctx context.Context, arg ListMedia
 }
 
 const listMediaFromPublicPostsByUser = `-- name: ListMediaFromPublicPostsByUser :many
-SELECT m.id, m.uploader_user_id, m.original_filename, m.mime_type, m.file_size_bytes, m.width_px, m.height_px, m.duration_secs, m.storage_path, m.storage_bucket, m.alt_text, m.caption, m.confirmed, m.deleted_at, m.created_at, m.quarantine_reason, m.quarantined_at, m.reviewed_by, m.reviewed_at, m.user_group_id, m.source_platform, m.source_photographer, m.source_photographer_url, m.source_license, m.source_license_url, m.source_photo_id, m.rejected_at, m.flagged, m.missing_at FROM media m
+SELECT m.id, m.uploader_user_id, m.original_filename, m.mime_type, m.file_size_bytes, m.width_px, m.height_px, m.duration_secs, m.storage_path, m.storage_bucket, m.alt_text, m.caption, m.confirmed, m.deleted_at, m.created_at, m.quarantine_reason, m.quarantined_at, m.reviewed_by, m.reviewed_at, m.user_group_id, m.source_platform, m.source_photographer, m.source_photographer_url, m.source_license, m.source_license_url, m.source_photo_id, m.rejected_at, m.flagged, m.missing_at, m.provenance FROM media m
 WHERE m.deleted_at IS NULL
  AND m.missing_at IS NULL
  AND m.confirmed = true
@@ -1243,6 +1255,7 @@ func (q *Queries) ListMediaFromPublicPostsByUser(ctx context.Context, arg ListMe
 			&i.RejectedAt,
 			&i.Flagged,
 			&i.MissingAt,
+			&i.Provenance,
 		); err != nil {
 			return nil, err
 		}
@@ -1466,7 +1479,7 @@ func (q *Queries) RejectQuarantinedMedia(ctx context.Context, arg RejectQuaranti
 }
 
 const searchMedia = `-- name: SearchMedia :many
-SELECT id, uploader_user_id, original_filename, mime_type, file_size_bytes, width_px, height_px, duration_secs, storage_path, storage_bucket, alt_text, caption, confirmed, deleted_at, created_at, quarantine_reason, quarantined_at, reviewed_by, reviewed_at, user_group_id, source_platform, source_photographer, source_photographer_url, source_license, source_license_url, source_photo_id, rejected_at, flagged, missing_at FROM media
+SELECT id, uploader_user_id, original_filename, mime_type, file_size_bytes, width_px, height_px, duration_secs, storage_path, storage_bucket, alt_text, caption, confirmed, deleted_at, created_at, quarantine_reason, quarantined_at, reviewed_by, reviewed_at, user_group_id, source_platform, source_photographer, source_photographer_url, source_license, source_license_url, source_photo_id, rejected_at, flagged, missing_at, provenance FROM media
 WHERE deleted_at IS NULL AND missing_at IS NULL
  AND (original_filename ILIKE '%' || $1 || '%'
  OR alt_text ILIKE '%' || $1 || '%'
@@ -1520,6 +1533,7 @@ func (q *Queries) SearchMedia(ctx context.Context, arg SearchMediaParams) ([]Med
 			&i.RejectedAt,
 			&i.Flagged,
 			&i.MissingAt,
+			&i.Provenance,
 		); err != nil {
 			return nil, err
 		}

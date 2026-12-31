@@ -2,6 +2,7 @@ package media
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -952,6 +953,18 @@ func (s *Service) DirectUpload(ctx context.Context, uploaderID pgtype.UUID, file
 // tasks, IngestionMember for user-directed ingestion (agent media.ingest_url)
 // where the admin-configured member-upload restrictions additionally bind.
 func (s *Service) StoreFromBytes(ctx context.Context, uploaderID pgtype.UUID, data []byte, filename string, attribution *MediaAttribution, policy IngestionPolicy) (pgtype.UUID, error) {
+	return s.storeFromBytesProvenance(ctx, uploaderID, data, filename, attribution, policy, nil)
+}
+
+// StoreFromBytesWithProvenance is StoreFromBytes plus machine provenance
+// for non-stock imagery (spec 2026-12-31-content-imagery §4): screenshot
+// and generated assets carry their capture/generation metadata in the
+// media.provenance jsonb. Nil provenance writes the empty bag default.
+func (s *Service) StoreFromBytesWithProvenance(ctx context.Context, uploaderID pgtype.UUID, data []byte, filename string, attribution *MediaAttribution, policy IngestionPolicy, provenance json.RawMessage) (pgtype.UUID, error) {
+	return s.storeFromBytesProvenance(ctx, uploaderID, data, filename, attribution, policy, provenance)
+}
+
+func (s *Service) storeFromBytesProvenance(ctx context.Context, uploaderID pgtype.UUID, data []byte, filename string, attribution *MediaAttribution, policy IngestionPolicy, provenance json.RawMessage) (pgtype.UUID, error) {
 	if len(data) == 0 {
 		return pgtype.UUID{}, errors.New("data is empty")
 	}
@@ -1039,6 +1052,9 @@ func (s *Service) StoreFromBytes(ctx context.Context, uploaderID pgtype.UUID, da
 		params.SourceLicense = &attribution.SourceLicense
 		params.SourceLicenseUrl = &attribution.SourceLicenseURL
 		params.SourcePhotoID = &attribution.SourcePhotoID
+	}
+	if len(provenance) > 0 {
+		params.Provenance = provenance
 	}
 
 	m, err := s.store.InsertMedia(ctx, params)

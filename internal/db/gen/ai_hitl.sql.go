@@ -270,9 +270,10 @@ func (q *Queries) InsertAIToolUsage(ctx context.Context, arg InsertAIToolUsagePa
 const insertAIUsageLog = `-- name: InsertAIUsageLog :exec
 INSERT INTO ai_usage_log
     (user_id, provider, model, task_type,
-     prompt_tokens, completion_tokens, total_tokens, cost_usd, request_ref)
+     prompt_tokens, completion_tokens, total_tokens, cost_usd, request_ref, meta)
 VALUES ($1, $2, $3, $4,
-     $5, $6, $7, CAST($8 AS float8), $9)
+     $5, $6, $7, CAST($8 AS float8), $9,
+     COALESCE($10, '{}'::jsonb))
 `
 
 type InsertAIUsageLogParams struct {
@@ -285,6 +286,7 @@ type InsertAIUsageLogParams struct {
 	TotalTokens      int32       `json:"total_tokens"`
 	CostUsd          float64     `json:"cost_usd"`
 	RequestRef       *string     `json:"request_ref"`
+	Meta             interface{} `json:"meta"`
 }
 
 func (q *Queries) InsertAIUsageLog(ctx context.Context, arg InsertAIUsageLogParams) error {
@@ -298,6 +300,7 @@ func (q *Queries) InsertAIUsageLog(ctx context.Context, arg InsertAIUsageLogPara
 		arg.TotalTokens,
 		arg.CostUsd,
 		arg.RequestRef,
+		arg.Meta,
 	)
 	return err
 }

@@ -68,9 +68,10 @@ ORDER BY total_cost_usd DESC;
 -- name: InsertAIUsageLog :exec
 INSERT INTO ai_usage_log
     (user_id, provider, model, task_type,
-     prompt_tokens, completion_tokens, total_tokens, cost_usd, request_ref)
+     prompt_tokens, completion_tokens, total_tokens, cost_usd, request_ref, meta)
 VALUES (@user_id, @provider, @model, @task_type,
-     @prompt_tokens, @completion_tokens, @total_tokens, CAST(@cost_usd AS float8), @request_ref);
+     @prompt_tokens, @completion_tokens, @total_tokens, CAST(@cost_usd AS float8), @request_ref,
+     COALESCE(@meta, '{}'::jsonb));
 
 -- name: InsertAIToolUsage :exec
 INSERT INTO ai_tool_usage (tool_id, user_id, tokens_used, cost_cents)

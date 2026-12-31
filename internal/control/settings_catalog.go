@@ -268,6 +268,8 @@ var settingsCatalog = map[string]settingMeta{
 	"ai.history_window":            {Type: "int", DefaultValue: "20", Description: "Max prior messages loaded into the unified chat prompt (ADR-130).", Panel: "control"},
 	"ai.conversation_title_length": {Type: "int", DefaultValue: "80", Description: "Chars of first user message used as auto-title for a new ai_conversations row (ADR-130).", Panel: "control"},
 	"ai.provider_cost_overrides":   {Type: "json", DefaultValue: "", Description: `Per-provider/model price overrides. Keys are "provider" or "provider.model" (e.g. "xiaomi.mimo-v2-flash"), values are USD per 1,000 tokens.`, Panel: "control"},
+	"ai.image_pricing_overrides":   {Type: "json", DefaultValue: "", Description: `Per-image generation pricing (spec 2026-12-31 §6.2). Keys are "provider.model", values are objects mapping "size.quality" (or "default") to USD per image — e.g. {"openai.gpt-image-1": {"1024x1024.high": 0.19, "default": 0.04}}.`, Panel: "control"},
+	"ai.image_generation.cost_per_image_usd": {Type: "float", DefaultValue: "0.05", Min: 0, Description: "Fallback per-image cost in USD when ai.image_pricing_overrides has no matching entry.", Panel: "control"},
 	// AI Humanization — injects natural-language style instructions into every
 	// AI generation surface (generate, chat, assist, persona/studio drafts).
 	// Gated by the ai.humanize.manage RBAC node for the admin toggle; users
@@ -311,6 +313,14 @@ var settingsCatalog = map[string]settingMeta{
 	"media.max_upload_mb":          {Type: "int", DefaultValue: "50", Description: "Max file size in MB.", Panel: "admin"},
 	"media.allowed_video_types":    {Type: "csv", DefaultValue: "mp4,webm,mov", Description: "Allowed video MIME extensions.", Panel: "admin"},
 	"media.deleted_retention_days": {Type: "int", DefaultValue: "30", Description: "Days a soft-deleted media row and its storage object are retained before the media:cleanup_deleted sweep purges them.", Panel: "control"},
+
+	// Editorial screenshot capture (spec 2026-12-31-content-imagery §5.2) —
+	// the render service's POST /screenshot contract backs media.capture_screenshot
+	// and the composer screenshot leg. Empty service URL falls back to
+	// intel.render.service_url; both empty = capture unavailable.
+	"media.screenshot.service_url": {Type: "string", DefaultValue: "", Description: "Render service base URL for editorial page captures (POST /screenshot). Empty falls back to intel.render.service_url; both empty disables capture.", Panel: "control"},
+	"media.screenshot.auth_token":  {Type: "string", DefaultValue: "", Sensitive: true, Description: "Bearer token matching the render service's RENDER_AUTH_TOKEN for capture requests.", Panel: "control"},
+	"media.screenshot.timeout_ms":  {Type: "int", DefaultValue: "30000", Min: 1000, Description: "Per-capture timeout ceiling in milliseconds for editorial screenshots.", Panel: "control"},
 
 	// Edge CDN (ADR-134) — provider-pluggable edge cache: publish-time purge,
 	// provider country headers for geoip fallback, and cache-tag emission.
@@ -604,6 +614,7 @@ var settingsCatalog = map[string]settingMeta{
 	"studio.auto_publish_types":         {Type: "csv", DefaultValue: "", Description: "Content types that skip review (empty = all reviewed).", Panel: "control"},
 	"studio.default_persona_id":         {Type: "string", DefaultValue: "", Description: "Pre-selected persona UUID in new-job form.", Panel: "control"},
 	"studio.auto_promote_intel_records": {Type: "bool", DefaultValue: "false", Description: "When true, high-confidence intel_records are automatically promoted to Studio jobs for editorial generation (ADR-076 Amendment 1).", Panel: "control"},
+	"compose.imagery_chain":             {Type: "json", DefaultValue: "", Description: `Composition imagery leg ordering per entity type (spec 2026-12-31 §8.1). JSON map of entity type → ordered legs, e.g. {"guide": ["screenshot","stock","generated"], "default": ["stock"]}. Empty uses the built-in defaults (screenshot-first for instructional types).`, Panel: "control"},
 
 	// Participation Orchestration (§76, ADR-077)
 	"participation.enabled":              {Type: "bool", DefaultValue: "true", Description: "Global kill-switch for all persona activity.", Panel: "control"},

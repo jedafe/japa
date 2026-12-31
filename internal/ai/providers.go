@@ -508,6 +508,25 @@ func NewProviderFromConfig(cfg ProviderConfig, apiKey string) (Provider, error) 
 		p := NewPerplexityProvider(cfg.Name, apiKey, cfg.BaseURL, cfg.Model)
 
 		return p, nil
+	case OpenAIImagesProviderType:
+		// OpenAI Images API (gpt-image-1 family) — image-only backend for
+		// the image_generation category (spec 2026-12-31 §6.1). Restricted
+		// to that category exactly as typesafe is restricted to judgment
+		// categories: never chat, content generation, embedding,
+		// extraction, or classification.
+		if err := validateImageProviderCategories(cfg); err != nil {
+			return nil, err
+		}
+
+		if cfg.BaseURL != "" {
+			if err := validateEndpointAllowHTTP(cfg.BaseURL); err != nil {
+				return nil, fmt.Errorf("ai: invalid base URL for openai-images provider: %w", err)
+			}
+		}
+
+		p := NewOpenAIImagesProvider(cfg.Name, apiKey, cfg.BaseURL, cfg.Model)
+
+		return p, nil
 	case TypeSafeProviderType:
 		// TypeSafe Jev / compatible System One endpoint — typed judgments only,
 		// not generative chat. Base URL defaults to https://api.typesafe.ai and
@@ -687,6 +706,23 @@ func validateSystemOneProviderCategories(cfg ProviderConfig) error {
 	return nil
 }
 
+// validateImageProviderCategories restricts image-only provider types to
+// the image_generation category — they cannot serve prompt/chat dispatch
+// and must never be chained into generative categories.
+func validateImageProviderCategories(cfg ProviderConfig) error {
+	if cfg.ProviderType != OpenAIImagesProviderType {
+		return nil
+	}
+
+	for _, cat := range cfg.Categories {
+		if cat != "image_generation" {
+			return fmt.Errorf("invalid category %q for provider_type %q: image-only providers support image_generation only", cat, cfg.ProviderType)
+		}
+	}
+
+	return nil
+}
+
 // ValidateProviderConfig checks a provider config before it is persisted —
 // catches configs that would persist fine but silently degrade dispatches
 // at runtime (missing key, bad base_url). apiKey is the plaintext key being
@@ -728,6 +764,10 @@ func ValidateProviderConfig(cfg ProviderConfig, apiKey string) error {
 		return err
 	}
 
+	if err := validateImageProviderCategories(cfg); err != nil {
+		return err
+	}
+
 	// A base URL is only meaningful for types that consume it — xiaomi
 	// ignores it entirely — but validating when set keeps typos out of the
 	// row regardless of type.
@@ -766,6 +806,7 @@ func SupportedProviderTypes() []string {
 		CodexCliProviderType,
 		DevinCliProviderType,
 		TypeSafeProviderType,
+		OpenAIImagesProviderType,
 	}
 }
 
@@ -780,6 +821,7 @@ func SupportedAICategories() []string {
 		"content_generation",
 		"embedding",
 		"extraction",
+		"image_generation",
 		"moderation",
 	}
 }

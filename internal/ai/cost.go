@@ -125,3 +125,89 @@ func (e *CostEstimator) loadProviderCostOverrides(ctx context.Context) map[strin
 
 	return overrides
 }
+
+// defaultCostPerImageUSD is the fallback per-image generation price when
+// neither ai.image_pricing_overrides nor ai.image_generation.cost_per_image_usd
+// is configured — deliberately mid-range for current image models so cost
+// monitoring is neither blind nor alarmist (spec 2026-12-31 §6.2).
+const defaultCostPerImageUSD = 0.05
+
+// EstimateImageCost returns the USD cost for count images generated at the
+// given size/quality. Token pricing does not apply to image generation —
+// providers price per image — so cost_usd in the usage row is populated
+// from this lookup instead and the token columns stay zero.
+//
+// Resolution order (most specific wins):
+//  1. ai.image_pricing_overrides["provider.model"]["size.quality"]
+//  2. ai.image_pricing_overrides["provider.model"]["default"]
+//  3. ai.image_generation.cost_per_image_usd
+//  4. defaultCostPerImageUSD
+func (e *CostEstimator) EstimateImageCost(ctx context.Context, provider, model, size, quality string, count int) float64 {
+	if count <= 0 {
+		return 0
+	}
+
+	return float64(count) * e.pricePerImage(ctx, provider, model, size, quality)
+}
+
+func (e *CostEstimator) pricePerImage(ctx context.Context, provider, model, size, quality string) float64 {
+	if e.settings == nil {
+		return defaultCostPerImageUSD
+	}
+
+	if provider != "" && model != "" {
+		pricing := e.loadImagePricingOverrides(ctx)
+
+		if table, ok := pricing[provider+"."+model]; ok {
+			if size != "" && quality != "" {
+				if v, ok := table[size+"."+quality]; ok && v >= 0 {
+					return v
+				}
+			}
+
+			if v, ok := table["default"]; ok && v >= 0 {
+				return v
+			}
+		}
+	}
+
+	return e.settings.GetFloatOr(ctx, "ai.image_generation.cost_per_image_usd", defaultCostPerImageUSD)
+}
+
+// loadImagePricingOverrides parses the ai.image_pricing_overrides JSON map:
+// keys are "provider.model", values objects mapping "size.quality" or
+// "default" to USD per image.
+func (e *CostEstimator) loadImagePricingOverrides(ctx context.Context) map[string]map[string]float64 {
+	raw := e.settings.GetStringOr(ctx, "ai.image_pricing_overrides", "{}")
+	if raw == "" {
+		raw = "{}"
+	}
+
+	var out map[string]map[string]any
+	if err := json.Unmarshal([]byte(raw), &out); err != nil {
+		slog.Warn("ai: failed to parse ai.image_pricing_overrides", "error", err)
+		return nil
+	}
+
+	pricing := make(map[string]map[string]float64, len(out))
+
+	for key, table := range out {
+		entry := make(map[string]float64, len(table))
+
+		for sub, v := range table {
+			switch n := v.(type) {
+			case float64:
+				entry[sub] = n
+			case string:
+				f, err := strconv.ParseFloat(n, 64)
+				if err == nil {
+					entry[sub] = f
+				}
+			}
+		}
+
+		pricing[key] = entry
+	}
+
+	return pricing
+}

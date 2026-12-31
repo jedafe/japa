@@ -640,6 +640,7 @@ type AiUsageLog struct {
 	CostUsd          pgtype.Numeric     `json:"cost_usd"`
 	RequestRef       *string            `json:"request_ref"`
 	CreatedAt        pgtype.Timestamptz `json:"created_at"`
+	Meta             json.RawMessage    `json:"meta"`
 }
 
 type ApiKey struct {
@@ -3049,6 +3050,7 @@ type Medium struct {
 	RejectedAt    pgtype.Timestamptz `json:"rejected_at"`
 	Flagged       bool               `json:"flagged"`
 	MissingAt     pgtype.Timestamptz `json:"missing_at"`
+	Provenance    json.RawMessage    `json:"provenance"`
 }
 
 type MentorApplication struct {

@@ -1,0 +1,420 @@
+package ai
+
+// Image generation capability (spec 2026-12-31-content-imagery §6) —
+// the image_generation dispatcher category, the parallel ImageGenerator
+// interface, and the first backend (openai-images, OpenAI Images API).
+//
+// Image generation does not ride the text Provider chat contract: the
+// category exists so provider rows/chains/priority/breakers work through
+// the standard machinery, but generation dispatch type-asserts chain
+// members to ImageGenerator. Image-only providers report
+// SupportsGenerativeDispatch() == false so a misconfigured row is never
+// mistaken for a prompt/chat provider.
+
+import (
+	"bytes"
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"net/http"
+	"strings"
+	"time"
+)
+
+// OpenAIImagesProviderType is the provider_type for the OpenAI Images API
+// backend (gpt-image-1 family). Restricted to the image_generation
+// category exactly as typesafe is restricted to judgment categories.
+const OpenAIImagesProviderType = "openai-images"
+
+// ImageGenerationMaxCount caps images per generation call (spec §7 —
+// cost control for metered generation).
+const ImageGenerationMaxCount = 4
+
+// ImageGenerationRequest is one provider-neutral generation call.
+type ImageGenerationRequest struct {
+	Prompt  string
+	Size    string // "1024x1024" default; provider-validated set
+	Quality string // "low" | "medium" | "high" — mapped per provider
+	Count   int    // 1..ImageGenerationMaxCount
+	Model   string // empty = provider default
+}
+
+// GeneratedImage is one image in a generation result.
+type GeneratedImage struct {
+	PNGBytes []byte
+	MIMEType string
+	Width    int
+	Height   int
+}
+
+// ImageGenerationResult is the provider-neutral generation output.
+type ImageGenerationResult struct {
+	Images        []GeneratedImage
+	RevisedPrompt string
+	Provider      string
+	Model         string
+}
+
+// ImageGenerator is the parallel image-generation contract. Providers
+// implementing it are eligible for DispatchImage.
+type ImageGenerator interface {
+	GenerateImage(ctx context.Context, req ImageGenerationRequest) (ImageGenerationResult, error)
+}
+
+// ---------------------------------------------------------------------------
+// OpenAI Images API backend
+// ---------------------------------------------------------------------------
+
+// OpenAIImagesProvider implements Provider (inert — image-only) plus
+// ImageGenerator against the OpenAI Images API. Base URL follows the
+// OpenAI-compatible convention: https://api.openai.com/v1.
+type OpenAIImagesProvider struct {
+	name       string
+	baseURL    string
+	apiKey     string
+	model      string
+	httpClient *http.Client
+}
+
+// NewOpenAIImagesProvider constructs the images backend. model defaults
+// to gpt-image-1 when empty.
+func NewOpenAIImagesProvider(name, apiKey, baseURL, model string) *OpenAIImagesProvider {
+	if baseURL == "" {
+		baseURL = "https://api.openai.com/v1"
+	}
+
+	if model == "" {
+		model = "gpt-image-1"
+	}
+
+	return &OpenAIImagesProvider{
+		name:       name,
+		baseURL:    strings.TrimRight(baseURL, "/"),
+		apiKey:     apiKey,
+		model:      model,
+		httpClient: &http.Client{Timeout: 120 * time.Second},
+	}
+}
+
+// Name implements Provider.
+func (p *OpenAIImagesProvider) Name() string {
+	if p.name != "" {
+		return p.name
+	}
+
+	return "openai-images"
+}
+
+// SupportsGenerativeDispatch reports that this provider must never serve
+// prompt/chat dispatch — it is image-only by construction.
+func (p *OpenAIImagesProvider) SupportsGenerativeDispatch() bool {
+	return false
+}
+
+// Send implements Provider as an honest incapability — the images backend
+// is dispatched through DispatchImage only.
+func (p *OpenAIImagesProvider) Send(ctx context.Context, req Request) (Response, error) {
+	return Response{}, errors.New("openai-images: image-only provider — dispatch through image_generation")
+}
+
+// ChatWithTools implements Provider as unsupported.
+func (p *OpenAIImagesProvider) ChatWithTools(ctx context.Context, req ChatWithToolsRequest) (ChatWithToolsResponse, error) {
+	return ChatWithToolsResponse{}, ErrFunctionCallingUnsupported
+}
+
+// VerifyWebhookSignature implements Provider — the Images API is
+// synchronous; there are no webhooks to verify.
+func (p *OpenAIImagesProvider) VerifyWebhookSignature(payload []byte, sig string) error {
+	return errors.New("openai-images: webhooks unsupported")
+}
+
+// Models implements Provider — the admin model picker catalog.
+func (p *OpenAIImagesProvider) Models() []ModelInfo {
+	return []ModelInfo{{ID: p.model, Label: p.model}}
+}
+
+// FetchModels implements Provider — the images API shares the platform
+// /models endpoint, so discovery works like any OpenAI-compatible backend.
+func (p *OpenAIImagesProvider) FetchModels(ctx context.Context) ([]ModelInfo, error) {
+	if p.apiKey == "" {
+		return nil, errors.New("openai-images: API key not configured")
+	}
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, p.baseURL+"/models", nil)
+	if err != nil {
+		return nil, err
+	}
+
+	req.Header.Set("Authorization", "Bearer "+p.apiKey)
+
+	resp, err := p.httpClient.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("openai-images: models endpoint status %d", resp.StatusCode)
+	}
+
+	var out struct {
+		Data []struct {
+			ID string `json:"id"`
+		} `json:"data"`
+	}
+
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 4<<20)).Decode(&out); err != nil {
+		return nil, err
+	}
+
+	models := make([]ModelInfo, 0, len(out.Data))
+	for _, m := range out.Data {
+		if strings.Contains(m.ID, "image") {
+			models = append(models, ModelInfo{ID: m.ID, Label: m.ID})
+		}
+	}
+
+	return models, nil
+}
+
+// openAIImageSizes / openAIImageQualities are the gpt-image-1 contract
+// surface. "auto" is provider-native delegation and accepted for both.
+var openAIImageSizes = map[string]bool{
+	"1024x1024": true,
+	"1536x1024": true,
+	"1024x1536": true,
+	"auto":      true,
+}
+
+var openAIImageQualities = map[string]bool{
+	"low":    true,
+	"medium": true,
+	"high":   true,
+	"auto":   true,
+}
+
+type openAIImageRequest struct {
+	Model    string `json:"model"`
+	Prompt   string `json:"prompt"`
+	N        int    `json:"n"`
+	Size     string `json:"size"`
+	Quality  string `json:"quality,omitempty"`
+}
+
+type openAIImageResponse struct {
+	Data []struct {
+		B64JSON       string `json:"b64_json"`
+		RevisedPrompt string `json:"revised_prompt"`
+	} `json:"data"`
+	Error *struct {
+		Message string `json:"message"`
+		Type    string `json:"type"`
+	} `json:"error"`
+}
+
+// GenerateImage implements ImageGenerator against POST /images/generations.
+// gpt-image-family responses carry b64_json payloads directly — no URL
+// fetch round-trip, no expiring links.
+func (p *OpenAIImagesProvider) GenerateImage(ctx context.Context, req ImageGenerationRequest) (ImageGenerationResult, error) {
+	if p.apiKey == "" {
+		return ImageGenerationResult{}, errors.New("openai-images: API key not configured")
+	}
+
+	prompt := strings.TrimSpace(req.Prompt)
+	if prompt == "" {
+		return ImageGenerationResult{}, errors.New("openai-images: prompt is required")
+	}
+
+	size := req.Size
+	if size == "" {
+		size = "1024x1024"
+	}
+
+	if !openAIImageSizes[size] {
+		return ImageGenerationResult{}, fmt.Errorf("openai-images: unsupported size %q", size)
+	}
+
+	quality := req.Quality
+	if quality != "" && !openAIImageQualities[quality] {
+		return ImageGenerationResult{}, fmt.Errorf("openai-images: unsupported quality %q", quality)
+	}
+
+	count := req.Count
+	if count <= 0 {
+		count = 1
+	}
+
+	if count > ImageGenerationMaxCount {
+		count = ImageGenerationMaxCount
+	}
+
+	model := p.model
+	if req.Model != "" {
+		model = req.Model
+	}
+
+	body, err := json.Marshal(openAIImageRequest{
+		Model:   model,
+		Prompt:  prompt,
+		N:       count,
+		Size:    size,
+		Quality: quality,
+	})
+	if err != nil {
+		return ImageGenerationResult{}, fmt.Errorf("openai-images: marshal: %w", err)
+	}
+
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, p.baseURL+"/images/generations", bytes.NewReader(body))
+	if err != nil {
+		return ImageGenerationResult{}, fmt.Errorf("openai-images: build request: %w", err)
+	}
+
+	httpReq.Header.Set("Content-Type", "application/json")
+	httpReq.Header.Set("Authorization", "Bearer "+p.apiKey)
+
+	resp, err := p.httpClient.Do(httpReq)
+	if err != nil {
+		return ImageGenerationResult{}, fmt.Errorf("openai-images: %w", err)
+	}
+	defer resp.Body.Close()
+
+	respBody, err := io.ReadAll(io.LimitReader(resp.Body, 64<<20))
+	if err != nil {
+		return ImageGenerationResult{}, fmt.Errorf("openai-images: read: %w", err)
+	}
+
+	var out openAIImageResponse
+	if err := json.Unmarshal(respBody, &out); err != nil {
+		return ImageGenerationResult{}, fmt.Errorf("openai-images: decode: %w", err)
+	}
+
+	if resp.StatusCode != http.StatusOK {
+		return ImageGenerationResult{}, &HTTPStatusError{
+			Provider: p.Name(),
+			Op:       "images",
+			Status:   resp.StatusCode,
+			Body:     string(respBody),
+		}
+	}
+
+	if len(out.Data) == 0 {
+		return ImageGenerationResult{}, errors.New("openai-images: response carried no images")
+	}
+
+	images := make([]GeneratedImage, 0, len(out.Data))
+	revised := ""
+
+	for _, item := range out.Data {
+		if item.B64JSON == "" {
+			continue
+		}
+
+		raw, err := base64.StdEncoding.DecodeString(item.B64JSON)
+		if err != nil {
+			return ImageGenerationResult{}, fmt.Errorf("openai-images: decode image payload: %w", err)
+		}
+
+		// gpt-image generation output is PNG-encoded regardless of the
+		// request surface; the sniffing ingestion path re-verifies.
+		w, h := pngDimensions(raw)
+		images = append(images, GeneratedImage{
+			PNGBytes: raw,
+			MIMEType: "image/png",
+			Width:    w,
+			Height:   h,
+		})
+
+		if revised == "" {
+			revised = item.RevisedPrompt
+		}
+	}
+
+	if len(images) == 0 {
+		return ImageGenerationResult{}, errors.New("openai-images: response carried no decodable images")
+	}
+
+	return ImageGenerationResult{
+		Images:        images,
+		RevisedPrompt: revised,
+		Provider:      p.Name(),
+		Model:         model,
+	}, nil
+}
+
+// pngDimensions reads width/height out of the PNG IHDR header — same
+// 8-byte-signature + IHDR layout the render service parses in TypeScript.
+func pngDimensions(raw []byte) (int, int) {
+	if len(raw) < 24 {
+		return 0, 0
+	}
+
+	if string(raw[12:16]) != "IHDR" {
+		return 0, 0
+	}
+
+	w := int(raw[16])<<24 | int(raw[17])<<16 | int(raw[18])<<8 | int(raw[19])
+	h := int(raw[20])<<24 | int(raw[21])<<16 | int(raw[22])<<8 | int(raw[23])
+
+	return w, h
+}
+// ---------------------------------------------------------------------------
+// Dispatcher image dispatch
+// ---------------------------------------------------------------------------
+
+// DispatchImage dispatches one image generation through the
+// image_generation chain with the same circuit-breaker fallback posture
+// as text Dispatch: chain order, broken-provider skipping, try-next on
+// failure. Chain members without the ImageGenerator capability are
+// skipped — a misconfigured chat provider row in the category cannot
+// produce confusing prompt-contract errors.
+func (d *Dispatcher) DispatchImage(ctx context.Context, req ImageGenerationRequest) (ImageGenerationResult, error) {
+	providers := d.providersForModel("image_generation", req.Model)
+
+	if len(providers) == 0 {
+		return ImageGenerationResult{}, fmt.Errorf("%w for category %q", ErrNoProviders, "image_generation")
+	}
+
+	capable := make([]Provider, 0, len(providers))
+	for _, p := range providers {
+		if _, ok := p.(ImageGenerator); ok {
+			capable = append(capable, p)
+		}
+	}
+
+	if len(capable) == 0 {
+		return ImageGenerationResult{}, fmt.Errorf("%w for category %q with image-generation capability", ErrNoProviders, "image_generation")
+	}
+
+	chain := d.chainWithBreaker(capable)
+
+	var lastErr error
+
+	for i, p := range chain {
+		gen, _ := p.(ImageGenerator)
+
+		result, err := gen.GenerateImage(ctx, req)
+		if err == nil {
+			d.recordProviderSuccess(p.Name())
+
+			return result, nil
+		}
+
+		d.recordProviderFailure(p.Name(), err, time.Now())
+		lastErr = err
+
+		if i < len(chain)-1 {
+			slog.Error(
+				"ai image provider failed, trying next",
+				"provider", p.Name(),
+				"category", "image_generation",
+				"error", err,
+			)
+		}
+	}
+
+	return ImageGenerationResult{}, fmt.Errorf("ai: all providers for category %q failed: %w", "image_generation", lastErr)
+}
