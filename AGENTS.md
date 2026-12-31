@@ -24,6 +24,11 @@ Start per app: `cd apps/<app> && bunx vite dev --port <port>`. Backend API targe
 - Commit on `main` only; do not leave changes uncommitted or on feature branches.
 - Write concise commit messages matching the repo style (see recent `git log --oneline`).
 
+## Go formatting and lint
+
+- `.golangci.yml` enables **both `gofmt` and `gofumpt`** — plain `gofmt -w` is not sufficient. gofumpt additionally requires stdlib imports grouped separately from external ones; running only gofmt over a drifted file can sort imports into a single mixed block that gofumpt then rejects. Use `golangci-lint run --fix ./internal/<pkg>/` (it autofixes both) rather than hand-formatting.
+- The lint ratchet reports findings only on diff lines, so touching a file can surface pre-existing `goconst`/`gofumpt` drift in it — fixing that fallout is part of touching the file.
+
 ## VPS disk hygiene (shared dev VPS)
 
 The dev VPS disk filled to 100% twice — once (2026-12-18) primarily from `~/.cache/go-build` (45GB), and again (2026-12-28) mid-session from go-build cache regrowth (16GB — the hook only fires at session end) plus docker build cache (12.7GB), which broke Coolify deployments with errno=28. Remediation in place: a user-level Devin `SessionEnd` hook (`~/.config/devin/scripts/clean-go-cache.sh`) trims the go cache when it exceeds 2GB, plus a pre-existing weekly cron (`crontab -l`) as a backstop. If disk pressure recurs, check `docker system df` and `du -sh ~/.cache/go-build` first; `go clean -cache` and `docker builder prune -f` are always safe to run manually — the build cache is regenerable, it only slows the next build. Do NOT prune docker volumes blindly: they hold the live dev/production databases.
