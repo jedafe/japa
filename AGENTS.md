@@ -33,6 +33,17 @@ Start per app: `cd apps/<app> && bunx vite dev --port <port>`. Backend API targe
 
 The dev VPS disk filled to 100% twice — once (2026-12-18) primarily from `~/.cache/go-build` (45GB), and again (2026-12-28) mid-session from go-build cache regrowth (16GB — the hook only fires at session end) plus docker build cache (12.7GB), which broke Coolify deployments with errno=28. Remediation in place: a user-level Devin `SessionEnd` hook (`~/.config/devin/scripts/clean-go-cache.sh`) trims the go cache when it exceeds 2GB, plus a pre-existing weekly cron (`crontab -l`) as a backstop. If disk pressure recurs, check `docker system df` and `du -sh ~/.cache/go-build` first; `go clean -cache` and `docker builder prune -f` are always safe to run manually — the build cache is regenerable, it only slows the next build. Do NOT prune docker volumes blindly: they hold the live dev/production databases.
 
+## Container registry operations (registry.japa.to)
+
+The private registry is the dominant disk consumer on the VPS — it reached 86GB (44% of the disk) because CI pushes sha-tagged images plus a `buildcache` tag per repo and nothing was ever cleaned. Key operational facts, all hard-won on 2026-12-31:
+
+- **Never run `garbage-collect -m` on `registry:2`.** Its untagged-manifest sweep does not walk OCI image indexes (every buildx push is an index pairing the image manifest with a provenance-attestation manifest), so it deletes child manifests referenced only through tagged indexes and destroys tagged content. This caused a full registry content loss on 2026-12-31; recovery was possible only because the local docker daemon still held the pulled images, which were re-pushed byte-identical. The registry now runs `registry:3` (upgraded in the Coolify service definition, DB id 3), which was validated against a faithful replication before the upgrade.
+- **Retention is automated**: `scripts/registry_retention.py` runs from root cron Sunday 03:30 (log: `/var/log/japa-registry-retention.log`). It keeps the newest 3 sha tags per repo (age from image-config creation time — must cover the staging→production promotion lag), deletes `buildcache` tags weekly (user-approved trade: one cold CI build per repo per week caps the largest growth source), then GCs with `--delete-untagged` — mandatory, since deleting a tag leaves an untagged manifest a default GC keeps forever. It refuses to GC on any non-v3 registry image and blob-probes environment tags after every run.
+- **The registry caches blob descriptors in memory.** After any GC, restart the registry container before pushing, or pushes skip uploads of "already existing" blobs that are actually gone — producing manifests that reference missing content.
+- **Deleting a tag by digest deletes the manifest for every tag sharing that digest** — never assume one tag is affected.
+- Registry v3's GC config path is `/etc/distribution/config.yml` (v2: `/etc/docker/registry/config.yml`); the edge blocks `_catalog` but the API is fully accessible on `127.0.0.1:5000` with the `ci` credentials from root's docker config.
+- Planned but deferred: migrating registry storage to Cloudflare R2 (zero egress — the structural fit for a pull-heavy deploy pipeline, ~$1.30/month at current sizes). With retention in place the pressure is lower but the migration remains the architectural fix.
+
 ## Integration test hygiene (DB-backed tests)
 
 Two pitfalls have caused silent fixture leakage into the shared dev database —
