@@ -103,9 +103,11 @@ jobs:
               - 'bun.lock'
               - 'packages/**'
               - 'apps/docs/**'
+            render:
+              - 'services/render/**'
       - id: pick
         run: |
-          ALL='["api","main","admin","control","academy","docs"]'
+          ALL='["api","main","admin","control","academy","docs","render"]'
           case "${{ inputs.apps }}" in
             all)
               echo "apps=$ALL" >> "$GITHUB_OUTPUT";;
@@ -181,6 +183,10 @@ jobs:
             image="registry-ci.japa.to:5443/japa-$app"
             if [ "$app" = "api" ]; then
               dockerfile="Dockerfile"; appargs=""
+            elif [ "$app" = "render" ]; then
+              # env-agnostic like the api — chromium screenshot service,
+              # no PUBLIC_* build args (spec 2026-12-31-content-imagery)
+              dockerfile="services/render/Dockerfile"; appargs=""
             else
               dockerfile="apps/$app/Dockerfile"; appargs="$ARGS"
             fi
@@ -240,6 +246,17 @@ jobs:
       - name: Deploy docs
         if: contains(needs.filter.outputs.apps, 'docs')
         run: 'curl -fsS -X POST -H "Authorization: Bearer ${{ secrets.COOLIFY_TOKEN }}" "${{ secrets.COOLIFY_WEBHOOK_DOCS_STAGING }}"'
+      - name: Deploy render
+        if: contains(needs.filter.outputs.apps, 'render')
+        # No staging render service is required to exist: when
+        # COOLIFY_WEBHOOK_RENDER_STAGING is unset the build still pushes the
+        # sha/staging tags — the deploy step simply no-ops.
+        run: |
+          if [ -z "${{ secrets.COOLIFY_WEBHOOK_RENDER_STAGING }}" ]; then
+            echo "no staging render webhook configured — skipping deploy"
+          else
+            curl -fsS -X POST -H "Authorization: Bearer ${{ secrets.COOLIFY_TOKEN }}" "${{ secrets.COOLIFY_WEBHOOK_RENDER_STAGING }}"
+          fi
       - name: Record deployed SHA
         # Move the staging-deployed tag to this SHA. PATCH updates an
         # existing ref; if the tag doesn't exist yet, create it.

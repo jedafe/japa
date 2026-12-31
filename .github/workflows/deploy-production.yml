@@ -33,7 +33,7 @@ on:
 # simpler failure semantics, and in-job parallelism keeps wall time flat.
 #
 # Prod deploy webhooks live on the `production` environment's secrets:
-#   COOLIFY_WEBHOOK_API, _MAIN, _ADMIN, _CONTROL, _ACADEMY, _DOCS
+#   COOLIFY_WEBHOOK_API, _MAIN, _ADMIN, _CONTROL, _ACADEMY, _DOCS, _RENDER
 
 permissions:
   contents: read
@@ -145,8 +145,35 @@ jobs:
           done
           exit $rc
 
+  promote-render:
+    runs-on: ubuntu-latest
+    environment: production
+    outputs:
+      promoted: ${{ steps.retag.outputs.promoted }}
+    steps:
+
+      - name: Log in to the private registry
+        run: echo "${{ secrets.REGISTRY_PASSWORD }}" | docker login registry-ci.japa.to:5443 -u "${{ secrets.REGISTRY_USERNAME }}" --password-stdin
+
+      - uses: docker/setup-buildx-action@v4
+
+      - name: Retag render staging → production
+        id: retag
+        # render is env-agnostic (runtime env only) and changes rarely — the
+        # promote-commit sha tag usually does not exist for it, so the correct
+        # promotion unit is the latest staging build. Absent staging tag = render
+        # was never built; skip rather than fail.
+        run: |
+          if docker buildx imagetools inspect registry-ci.japa.to:5443/japa-render:staging >/dev/null 2>&1; then
+            docker buildx imagetools create               --tag registry-ci.japa.to:5443/japa-render:production               registry-ci.japa.to:5443/japa-render:staging
+            echo "promoted=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "no japa-render:staging tag — nothing to promote"
+            echo "promoted=false" >> "$GITHUB_OUTPUT"
+          fi
+
   deploy-production:
-    needs: [promote-api, build-frontends]
+    needs: [promote-api, promote-render, build-frontends]
     # always(): in api_only mode build-frontends is *skipped*, and GitHub skips
     # downstream jobs whose needs did not run unless the condition opts out.
     if: always() && needs.promote-api.result == 'success' && (inputs.api_only || needs.build-frontends.result == 'success')
@@ -155,6 +182,15 @@ jobs:
     steps:
       - name: Deploy api
         run: 'curl -fsS -X POST -H "Authorization: Bearer ${{ secrets.COOLIFY_TOKEN }}" "${{ secrets.COOLIFY_WEBHOOK_API }}"'
+
+      - name: Deploy render
+        if: needs.promote-render.outputs.promoted == 'true'
+        run: |
+          if [ -z "${{ secrets.COOLIFY_WEBHOOK_RENDER }}" ]; then
+            echo "no production render webhook configured — skipping deploy"
+          else
+            curl -fsS -X POST -H "Authorization: Bearer ${{ secrets.COOLIFY_TOKEN }}" "${{ secrets.COOLIFY_WEBHOOK_RENDER }}"
+          fi
 
       - name: Deploy main
         if: ${{ !inputs.api_only }}
