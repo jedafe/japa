@@ -9,6 +9,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 
@@ -375,5 +376,158 @@ func TestMediaRowToMapIncludesServeURL(t *testing.T) {
 	// The display-time imgproxy URL remains — both fields coexist.
 	if out["url"] == nil || out["url"] == "" {
 		t.Fatal("display url must remain present")
+	}
+}
+
+func TestMediaGenerateImageMetersBeforeIngestionFailure(t *testing.T) {
+	t.Parallel()
+
+	// Generation succeeds, ingestion fails — the spend already happened
+	// and MUST be metered even though the caller receives an error (spec
+	// §6.2 amendment: the billable unit is generation, never ingestion).
+	deps, svc := imageryTestDeps()
+	genSvc := &stubImageGeneration{enabled: true, result: generationResult(), costPerImage: 0.04}
+	deps.ImageGeneration = genSvc
+	svc.storeBytesErr = errors.New("storage backend offline")
+
+	handler := MediaGenerateImageHandler(deps)
+
+	res, err := handler(context.Background(), json.RawMessage(`{"prompt":"a moving box","alt_text":"a box"}`), userUUID())
+	if err != nil {
+		t.Fatalf("handler error: %v", err)
+	}
+
+	if res.Status != ToolCallStatusError {
+		t.Fatal("expected error result on ingestion failure")
+	}
+
+	if genSvc.usageRows != 1 {
+		t.Fatalf("usage must be recorded despite ingestion failure: %d rows", genSvc.usageRows)
+	}
+
+	if genSvc.recordedCost != 0.04 {
+		t.Fatalf("cost must accumulate despite ingestion failure: %v", genSvc.recordedCost)
+	}
+}
+
+func TestMediaGenerateImageMetersGeneratedCount(t *testing.T) {
+	t.Parallel()
+
+	// Multi-image generation meters len(result.Images) — the billable
+	// count — regardless of what ingestion does with them afterward.
+	deps, _ := imageryTestDeps()
+	twoImages := generationResult()
+	twoImages.Images = append(twoImages.Images, twoImages.Images[0])
+	genSvc := &stubImageGeneration{enabled: true, result: twoImages, costPerImage: 0.04}
+	deps.ImageGeneration = genSvc
+
+	handler := MediaGenerateImageHandler(deps)
+
+	res, err := handler(context.Background(), json.RawMessage(`{"prompt":"a moving box","alt_text":"a box","count":2}`), userUUID())
+	if err != nil {
+		t.Fatalf("handler error: %v", err)
+	}
+
+	if res.Status == ToolCallStatusError {
+		t.Fatalf("unexpected error: %v", res)
+	}
+
+	// costPerImage 0.04 × count in the estimate call — the stub computes
+	// per-count cost, so 2 images must accumulate 0.08.
+	if genSvc.recordedCost < 0.079 || genSvc.recordedCost > 0.081 {
+		t.Fatalf("expected metering for 2 generated images (0.08), got %v", genSvc.recordedCost)
+	}
+}
+
+func TestMediaIngestBytesRejectsOversizePreDecode(t *testing.T) {
+	t.Parallel()
+
+	deps, _ := imageryTestDeps()
+	handler := MediaIngestBytesHandler(deps)
+
+	// The stub cap is 10 MiB — a base64 string implying ~12 MiB decoded
+	// must be rejected BEFORE decode with the honest payload_too_large.
+	oversizeLen := (12*1024*1024)/3*4 + 4
+	payload := map[string]any{
+		"data_base64": strings.Repeat("A", oversizeLen),
+		"filename":    "big.png",
+	}
+	raw, _ := json.Marshal(payload)
+
+	res, err := handler(context.Background(), json.RawMessage(raw), userUUID())
+	if err != nil {
+		t.Fatalf("handler error: %v", err)
+	}
+
+	if res.Status != ToolCallStatusError {
+		t.Fatal("expected rejection for oversize payload")
+	}
+
+	if !strings.Contains(fmt.Sprint(res), "payload_too_large") {
+		t.Fatalf("expected payload_too_large, got: %v", res)
+	}
+}
+
+func TestMediaRowToMapIncludesProvenance(t *testing.T) {
+	t.Parallel()
+
+	deps, svc := imageryTestDeps()
+	svc.media.Provenance = json.RawMessage(`{"kind":"screenshot","captured_url":"https://canada.ca/x"}`)
+
+	row, err := svc.GetMediaWriter(context.Background(), pgtype.UUID{})
+	if err != nil {
+		t.Fatalf("stub read: %v", err)
+	}
+
+	out := mediaRowToMap(deps, &row)
+
+	prov, ok := out["provenance"].(map[string]any)
+	if !ok {
+		t.Fatalf("provenance missing from read response: %v", out)
+	}
+
+	if prov["kind"] != "screenshot" {
+		t.Fatalf("provenance kind wrong: %v", prov)
+	}
+}
+
+func TestMediaRowToMapOmitsEmptyProvenance(t *testing.T) {
+	t.Parallel()
+
+	deps, svc := imageryTestDeps()
+	svc.media.Provenance = json.RawMessage(`{}`)
+
+	row, _ := svc.GetMediaWriter(context.Background(), pgtype.UUID{})
+	out := mediaRowToMap(deps, &row)
+
+	if _, present := out["provenance"]; present {
+		t.Fatal("empty provenance must be omitted, not emitted as noise")
+	}
+}
+
+func TestIsImageClientErrorClassification(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		status   int
+		clientEr bool
+	}{
+		{400, true},  // content policy / moderation / invalid request
+		{422, true},  // unprocessable request
+		{401, false}, // provider auth — fallback candidate
+		{403, false}, // provider authz — fallback candidate
+		{429, false}, // quota/rate — fallback candidate
+		{500, false}, // service failure — fallback candidate
+	}
+
+	for _, tc := range cases {
+		err := &HTTPStatusError{Status: tc.status}
+		if got := isImageClientError(err); got != tc.clientEr {
+			t.Errorf("status %d: isImageClientError = %v, want %v", tc.status, got, tc.clientEr)
+		}
+	}
+
+	if isImageClientError(errors.New("network unreachable")) {
+		t.Error("plain network errors are not client errors — they fall back")
 	}
 }

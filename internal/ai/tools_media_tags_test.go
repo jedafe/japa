@@ -142,6 +142,10 @@ func (s *stubMediaService) StoreFromBytesWithProvenance(_ context.Context, _ pgt
 	return s.media.ID, nil
 }
 
+func (s *stubMediaService) MaxUploadBytes(_ context.Context) int64 {
+	return 10 << 20 // 10 MiB test cap
+}
+
 type stubTagsService struct {
 	slugMap   map[string]pgtype.UUID
 	resolveErr error

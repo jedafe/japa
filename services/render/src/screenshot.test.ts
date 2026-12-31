@@ -1,5 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import {
+  isSelectorWaitTimeout,
+  isTargetNavigationError,
   DEFAULT_VIEWPORT_HEIGHT,
   DEFAULT_VIEWPORT_WIDTH,
   MAX_FULL_PAGE_HEIGHT,
@@ -148,5 +150,49 @@ describe("authWallRedirect", () => {
 
   test("handles unparseable input safely", () => {
     expect(authWallRedirect("not a url", "also not")).toBe(false);
+  });
+});
+
+describe("isTargetNavigationError", () => {
+  test("classifies target-side navigation failures", () => {
+    expect(isTargetNavigationError("page.goto: net::ERR_NAME_NOT_RESOLVED at https://dead.example")).toBe(true);
+    expect(isTargetNavigationError("net::ERR_CONNECTION_REFUSED")).toBe(true);
+    expect(isTargetNavigationError("net::ERR_CERT_AUTHORITY_INVALID")).toBe(true);
+    expect(isTargetNavigationError("net::ERR_SSL_VERSION_OR_CIPHER_MISMATCH")).toBe(true);
+  });
+
+  test("does not classify timeouts or generic failures as target errors", () => {
+    expect(isTargetNavigationError("page.goto: Timeout 30000ms exceeded")).toBe(false);
+    expect(isTargetNavigationError("browser has been closed")).toBe(false);
+    expect(isTargetNavigationError("Protocol error: target crashed")).toBe(false);
+  });
+});
+
+describe("authWallRedirect redirect precision", () => {
+  test("same auth-ish page without redirect is not flagged", () => {
+    expect(authWallRedirect("https://example.com/login-help", "https://example.com/login-help")).toBe(false);
+  });
+
+  test("redirect into a generic signin path is flagged", () => {
+    expect(authWallRedirect("https://example.com/article", "https://example.com/signin?next=/article")).toBe(true);
+  });
+
+  test("non-auth redirect target is not flagged", () => {
+    expect(authWallRedirect("https://example.com/old", "https://example.com/new")).toBe(false);
+  });
+});
+
+
+describe("isSelectorWaitTimeout", () => {
+  test("selector waits are target-side, navigation timeouts are not", () => {
+    // Navigation succeeded; the caller's selector never appeared — never
+    // a service-health signal, so the endpoint must answer 422 not 504.
+    expect(
+      isSelectorWaitTimeout("Timeout 5000ms exceeded.\nCall log:\n  - waiting for locator('.paywall-content') to be visible"),
+    ).toBe(true);
+    expect(
+      isSelectorWaitTimeout("Timeout 5000ms exceeded.\nCall log:\n  - navigating to \"https://x.co\", waiting until \"domcontentloaded\""),
+    ).toBe(false);
+    expect(isSelectorWaitTimeout("net::ERR_CONNECTION_REFUSED")).toBe(false);
   });
 });

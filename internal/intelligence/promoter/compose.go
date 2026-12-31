@@ -118,6 +118,11 @@ type ComposeInternalLinkProvider interface {
 	InternalLinks(ctx context.Context, req InternalLinkRequest) ([]InternalLink, error)
 }
 
+// ComposeImageKindScreenshot marks capture-of-source-page imagery —
+// caption rendering and citation-anchored placement key off it (spec
+// 2026-12-31-content-imagery §8).
+const ComposeImageKindScreenshot = "screenshot"
+
 // ComposeImage is one licensed media asset imported into platform storage.
 type ComposeImage struct {
 	MediaID         pgtype.UUID
@@ -135,6 +140,10 @@ type ComposeImage struct {
 	// SourcePageURL is the captured page for screenshot imagery — the
 	// citation anchor for inline placement. Empty for other kinds.
 	SourcePageURL string
+	// FinalURL is the post-redirect capture URL for screenshot imagery —
+	// the caption credit renders its host (spec §8.3). Empty for other
+	// kinds.
+	FinalURL string
 	// CapturedAt is the capture timestamp for screenshot imagery — the
 	// caption renders it as the freshness signal ("captured January 2026").
 	CapturedAt time.Time

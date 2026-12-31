@@ -384,6 +384,17 @@ func mediaRowToMap(deps *ToolDeps, m *gen.Medium) map[string]any {
 	if m.QuarantineReason != nil {
 		out["quarantined"] = true
 	}
+
+	// Provenance rides every read response (spec 2026-12-31 §4) — callers
+	// make honest placement decisions from it: a real capture must never
+	// be confused with a generated illustration. Empty rows (stock,
+	// legacy uploads) omit the key rather than emitting noise.
+	if len(m.Provenance) > 0 && string(m.Provenance) != "{}" {
+		var prov any
+		if err := json.Unmarshal(m.Provenance, &prov); err == nil {
+			out["provenance"] = prov
+		}
+	}
 	if m.CreatedAt.Valid {
 		out["created_at"] = m.CreatedAt.Time.UTC().Format("2006-01-02T15:04:05Z")
 	}

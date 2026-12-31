@@ -752,31 +752,46 @@ func composeBodyHasImage(body string) bool {
 	return strings.Contains(body, "![") || strings.Contains(strings.ToLower(body), "<img")
 }
 
+// composeScreenshotCredit renders editorial capture attribution (spec
+// 2026-12-31 §3.1): the source page host, linked for verifiability, plus
+// the capture month as the freshness signal readers need to judge a
+// portal capture's currency. The credit keys off the FINAL capture URL
+// (spec §8.3) — the page actually captured after redirects — falling
+// back to the cited source page when the capture predates the field.
+func composeScreenshotCredit(image ComposeImage) string {
+	creditURL := image.FinalURL
+	if creditURL == "" {
+		creditURL = image.SourcePageURL
+	}
+
+	host := composeSourcePageHost(creditURL)
+	if host == "" {
+		return ""
+	}
+
+	var credit strings.Builder
+	if creditURL != "" {
+		fmt.Fprintf(&credit, "*Screenshot: [%s](%s)", markdownLinkText(host), strings.ReplaceAll(creditURL, ")", "%29"))
+	} else {
+		fmt.Fprintf(&credit, "*Screenshot: %s", host)
+	}
+
+	if !image.CapturedAt.IsZero() {
+		fmt.Fprintf(&credit, " — captured %s", image.CapturedAt.Format("January 2006"))
+	}
+
+	credit.WriteString(".*")
+
+	return credit.String()
+}
+
 func composeImageCredit(image ComposeImage) string {
 	// Screenshot imagery carries editorial capture attribution instead of
 	// photographer credit (spec 2026-12-31 §3.1): the source page host,
 	// linked for verifiability, plus the capture month as the freshness
 	// signal readers need to judge a portal capture's currency.
-	if image.Kind == "screenshot" {
-		host := composeSourcePageHost(image.SourcePageURL)
-		if host == "" {
-			return ""
-		}
-
-		var credit strings.Builder
-		if image.SourcePageURL != "" {
-			fmt.Fprintf(&credit, "*Screenshot: [%s](%s)", markdownLinkText(host), strings.ReplaceAll(image.SourcePageURL, ")", "%29"))
-		} else {
-			fmt.Fprintf(&credit, "*Screenshot: %s", host)
-		}
-
-		if !image.CapturedAt.IsZero() {
-			fmt.Fprintf(&credit, " — captured %s", image.CapturedAt.Format("January 2006"))
-		}
-
-		credit.WriteString(".*")
-
-		return credit.String()
+	if image.Kind == ComposeImageKindScreenshot {
+		return composeScreenshotCredit(image)
 	}
 
 	if image.Photographer == "" {

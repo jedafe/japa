@@ -154,6 +154,17 @@ func MediaCaptureScreenshotHandler(deps *ToolDeps) ToolHandler {
 
 		if m, err := deps.Media.GetMediaWriter(ctx, mediaID); err == nil {
 			out["media"] = mediaRowToMap(deps, &m)
+
+			// Flat url/serve_url mirror the documented response contract
+			// (spec §7) — the nested media object carries them too, but a
+			// caller following the catalog contract reads them here.
+			if url := deps.Media.GetMediaURL(&m); url != "" {
+				out["url"] = url
+			}
+
+			if serveURL := deps.Media.GetMediaServeURL(&m); serveURL != "" {
+				out["serve_url"] = serveURL
+			}
 		}
 
 		if metadataWarning != "" {
@@ -220,12 +231,15 @@ func MediaGenerateImageHandler(deps *ToolDeps) ToolHandler {
 			quality = imageQualityMedium
 		}
 
+		// Meter immediately after successful dispatch, before ingestion:
+		// the billable unit is generation, and ingestion outcomes must
+		// never unmeter spend that already happened (spec §6.2 amendment).
+		costUSD := meterGeneratedImages(ctx, deps, userID, result, size, quality, len(result.Images))
+
 		entries, ingestFail := ingestGeneratedImages(ctx, deps, userID, result, strings.TrimSpace(a.Prompt), size, quality)
 		if ingestFail != nil {
 			return ingestFail, nil
 		}
-
-		costUSD := meterGeneratedImages(ctx, deps, userID, result, size, quality, len(entries))
 
 		return successToolResult(buildGenerationResponse(ctx, deps, userID, entries, result, costUSD, strings.TrimSpace(a.AltText), a.Caption)), nil
 	}
@@ -409,7 +423,7 @@ type mediaIngestBytesArgs struct {
 
 // validateIngestBytesArgs parses and validates the byte-ingestion
 // arguments, decoding the base64 payload. Every failure is mutation-free.
-func validateIngestBytesArgs(args json.RawMessage) (mediaIngestBytesArgs, []byte, *ToolResult) {
+func validateIngestBytesArgs(ctx context.Context, args json.RawMessage, deps *ToolDeps) (mediaIngestBytesArgs, []byte, *ToolResult) {
 	var a mediaIngestBytesArgs
 	if err := json.Unmarshal(args, &a); err != nil {
 		return a, nil, errorToolResultWriteFree("invalid_arguments", fmt.Sprintf("invalid arguments: %v", err))
@@ -421,6 +435,16 @@ func validateIngestBytesArgs(args json.RawMessage) (mediaIngestBytesArgs, []byte
 
 	if strings.TrimSpace(a.Filename) == "" {
 		return a, nil, errorToolResultWriteFree("invalid_arguments", "filename is required")
+	}
+
+	// Reject oversize payloads BEFORE decoding: the base64 length bounds
+	// the decoded size exactly (3 bytes per 4 characters), so a payload
+	// that cannot fit the upload cap is refused without allocating the
+	// decode buffer (spec §7 — honest rejection, never silent truncation).
+	if maxBytes := deps.Media.MaxUploadBytes(ctx); maxBytes > 0 {
+		if decodedCeiling := int64(len(a.DataBase64)) / 4 * 3; decodedCeiling > maxBytes {
+			return a, nil, errorToolResultWriteFree("payload_too_large", fmt.Sprintf("data_base64 implies %d+ decoded bytes, exceeding the platform upload cap of %d bytes — JPEG-encode large captures (photographic PNG inflates 5-10x), or use media.ingest_url with a reachable URL", decodedCeiling, maxBytes))
+		}
 	}
 
 	data, err := base64.StdEncoding.DecodeString(a.DataBase64)
@@ -445,7 +469,7 @@ func MediaIngestBytesHandler(deps *ToolDeps) ToolHandler {
 			return errorToolResult("media_unavailable", "media service is not configured"), nil
 		}
 
-		a, data, fail := validateIngestBytesArgs(args)
+		a, data, fail := validateIngestBytesArgs(ctx, args, deps)
 		if fail != nil {
 			return fail, nil
 		}
@@ -476,8 +500,18 @@ func MediaIngestBytesHandler(deps *ToolDeps) ToolHandler {
 
 		if m, err := deps.Media.GetMediaWriter(ctx, mediaID); err == nil {
 			out["media"] = mediaRowToMap(deps, &m)
-			out["mime_type"] = m.MimeType
-			out["file_size_bytes"] = m.FileSizeBytes
+			out[imgToolKeyMIMEType] = m.MimeType
+			out[imgToolKeyFileBytes] = m.FileSizeBytes
+
+			// Flat url/serve_url — same documented-contract posture as
+			// media.capture_screenshot.
+			if url := deps.Media.GetMediaURL(&m); url != "" {
+				out["url"] = url
+			}
+
+			if serveURL := deps.Media.GetMediaServeURL(&m); serveURL != "" {
+				out["serve_url"] = serveURL
+			}
 		}
 
 		if metadataWarning != "" {

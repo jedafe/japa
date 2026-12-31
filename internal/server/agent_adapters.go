@@ -5531,6 +5531,12 @@ func (a *agentMediaAdapter) StoreFromBytes(ctx context.Context, uploaderID pgtyp
 	return id, err
 }
 
+// MaxUploadBytes delegates the effective upload cap — the byte-ingestion
+// pre-decode honesty check sizes against it.
+func (a *agentMediaAdapter) MaxUploadBytes(ctx context.Context) int64 {
+	return a.svc.MaxUploadBytes(ctx)
+}
+
 // StoreFromBytesWithProvenance is the generation path — provenance lands
 // at insert so the media row carries its generation metadata from birth.
 func (a *agentMediaAdapter) StoreFromBytesWithProvenance(ctx context.Context, uploaderID pgtype.UUID, data []byte, filename string, attribution *ai.MediaAttributionInput, provenance json.RawMessage) (pgtype.UUID, error) {

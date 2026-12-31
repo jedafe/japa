@@ -61,6 +61,13 @@ var ErrScreenshotWalled = errors.New("screenshot target walled the capture")
 // embedded credentials, no non-public IP literals.
 var ErrScreenshotTargetInvalid = errors.New("screenshot target invalid")
 
+// ErrScreenshotTargetUnreachable is returned when the render service
+// could not navigate the target at all — DNS failure, connection
+// refused or reset, unreachable host, invalid certificate. Distinct
+// from service failure: the target is dead for everyone, and the 422
+// contract deliberately keeps these out of the service circuit.
+var ErrScreenshotTargetUnreachable = errors.New("screenshot target unreachable")
+
 // ScreenshotCaptureRequest describes one editorial capture.
 type ScreenshotCaptureRequest struct {
 	URL            string
@@ -297,6 +304,13 @@ func (s *Service) executeScreenshotRequest(ctx context.Context, httpReq *http.Re
 		return nil, fmt.Errorf("screenshot: service status %d", resp.StatusCode)
 	}
 
+	if resp.StatusCode == http.StatusUnprocessableEntity {
+		// Target-side navigation failure — the host is dead for every
+		// client, not a service-health signal. Deliberately outside the
+		// circuit accounting above.
+		return nil, fmt.Errorf("%w: %s", ErrScreenshotTargetUnreachable, truncateForError(respBody, 200))
+	}
+
 	if resp.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("screenshot: service status %d: %s", resp.StatusCode, truncateForError(respBody, 200))
 	}
@@ -384,18 +398,14 @@ func (s *Service) CaptureAndStoreScreenshot(ctx context.Context, uploaderID pgty
 // screenshotProvenance builds the media.provenance bag for a capture
 // (spec §4 shape).
 func screenshotProvenance(capture ScreenshotCapture, req ScreenshotCaptureRequest) json.RawMessage {
-	fullPage := req.FullPage
 	prov := map[string]any{
 		"kind":            "screenshot",
 		"captured_url":    capture.CapturedURL,
 		"final_url":       capture.FinalURL,
 		"captured_at":     capture.CapturedAt.UTC().Format(time.RFC3339),
 		"capture_service": "render",
-		"full_page":       fullPage,
-	}
-
-	if capture.Width > 0 && capture.Height > 0 {
-		prov["viewport"] = fmt.Sprintf("%dx%d", capture.Width, capture.Height)
+		"full_page":       req.FullPage,
+		"viewport":        fmt.Sprintf("%dx%d", requestedDimension(req.ViewportWidth, 1440), requestedDimension(req.ViewportHeight, 900)),
 	}
 
 	raw, err := json.Marshal(prov)
@@ -404,6 +414,18 @@ func screenshotProvenance(capture ScreenshotCapture, req ScreenshotCaptureReques
 	}
 
 	return json.RawMessage(raw)
+}
+
+// requestedDimension resolves a capture dimension against the service
+// default — provenance records the viewport actually requested, never
+// the captured image dimensions, which deliberately differ under
+// full-page capture and already live on the media row.
+func requestedDimension(v, fallback int) int {
+	if v > 0 {
+		return v
+	}
+
+	return fallback
 }
 
 // screenshotFilename derives a readable filename from the capture target:
@@ -448,8 +470,10 @@ func screenshotFilename(capture ScreenshotCapture, ext string) string {
 
 func truncateForError(b []byte, n int) string {
 	s := strings.TrimSpace(string(b))
-	if len(s) > n {
-		return s[:n] + "…"
+
+	runes := []rune(s)
+	if len(runes) > n {
+		return string(runes[:n]) + "…"
 	}
 
 	return s

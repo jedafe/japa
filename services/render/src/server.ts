@@ -37,7 +37,8 @@ import { createServer, type IncomingMessage, type ServerResponse } from "node:ht
 import { BrowserPool } from "./browser.ts";
 import { isPrivateLiteral, resolvesToPrivate } from "./guard.ts";
 import { detectWall } from "./wall.ts";
-import { authWallRedirect, imageDimensions, MAX_FULL_PAGE_HEIGHT, normalizeScreenshotParams } from "./screenshot.ts";
+import { authWallRedirect, imageDimensions, isTargetNavigationError,
+  isSelectorWaitTimeout, MAX_FULL_PAGE_HEIGHT, normalizeScreenshotParams } from "./screenshot.ts";
 
 const PORT = intEnv("RENDER_PORT", 8300);
 const AUTH_TOKEN = process.env.RENDER_AUTH_TOKEN || "";
@@ -195,12 +196,33 @@ async function render(req: RenderRequest): Promise<{ status: number; body: unkno
     }
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
-    const timeout = /timeout/i.test(msg);
-    return { status: timeout ? 504 : 500, body: { error: msg } };
+
+    if (/timeout/i.test(msg) && !isSelectorWaitTimeout(msg)) {
+      // Ambiguous — the target may be slow or the service network
+      // constrained — so navigation timeouts stay conservative
+      // circuit-feeding 5xx.
+      return { status: 504, body: { error: msg } };
+    }
+
+    if (isSelectorWaitTimeout(msg)) {
+      // The page navigated fine — the service is healthy — and only the
+      // caller-requested selector never appeared: target-content failure.
+      return { status: 422, body: { error: msg } };
+    }
+
+    if (isTargetNavigationError(msg)) {
+      // DNS failure, connection refused/reset, unreachable host, invalid
+      // certificate: the TARGET cannot be navigated — that says nothing
+      // about service health, so it must never feed the shared circuit.
+      return { status: 422, body: { error: msg } };
+    }
+
+    return { status: 500, body: { error: msg } };
   } finally {
     release();
   }
 }
+
 
 interface ScreenshotRequest {
   url: string;
@@ -244,6 +266,13 @@ async function captureScreenshot(req: ScreenshotRequest): Promise<{ status: numb
 
   const params = norm.params;
   const timeoutMs = Math.min(Math.max(req.timeout_ms || 30_000, 1_000), MAX_TIMEOUT_MS);
+  // timeout_ms is the TOTAL capture budget (spec §5.1) — navigation,
+  // selector wait, settle, and rasterization share it. Per-phase timeouts
+  // would let the service outlive the Go client's deadline by up to 3×,
+  // turning slow-but-viable captures into phantom service failures that
+  // feed the shared circuit. Each phase receives the remaining budget.
+  const deadline = Date.now() + timeoutMs;
+  const remaining = (floor: number): number => Math.max(deadline - Date.now(), floor);
   const release = await sem.acquire();
 
   if (!release) {
@@ -259,13 +288,22 @@ async function captureScreenshot(req: ScreenshotRequest): Promise<{ status: numb
       const page = await ctx.newPage();
       try {
         await page.setViewportSize({ width: params.viewportWidth, height: params.viewportHeight });
-        await page.goto(req.url, { waitUntil: "domcontentloaded", timeout: timeoutMs });
+        await page.goto(req.url, { waitUntil: "domcontentloaded", timeout: remaining(1_000) });
 
         if (req.wait_selector) {
-          await page.waitForSelector(req.wait_selector, { timeout: timeoutMs }).catch(() => {});
+          // The selector wait is a HARD contract when the caller asks for
+          // it: a capture missing the requested element is silently wrong
+          // imagery, worse than an honest failure. The wait gets the
+          // remaining budget minus a raster reserve — it must not starve
+          // the capture it precedes — and its timeout propagates as a
+          // target-content failure (422), never a service failure.
+          const selectorBudget = Math.max(remaining(1) - 4_000, 1_000);
+          await page.waitForSelector(req.wait_selector, { timeout: selectorBudget });
         }
 
-        await page.waitForTimeout(500).catch(() => {});
+        // Settle is part of the budget, capped so a nearly-exhausted
+        // deadline still leaves rasterization a share.
+        await page.waitForTimeout(Math.min(500, remaining(1) / 4)).catch(() => {});
 
         // Wall scan on the rendered DOM — a capture of a CAPTCHA wall or
         // bot challenge is garbage imagery. The response carries
@@ -313,13 +351,13 @@ async function captureScreenshot(req: ScreenshotRequest): Promise<{ status: numb
             if (targetHeight !== params.viewportHeight) {
               await page.setViewportSize({ width: params.viewportWidth, height: targetHeight });
               // Layout and lazy content need a beat after the resize.
-              await page.waitForTimeout(250).catch(() => {});
+              await page.waitForTimeout(Math.min(250, remaining(1) / 4)).catch(() => {});
             }
 
             shot = await page.screenshot({
               type: params.format,
               quality: params.format === "jpeg" ? params.quality : undefined,
-              timeout: timeoutMs,
+              timeout: remaining(1_000),
             });
           } else {
             // Measurement failed (broken page context) — best-effort
@@ -328,14 +366,14 @@ async function captureScreenshot(req: ScreenshotRequest): Promise<{ status: numb
               type: params.format,
               quality: params.format === "jpeg" ? params.quality : undefined,
               fullPage: true,
-              timeout: timeoutMs,
+              timeout: remaining(1_000),
             });
           }
         } else {
           shot = await page.screenshot({
             type: params.format,
             quality: params.format === "jpeg" ? params.quality : undefined,
-            timeout: timeoutMs,
+            timeout: remaining(1_000),
           });
         }
 
@@ -361,12 +399,33 @@ async function captureScreenshot(req: ScreenshotRequest): Promise<{ status: numb
     }
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
-    const timeout = /timeout/i.test(msg);
-    return { status: timeout ? 504 : 500, body: { error: msg } };
+
+    if (/timeout/i.test(msg) && !isSelectorWaitTimeout(msg)) {
+      // Ambiguous — the target may be slow or the service network
+      // constrained — so navigation timeouts stay conservative
+      // circuit-feeding 5xx.
+      return { status: 504, body: { error: msg } };
+    }
+
+    if (isSelectorWaitTimeout(msg)) {
+      // The page navigated fine — the service is healthy — and only the
+      // caller-requested selector never appeared: target-content failure.
+      return { status: 422, body: { error: msg } };
+    }
+
+    if (isTargetNavigationError(msg)) {
+      // DNS failure, connection refused/reset, unreachable host, invalid
+      // certificate: the TARGET cannot be navigated — that says nothing
+      // about service health, so it must never feed the shared circuit.
+      return { status: 422, body: { error: msg } };
+    }
+
+    return { status: 500, body: { error: msg } };
   } finally {
     release();
   }
 }
+
 
 // a11yText serializes the accessibility tree when available, falling back
 // to rendered innerText — the contract's a11y_text is a text extraction

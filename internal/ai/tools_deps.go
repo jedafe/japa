@@ -1004,6 +1004,9 @@ type MediaService interface {
 	// StoreFromBytesWithProvenance is the provenance-carrying byte path for
 	// AI-generated imagery — the generation metadata lands at insert.
 	StoreFromBytesWithProvenance(ctx context.Context, uploaderID pgtype.UUID, data []byte, filename string, attribution *MediaAttributionInput, provenance json.RawMessage) (pgtype.UUID, error)
+	// MaxUploadBytes is the effective upload cap (media.max_upload_mb) —
+	// the byte-ingestion pre-decode honesty check sizes against it.
+	MaxUploadBytes(ctx context.Context) int64
 }
 
 // MediaScreenshotInput mirrors media.ScreenshotCaptureRequest without

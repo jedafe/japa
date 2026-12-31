@@ -12,6 +12,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"github.com/jedafe/japa/internal/brand"
 	"io"
@@ -36,8 +37,15 @@ const (
 	serverName      = "japa-mcp"
 
 	serverVersion = "1.0.0"
-	maxBodyBytes  = 1 << 20 // 1 MiB
-	maxBatchSize  = 100     // bounds a single JSON-RPC batch POST
+	// maxBodyBytes bounds per-request memory on the authenticated agent
+	// surface. Sized at 8 MiB (spec 2026-12-31-content-imagery §10.1):
+	// large enough for media.ingest_bytes carrying ~5 MiB of decoded
+	// imagery (base64 4/3 inflation plus the JSON-RPC envelope) — the
+	// largest legitimate tool payload — small enough that in-flight
+	// request memory stays bounded. It is a transport constant, not a
+	// per-tool limit.
+	maxBodyBytes = 8 << 20 // 8 MiB
+	maxBatchSize = 100     // bounds a single JSON-RPC batch POST
 
 	// serverInstructions rides the initialize result. OpenAI's submission
 	// scan imports it and Anthropic reviewers read it — keep it accurate:
@@ -102,40 +110,52 @@ type toolGate struct {
 // only a caller holding api.keys.manage may put it on a key.
 const agentWriteScope = "agent.write"
 
+// Shared gate/alias strings — the tool names and read scopes referenced
+// across the gate map, the deep-research alias table, and the visibility
+// filter. One spelling, one definition.
+const (
+	scopeAPIReadContent = "api.read.content"
+	toolContentRead     = "content.read"
+	toolContentSearch   = "content.search"
+	aliasSearch         = "search"
+	aliasFetch          = "fetch"
+	tierPro             = "pro"
+)
+
 // apiKeyToolGates is the read-only tool set exposed to API-key callers,
 // plus the premium gates mirrored from the REST routes. JWT callers keep
 // their full RBAC-filtered catalog but still hit the minTier check. API
 // keys carrying agentWriteScope skip this map entirely (toolDeniedWithTier).
 var apiKeyToolGates = map[string]toolGate{
-	"content.read":       {scope: "api.read.content"},
-	"content.search":     {scope: "api.read.content"},
+	toolContentRead:   {scope: scopeAPIReadContent},
+	toolContentSearch: {scope: scopeAPIReadContent},
 	// content.compose_status closes the async composition loop for
 	// lane-scoped editorial keys (ADR-144): without it a key that may
 	// content.compose cannot check whether the job finished. Read-only;
 	// per-user ownership scoping lives in the handler itself.
-	"content.compose_status": {scope: "api.read.content"},
-	"spaces.find":        {scope: "api.read.spaces"},
-	"spaces.read":        {scope: "api.read.spaces"},
-	"spaces.list":        {scope: "api.read.spaces"},
-	"scholarship.search": {scope: "api.read.education"},
-	"visa.search":        {scope: "api.read.visa"},
-	"visa.get":           {scope: "api.read.visa"},
-	"visa.compare":       {scope: "api.read.visa", minTier: "pro"},
-	"university.get":     {scope: "api.read.education"},
-	"destination.brief":  {scope: "api.read.brief", minTier: "pro"},
+	"content.compose_status": {scope: scopeAPIReadContent},
+	"spaces.find":            {scope: "api.read.spaces"},
+	"spaces.read":            {scope: "api.read.spaces"},
+	"spaces.list":            {scope: "api.read.spaces"},
+	"scholarship.search":     {scope: "api.read.education"},
+	"visa.search":            {scope: "api.read.visa"},
+	"visa.get":               {scope: "api.read.visa"},
+	"visa.compare":           {scope: "api.read.visa", minTier: tierPro},
+	"university.get":         {scope: "api.read.education"},
+	"destination.brief":      {scope: "api.read.brief", minTier: tierPro},
 	// Agent data API Phase 2 (spec 2026-09-24-agent-data-api-phase2) —
 	// feeds, scam alerts, semantic search. Scopes mirror the REST routes;
 	// search.semantic is premium like its RequireTier("pro") REST gate.
-	"feeds.explore":   {scope: "api.read.content"},
+	"feeds.explore":   {scope: scopeAPIReadContent},
 	"feeds.for_you":   {scope: "api.read.me"},
 	"scam.list":       {scope: "api.read.safety"},
 	"scam.get":        {scope: "api.read.safety"},
-	"search.semantic": {scope: "api.read.search", minTier: "pro"},
+	"search.semantic": {scope: "api.read.search", minTier: tierPro},
 	// rag.search was restored to the key-caller allowlist after the §69
 	// scoped-retrieval amendment landed — retrieval is viewer-scoped to the
 	// key owner, so raw chunks cannot leak non-visible entities. Gated like
 	// search.semantic: api.read.search scope + pro tier.
-	"rag.search": {scope: "api.read.search", minTier: "pro"},
+	"rag.search": {scope: "api.read.search", minTier: tierPro},
 	// Persona catalog tools are agent infrastructure, not public REST
 	// data, so they gate on agent.use itself. The RBAC persona.view
 	// filter in CatalogForUser still applies to the key's owner.
@@ -172,8 +192,8 @@ var apiKeyToolGates = map[string]toolGate{
 	"roadmap.item.get":        {scope: agentUsePermission},
 	// §120 ChatGPT deep-research aliases — same gate as the underlying
 	// content.search / content.read tools.
-	"search": {scope: "api.read.content"},
-	"fetch":  {scope: "api.read.content"},
+	aliasSearch: {scope: scopeAPIReadContent},
+	aliasFetch:  {scope: scopeAPIReadContent},
 	// §119 v1.8 (ADR-144) — editorial-surface read tools gate on
 	// agent.use, the same infra-read pattern as the persona catalog,
 	// intel reads, col.city.get, and the roadmap reads above. A
@@ -684,6 +704,15 @@ func (s *Server) handlePost(w http.ResponseWriter, r *http.Request, user *auth.A
 
 	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxBodyBytes))
 	if err != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) || strings.Contains(err.Error(), "request body too large") {
+			// Honest, actionable rejection (spec §10.1) — most oversized
+			// bodies are media.ingest_bytes payloads; the caller needs
+			// the ceiling and the guidance, not a bare parse error.
+			s.writeError(w, nil, -32602, "Request body too large", "the MCP endpoint accepts at most 8 MiB per request (about 5 MiB of decoded bytes inside media.ingest_bytes after base64 inflation) — JPEG-encode large captures rather than PNG (photographic content inflates 5-10x), split multi-file uploads into one call per asset, or use media.ingest_url with a reachable URL for oversized assets")
+			return
+		}
+
 		s.writeError(w, nil, -32700, "Parse error", err.Error())
 		return
 	}

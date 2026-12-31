@@ -244,8 +244,9 @@ func (p *composeScreenshotImageProvider) ComposeImages(ctx context.Context, req 
 			MediaID:       mediaID,
 			URL:           serveURL,
 			Alt:           composeScreenshotAlt(page, capture),
-			Kind:          imageryLegScreenshot,
+			Kind:          promoter.ComposeImageKindScreenshot,
 			SourcePageURL: pageURL,
+			FinalURL:      capture.FinalURL,
 			CapturedAt:    capture.CapturedAt,
 		})
 	}
@@ -279,12 +280,17 @@ func captureHost(rawURL string) string {
 	return strings.TrimPrefix(strings.ToLower(u.Hostname()), "www.")
 }
 
+// truncateAltText bounds alt/prompt text by RUNES — page titles are
+// routinely multibyte (Côte d'Ivoire, Arabic and Japanese portals are
+// core subject matter) and a mid-rune byte cut produces invalid UTF-8
+// in reader-facing accessibility attributes.
 func truncateAltText(s string, limit int) string {
-	if len(s) <= limit {
+	runes := []rune(s)
+	if len(runes) <= limit {
 		return s
 	}
 
-	return strings.TrimSpace(s[:limit]) + "…"
+	return strings.TrimSpace(string(runes[:limit])) + "…"
 }
 
 // ---------------------------------------------------------------------------
@@ -351,7 +357,10 @@ func (p *composeGeneratedImageProvider) ComposeImages(ctx context.Context, req p
 	}
 
 	images := p.ingestGeneratedImages(ctx, result, subject, req)
-	p.meterGeneration(ctx, result, len(images))
+	// The billable unit is generation, not ingestion — metering counts the
+	// images the provider produced even when ingestion loses some (spec
+	// §6.2 amendment).
+	p.meterGeneration(ctx, result, len(result.Images))
 
 	return images, nil
 }

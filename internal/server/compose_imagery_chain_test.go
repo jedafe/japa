@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/jedafe/japa/internal/intelligence/promoter"
 )
@@ -233,5 +234,24 @@ func TestChainedImageryOperatorPartialOverrideKeepsDefaults(t *testing.T) {
 
 	if !screenshot.called {
 		t.Fatal("partial operator override must not blank other types' shipped defaults")
+	}
+}
+
+func TestTruncateAltTextRuneSafety(t *testing.T) {
+	t.Parallel()
+
+	// Multibyte titles — Côte d'Ivoire, Japanese portals — must never be
+	// cut mid-rune: a byte-sliced truncation produces invalid UTF-8 in
+	// reader-facing accessibility attributes.
+	multibyte := "Côte d'Ivoire — Guide d'immigration pour les étudiants étrangers — 日本語ポータルガイド"
+	out := truncateAltText(multibyte, 40)
+
+	if !utf8.ValidString(out) {
+		t.Fatalf("truncation produced invalid UTF-8: %q", out)
+	}
+
+	runeCount := len([]rune(out))
+	if runeCount > 42 { // 40 + ellipsis + trim slack
+		t.Fatalf("truncation exceeded limit: %d runes in %q", runeCount, out)
 	}
 }

@@ -103,7 +103,7 @@ func TestInsertInlineComposeImageCitationAnchored(t *testing.T) {
 	image := ComposeImage{
 		URL:           "/media/serve/b/p.png",
 		Alt:           "Screenshot of the IRCC portal",
-		Kind:          "screenshot",
+		Kind:          ComposeImageKindScreenshot,
 		SourcePageURL: "https://www.canada.ca/apply",
 		CapturedAt:    time.Date(2026, 1, 15, 0, 0, 0, 0, time.UTC),
 	}
@@ -133,7 +133,7 @@ func TestInsertInlineComposeImageScreenshotCredit(t *testing.T) {
 	image := ComposeImage{
 		URL:           "/media/serve/b/p.png",
 		Alt:           "Capture",
-		Kind:          "screenshot",
+		Kind:          ComposeImageKindScreenshot,
 		SourcePageURL: "https://www.canada.ca/apply",
 		CapturedAt:    time.Date(2026, 1, 15, 0, 0, 0, 0, time.UTC),
 	}
@@ -154,7 +154,7 @@ func TestInsertInlineComposeImageFallsBackWithoutAnchor(t *testing.T) {
 	image := ComposeImage{
 		URL:           "/media/serve/b/p.png",
 		Alt:           "Capture",
-		Kind:          "screenshot",
+		Kind:          ComposeImageKindScreenshot,
 		SourcePageURL: "https://example.org/never-cited",
 	}
 
@@ -188,5 +188,23 @@ func TestComposeSourcePageHost(t *testing.T) {
 
 	if got := composeSourcePageHost("not a url"); got != "" {
 		t.Fatalf("unparseable input must yield empty host: %q", got)
+	}
+}
+
+func TestScreenshotCreditUsesFinalURL(t *testing.T) {
+	t.Parallel()
+
+	// Redirected captures credit the FINAL capture host (spec §8.3) —
+	// the page actually captured — not the pre-redirect citation.
+	img := ComposeImage{
+		Kind:          ComposeImageKindScreenshot,
+		SourcePageURL: "https://canada.ca/en/immigration",
+		FinalURL:      "https://www.canada.ca/en/services/immigration-citizenship",
+		CapturedAt:    time.Date(2026, 1, 15, 0, 0, 0, 0, time.UTC),
+	}
+
+	credit := composeImageCredit(img)
+	if !strings.Contains(credit, "immigration-citizenship") {
+		t.Fatalf("credit must render the final capture URL: %s", credit)
 	}
 }

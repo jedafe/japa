@@ -18,8 +18,8 @@ import (
 // gatedContentTools are the read-gate tools whose results carry row-level
 // status/visibility and must be post-filtered to the public contract.
 var gatedContentTools = map[string]bool{
-	"content.read":   true,
-	"content.search": true,
+	toolContentRead:   true,
+	toolContentSearch: true,
 }
 
 // applyPublicReadFilter rewrites a content.read / content.search tool result
@@ -35,7 +35,7 @@ func applyPublicReadFilter(toolName, text string) (string, bool) {
 	}
 
 	switch toolName {
-	case "content.read":
+	case toolContentRead:
 		var payload struct {
 			Content *struct {
 				Status     string `json:"status"`
@@ -56,7 +56,7 @@ func applyPublicReadFilter(toolName, text string) (string, bool) {
 		// distinguish a hidden row from a missing one.
 		return `{"error":"content not found","code":"content_not_found"}`, true
 
-	case "content.search":
+	case toolContentSearch:
 		var payload struct {
 			Results []map[string]any `json:"results"`
 			Error   string           `json:"error"`

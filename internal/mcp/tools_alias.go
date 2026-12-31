@@ -29,16 +29,16 @@ type chatGPTAliasTool struct {
 }
 
 // chatGPTAliasNames is the sorted alias set — deterministic for tools/list.
-var chatGPTAliasNames = []string{"fetch", "search"}
+var chatGPTAliasNames = []string{aliasFetch, aliasSearch}
 
 // chatGPTAliasDef returns the alias definition for name. Built lazily per
 // call so serverTitle() resolves the configured brand — a package-level map
 // literal would freeze brand.Default before NewServer calls brand.Set.
 func chatGPTAliasDef(name string) (chatGPTAliasTool, bool) {
 	switch name {
-	case "search":
+	case aliasSearch:
 		return chatGPTAliasTool{
-			underlying:  "content.search",
+			underlying:  toolContentSearch,
 			description: "Search published " + serverTitle() + " content — posts, articles, guides, visa and relocation resources. Returns id, title, and url for each result; call fetch with an id to read the full text.",
 			schema: map[string]any{
 				"type": "object",
@@ -48,9 +48,9 @@ func chatGPTAliasDef(name string) (chatGPTAliasTool, bool) {
 				"required": []any{"query"},
 			},
 		}, true
-	case "fetch":
+	case aliasFetch:
 		return chatGPTAliasTool{
-			underlying:  "content.read",
+			underlying:  toolContentRead,
 			description: "Fetch the full text of a " + serverTitle() + " content item by the id returned from search.",
 			schema: map[string]any{
 				"type": "object",
@@ -125,14 +125,14 @@ func (s *Server) handleAliasCall(ctx context.Context, user *auth.AuthenticatedUs
 	var err error
 
 	switch callReq.Name {
-	case "search":
+	case aliasSearch:
 		q, _ := args["query"].(string)
 		if strings.TrimSpace(q) == "" {
 			return s.errorResp(req.ID, -32602, "Invalid params", "query is required"), false
 		}
 
 		mapped, err = json.Marshal(map[string]any{"query": q, "limit": 10})
-	case "fetch":
+	case aliasFetch:
 		id, _ := args["id"].(string)
 		if strings.TrimSpace(id) == "" {
 			return s.errorResp(req.ID, -32602, "Invalid params", "id is required"), false
@@ -204,7 +204,7 @@ func (s *Server) handleAliasCall(ctx context.Context, user *auth.AuthenticatedUs
 // returned unchanged — the caller still gets usable data.
 func (s *Server) reshapeAliasResult(name, content string) string {
 	switch name {
-	case "search":
+	case aliasSearch:
 		var payload struct {
 			Results []struct {
 				ID    string `json:"id"`
@@ -235,7 +235,7 @@ func (s *Server) reshapeAliasResult(name, content string) string {
 
 		return string(b)
 
-	case "fetch":
+	case aliasFetch:
 		var payload struct {
 			Content struct {
 				ID          string `json:"id"`

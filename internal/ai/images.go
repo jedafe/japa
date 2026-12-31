@@ -447,6 +447,16 @@ func (d *Dispatcher) DispatchImage(ctx context.Context, req ImageGenerationReque
 		d.recordProviderFailure(p.Name(), err, time.Now())
 		lastErr = err
 
+		// Client-error rejections never fall back (spec §6.4 amendment):
+		// a content-policy or invalid-request refusal means the REQUEST
+		// is unacceptable — the identical prompt fails everywhere, and
+		// shopping it to the next provider would shop past a correct
+		// refusal. Auth, quota, rate limiting, 5xx, and network failures
+		// are provider-specific and fall back normally.
+		if isImageClientError(err) {
+			return ImageGenerationResult{}, fmt.Errorf("ai: image generation rejected: %w", err)
+		}
+
 		if i < len(chain)-1 {
 			slog.Error(
 				"ai image provider failed, trying next",
@@ -458,6 +468,19 @@ func (d *Dispatcher) DispatchImage(ctx context.Context, req ImageGenerationReque
 	}
 
 	return ImageGenerationResult{}, fmt.Errorf("ai: all providers for category %q failed: %w", "image_generation", lastErr)
+}
+
+// isImageClientError reports whether err is a 400/422-class provider
+// rejection — content policy, moderation, invalid request — as opposed
+// to provider-specific failures (401/403 auth, 429 quota, 5xx, network)
+// that chain fallback exists for.
+func isImageClientError(err error) bool {
+	var statusErr *HTTPStatusError
+	if !errors.As(err, &statusErr) {
+		return false
+	}
+
+	return statusErr.Status == http.StatusBadRequest || statusErr.Status == http.StatusUnprocessableEntity
 }
 
 // WrapEditorialImagePrompt applies the non-overridable platform editorial

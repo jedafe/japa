@@ -1327,3 +1327,58 @@ func TestEditorialLaneEnforcement(t *testing.T) {
 		t.Fatalf("agent.write.* wildcard must cover every lane: %s", body[:200])
 	}
 }
+
+func TestMCP_OversizedBodyRejection(t *testing.T) {
+	t.Parallel()
+
+	server, _ := newTestMCP(t)
+
+	ctx := withUser(context.Background(), mustUUID("00000000-0000-0000-0000-000000000010"))
+
+	// Just past the 8 MiB transport ceiling (spec §10.1) — the payload
+	// must be rejected with the actionable guidance error, never the
+	// opaque JSON-RPC parse error the raw read failure produced before.
+	oversize := strings.Repeat("A", maxBodyBytes+1)
+
+	status, out := postJSON(t, server, ctx, oversize)
+
+	errObj, ok := out["error"].(map[string]any)
+	if !ok {
+		t.Fatalf("no error object in response (status %d): %v", status, out)
+	}
+
+	data, _ := errObj["data"].(string)
+	if !strings.Contains(data, "8 MiB") || !strings.Contains(data, "media.ingest_url") {
+		t.Fatalf("rejection must carry the ceiling and the alternatives, got: %q", data)
+	}
+
+	if msg, _ := errObj["message"].(string); msg == "Parse error" {
+		t.Fatal("oversized body surfaced as opaque parse error — the pre-fix failure mode")
+	}
+}
+
+func TestMCP_BodyAtCeilingAccepted(t *testing.T) {
+	t.Parallel()
+
+	server, _ := newTestMCP(t)
+
+	ctx := withUser(context.Background(), mustUUID("00000000-0000-0000-0000-000000000010"))
+
+	// A valid JSON-RPC frame padded to just UNDER the ceiling must pass
+	// the transport gate and reach the protocol layer — the response is
+	// a method-not-found for the unknown method, proof the body was read.
+	padding := strings.Repeat(" ", maxBodyBytes-256)
+	body := `{"jsonrpc":"2.0","id":1,"method":"nonexistent.method","params":{}}` + padding
+
+	status, out := postJSON(t, server, ctx, body)
+
+	errObj, ok := out["error"].(map[string]any)
+	if !ok {
+		t.Fatalf("expected protocol-level error for unknown method (status %d): %v", status, out)
+	}
+
+	code, _ := errObj["code"].(float64)
+	if code == -32602 && strings.Contains(fmt.Sprint(errObj["data"]), "too large") {
+		t.Fatal("under-ceiling body rejected as oversized")
+	}
+}

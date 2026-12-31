@@ -145,10 +145,32 @@ export function authWallRedirect(requestedURL: string, finalURL: string): boolea
   }
 
   if (isAuthPath(requested.hostname, requested.pathname)) return false;
-  if (!isAuthPath(final.hostname, final.pathname)) return false;
 
-  // Same URL, no redirect — nothing to flag.
-  if (requested.href === final.href) return false;
+  // The final page is an auth interstitial and the requested page was
+  // not — the two cannot be the same URL, so reaching here means the
+  // navigation was redirected into the wall.
+  return isAuthPath(final.hostname, final.pathname);
+}
 
-  return true;
+// TARGET_NAVIGATION_ERROR matches chromium's net-error strings for
+// failures inherent to the target host rather than the render service —
+// DNS, refused/reset connections, unreachable addresses, certificate
+// validity. Playwright surfaces them inside the goto error message as
+// "net::ERR_*". A target that cannot be navigated says nothing about
+// service health, so the endpoint answers 422 and the failure never
+// feeds the shared circuit.
+const TARGET_NAVIGATION_ERROR = /net::ERR_(NAME_NOT_RESOLVED|CONNECTION_REFUSED|CONNECTION_RESET|CONNECTION_CLOSED|ADDRESS_UNREACHABLE|HOST_UNREACHABLE|NETWORK_UNREACHABLE|CERT_|SSL_|ABORTED|EMPTY_RESPONSE|INVALID_URL)/i;
+
+export function isTargetNavigationError(msg: string): boolean {
+  return TARGET_NAVIGATION_ERROR.test(msg);
+}
+
+// isSelectorWaitTimeout identifies wait_selector timeouts: navigation
+// already SUCCEEDED (the page loaded, the service is provably healthy)
+// and only the caller-requested selector never appeared — a property of
+// the target page's content, never of render-service health. Distinct
+// from goto timeouts, which stay ambiguous (slow target vs constrained
+// service network) and remain conservative circuit-feeding 5xx.
+export function isSelectorWaitTimeout(msg: string): boolean {
+  return /timeout/i.test(msg) && /waiting for (locator|selector)/i.test(msg);
 }
