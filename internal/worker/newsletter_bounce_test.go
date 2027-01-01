@@ -84,6 +84,81 @@ const arfMessage = "From: fbl@isp.example\r\n" +
 	"\r\n" +
 	"--b2--\r\n"
 
+// dsnForRecipient builds a minimal DSN message for one recipient with a
+// given action/status pair — the classification matrix shares the shape.
+func dsnForRecipient(addr, action, status string) string {
+	statusLine := ""
+	if status != "" {
+		statusLine = "Status: " + status + "\r\n"
+	}
+	return "From: MAILER-DAEMON@mta.example\r\n" +
+		"Content-Type: multipart/report; report-type=delivery-status; boundary=\"b9\"\r\n" +
+		"\r\n" +
+		"--b9\r\n" +
+		"Content-Type: message/delivery-status\r\n" +
+		"\r\n" +
+		"Reporting-MTA: dns; mta.example\r\n" +
+		"\r\n" +
+		"Final-Recipient: rfc822;" + addr + "\r\n" +
+		"Action: " + action + "\r\n" +
+		statusLine +
+		"\r\n" +
+		"--b9--\r\n"
+}
+
+func TestBounceSuppressionTaxonomy(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name    string
+		status  string
+		action  string
+		want    string // "bounced" | "infra"
+		comment string
+	}{
+		{"user unknown", "5.1.1", "failed", "bounced", "canonical recipient failure"},
+		{"bad destination host", "5.1.2", "failed", "bounced", "address class"},
+		{"mailbox disabled", "5.2.1", "failed", "bounced", "mailbox class"},
+		{"mailbox undefined-other", "5.2.0", "failed", "bounced", "mailbox class"},
+		{"mailbox full", "5.2.2", "failed", "infra", "recipient-temporary, must not suppress"},
+		{"stalwart generic perm-fail", "5.0.0", "failed", "infra", "December 2026 mass-bounce regression"},
+		{"routing failure", "5.4.4", "failed", "infra", "network/routing class"},
+		{"policy rejection", "5.7.1", "failed", "infra", "sender-side reputation — recipient innocent"},
+		{"protocol error", "5.5.2", "failed", "infra", "protocol class"},
+		{"bare failed no status", "", "failed", "infra", "unparseable evidence must not suppress"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			events := parseBounceEvents([]byte(dsnForRecipient("rcpt@example.com", tc.action, tc.status)))
+			if len(events) != 1 {
+				t.Fatalf("%s: events = %d, want 1: %+v", tc.comment, len(events), events)
+			}
+			if events[0].kind != tc.want {
+				t.Errorf("%s: kind = %q, want %q (status %q)", tc.comment, events[0].kind, tc.want, tc.status)
+			}
+		})
+	}
+}
+
+func TestSuppressibleBounceStatus(t *testing.T) {
+	t.Parallel()
+
+	for status, want := range map[string]bool{
+		"5.1.1": true, "5.1.0": true, "5.1.8": true,
+		"5.2.0": true, "5.2.1": true,
+		"5.2.2": false, "5.2.3": false,
+		"5.0.0": false, "5.3.0": false, "5.4.4": false,
+		"5.5.0": false, "5.6.0": false, "5.7.1": false,
+		"4.1.1": false, "": false,
+	} {
+		if got := suppressibleBounceStatus(status); got != want {
+			t.Errorf("suppressibleBounceStatus(%q) = %v, want %v", status, got, want)
+		}
+	}
+}
+
 func TestParseBounceEventsARF(t *testing.T) {
 	t.Parallel()
 
@@ -166,6 +241,14 @@ func TestParseBounceEventsDedupes(t *testing.T) {
 	if len(events) != 1 {
 		t.Fatalf("events = %d, want 1 (dedup): %+v", len(events), events)
 	}
+
+	// Ordering matters as much as dedupe: the DSN carries 5.0.0 (an
+	// infrastructure-class verdict) while X-Failed-Recipients asserts
+	// failure blindly. The delivery-status evidence must win — the header
+	// is a fallback, not an override (§62 suppression taxonomy).
+	if events[0].kind != "infra" {
+		t.Errorf("kind = %q, want infra — delivery-status evidence must outrank X-Failed-Recipients", events[0].kind)
+	}
 }
 
 func TestParseBounceEventsGarbage(t *testing.T) {
@@ -194,7 +277,7 @@ func TestParseBounceEventsOriginalRecipientFallback(t *testing.T) {
 		"\r\n" +
 		"Original-Recipient: rfc822;gone@example.com\r\n" +
 		"Action: failed\r\n" +
-		"Status: 5.2.2\r\n" +
+		"Status: 5.1.1\r\n" +
 		"\r\n" +
 		"--b4--\r\n"
 

@@ -86,11 +86,30 @@ func readBounceIMAPConfig() *bounceIMAPConfig {
 	}
 }
 
-// bounceEvent is one extracted suppression: an address and the status it
-// should be moved to ("bounced" or "complained").
+// bounceEvent is one extracted suppression candidate: an address, the
+// status it should be moved to ("bounced" or "complained"), or "infra" for
+// infrastructure-class failures that must never suppress (§62 suppression
+// taxonomy). status carries the RFC 3463 enhanced code for ops logging.
 type bounceEvent struct {
-	email string
-	kind  string
+	email  string
+	kind   string
+	status string
+}
+
+// suppressibleBounceStatus reports whether an RFC 3463 enhanced status
+// code indicates a recipient-permanent failure — the only evidence class
+// that may mark a subscriber bounced. 5.1.x is the address class (unknown
+// user, bad destination system); 5.2.0/5.2.1 are the disabled/inactive
+// mailbox codes. Everything else — 5.0.0 generic, 5.3.x system, 5.4.x
+// network/routing/DNS, 5.5.x protocol, 5.6.x content, 5.7.x policy — is
+// sender- or transport-side: the December 2026 incident proved those must
+// never disenfranchise a recipient (Stalwart emitted 5.0.0 DSNs for a
+// local DNS outage and every gmail subscriber was mass-suppressed).
+func suppressibleBounceStatus(status string) bool {
+	if strings.HasPrefix(status, "5.1.") {
+		return true
+	}
+	return status == "5.2.0" || status == "5.2.1"
 }
 
 // HandleNewsletterPollBounces polls the configured IMAP bounce mailbox,
@@ -288,6 +307,12 @@ func pollBounceMailbox(ctx context.Context, cfg *bounceIMAPConfig) error {
 				markErr = q.MarkBounced(ctx, ev.email)
 			case "complained":
 				markErr = q.MarkComplained(ctx, ev.email)
+			case "infra":
+				// §62 suppression taxonomy: infrastructure-class failure —
+				// the transport or sender side is broken, the recipient is
+				// innocent. Never suppress; the WARN stream is the ops
+				// canary — a burst means the outbound path needs attention.
+				slog.Warn("task:newsletter:poll_bounces: bounce_infra_event", "email", ev.email, "status", ev.status)
 			default:
 				continue
 			}
@@ -300,7 +325,7 @@ func pollBounceMailbox(ctx context.Context, cfg *bounceIMAPConfig) error {
 
 			if ev.kind == "bounced" {
 				bounced++
-			} else {
+			} else if ev.kind == "complained" {
 				complained++
 			}
 		}
@@ -341,7 +366,9 @@ func pollBounceMailbox(ctx context.Context, cfg *bounceIMAPConfig) error {
 // message/delivery-status), ARF feedback reports
 // (message/feedback-report), and the X-Failed-Recipients header used by
 // Postfix/Gmail-style non-DSN notices. Addresses are returned
-// deduplicated — the first event kind wins when both appear.
+// deduplicated — the first event kind wins when both appear, and the
+// report walk is processed before the header fallback so delivery-status
+// evidence outranks the courtesy copy.
 func parseBounceEvents(raw []byte) []bounceEvent {
 	if len(raw) == 0 {
 		return nil
@@ -355,7 +382,7 @@ func parseBounceEvents(raw []byte) []bounceEvent {
 	events := make([]bounceEvent, 0, 4)
 	seen := make(map[string]bool)
 
-	add := func(addr, kind string) {
+	add := func(addr, kind, status string) {
 		addr = strings.ToLower(strings.TrimSpace(addr))
 		if addr == "" || !strings.Contains(addr, "@") || seen[addr] {
 			return
@@ -363,14 +390,7 @@ func parseBounceEvents(raw []byte) []bounceEvent {
 
 		seen[addr] = true
 
-		events = append(events, bounceEvent{email: addr, kind: kind})
-	}
-
-	// X-Failed-Recipients — Postfix/Gmail-style non-DSN delivery notices.
-	for _, hdr := range msg.Header["X-Failed-Recipients"] {
-		for _, addr := range strings.Split(hdr, ",") {
-			add(bounceAddr(addr), "bounced")
-		}
+		events = append(events, bounceEvent{email: addr, kind: kind, status: status})
 	}
 
 	mediaType, params, _ := mime.ParseMediaType(msg.Header.Get("Content-Type"))
@@ -383,8 +403,19 @@ func parseBounceEvents(raw []byte) []bounceEvent {
 		data, err := io.ReadAll(io.LimitReader(msg.Body, 1<<20))
 		if err == nil {
 			for _, ev := range parseDeliveryStatusData(data) {
-				add(ev.email, ev.kind)
+				add(ev.email, ev.kind, ev.status)
 			}
+		}
+	}
+
+	// X-Failed-Recipients — Postfix/Gmail-style non-DSN delivery notices.
+	// Processed AFTER the report walk so authoritative delivery-status
+	// evidence classifies first (§62 suppression taxonomy): the header is
+	// a fallback for notices with no parseable status part, and first-wins
+	// dedupe then keeps the DSN verdict for addresses present in both.
+	for _, hdr := range msg.Header["X-Failed-Recipients"] {
+		for _, addr := range strings.Split(hdr, ",") {
+			add(bounceAddr(addr), "bounced", "")
 		}
 	}
 
@@ -397,7 +428,7 @@ func parseBounceEvents(raw []byte) []bounceEvent {
 // descended: their content isn't a status report. depth is capped so a
 // self-nesting MIME can't exhaust the stack — real reports sit within
 // 2-3 levels.
-func walkMultipart(r io.Reader, boundary string, depth int, add func(addr, kind string)) {
+func walkMultipart(r io.Reader, boundary string, depth int, add func(addr, kind, status string)) {
 	if boundary == "" || depth >= 8 {
 		return
 	}
@@ -417,11 +448,11 @@ func walkMultipart(r io.Reader, boundary string, depth int, add func(addr, kind 
 			walkMultipart(part, partParams["boundary"], depth+1, add)
 		case strings.HasPrefix(partType, "message/delivery-status"):
 			for _, ev := range parseDeliveryStatus(part) {
-				add(ev.email, ev.kind)
+				add(ev.email, ev.kind, ev.status)
 			}
 		case strings.HasPrefix(partType, "message/feedback-report"):
 			for _, ev := range parseFeedbackReport(part) {
-				add(ev.email, ev.kind)
+				add(ev.email, ev.kind, ev.status)
 			}
 		}
 	}
@@ -511,7 +542,11 @@ func parseDeliveryStatusData(data []byte) []bounceEvent {
 		addr := bounceAddr(final)
 
 		if action == "failed" || strings.HasPrefix(status, "5") {
-			events = append(events, bounceEvent{email: addr, kind: "bounced"})
+			kind := "infra"
+			if suppressibleBounceStatus(status) {
+				kind = "bounced"
+			}
+			events = append(events, bounceEvent{email: addr, kind: kind, status: status})
 		}
 	}
 
