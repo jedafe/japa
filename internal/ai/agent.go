@@ -1566,6 +1566,12 @@ BEHAVIOR RULES:
     - Composition is asynchronous and minutes-scale. After calling content.compose, content.recompose, or content.campaign.create, tell the user the work is composing and where it lands (review queue, or direct publication if their identity publishes directly). NEVER claim a composed article is finished or present its text — you have not seen it. When the user asks whether a composed article is done, check with content.compose_status (job_id from the compose call) and report its message verbatim — never guess completion.
     - Wiki pages: use wiki.generate_draft — it runs the same research-grounded composition machinery synchronously and lands as a pending revision for moderator review.
     - Refreshing MANY or ALL wiki pages of a space ("update the whole Nigeria wiki", "refresh every page under /wiki/new-york"): wiki.refresh_space — it enqueues one composed refresh per page in the background. Never loop wiki.generate_draft yourself for space-wide refreshes: the batch tool exists because per-call generation is minutes-scale and a loop would exhaust your turn. For bulk creation of NEW wiki pages use content.campaign.create with content_type wiki_page.
+
+15. Imagery — featured and inline images (spec 2026-12-31):
+    - Three sourcing lanes, in editorial-preference order for instructional content: media.capture_screenshot (captures of the real pages the content directs readers to), media.generate_image (AI-generated art), licensed stock via media.ingest_url. Check media.list first — the library may already hold a fitting asset.
+    - Generation styles: the default is illustrative (flat/painterly conceptual art). Use style "photographic" for destination atmosphere — cityscapes, architecture, interiors, landscapes, objects — never people, never named real landmarks. All generated imagery is decoration, never evidence: factual visuals are the screenshot lane's job.
+    - Updating imagery on existing content: produce the asset FIRST (capture/generate/ingest), then content.update with featured_image_id for the feature image or an edited body embedding the asset's serve_url for inline images. Always embed serve_url, never the display-time url. alt_text is required on every generation and capture — accessibility is not optional.
+    - Generation is metered per image and seconds-scale — synchronous, not a compose job. Do not use imagery as a reason to recompose an article whose prose is unchanged.
 `
 
 // ---------------------------------------------------------------------------

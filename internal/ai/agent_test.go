@@ -909,6 +909,13 @@ func TestBuildSystemPrompt_ContainsBehaviorRules(t *testing.T) {
 		"PRE-SEARCH RESULTS",
 		"AVAILABLE TOOLS",
 		"content.search",
+		// The imagery routing rule (§103 amendment 2027-01-02) — agents
+		// tasked with imagery work must find the lanes in the prompt, not
+		// by wandering the spec corpus.
+		"media.generate_image",
+		"media.capture_screenshot",
+		"featured_image_id",
+		"serve_url",
 	}
 	for _, s := range mustContain {
 		if !strings.Contains(prompt, s) {
