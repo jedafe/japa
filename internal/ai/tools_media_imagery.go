@@ -225,6 +225,7 @@ type mediaGenerateImageArgs struct {
 	Prompt  string  `json:"prompt"`
 	AltText string  `json:"alt_text"`
 	Caption *string `json:"caption,omitempty"`
+	Style   string  `json:"style,omitempty"`
 	Size    string  `json:"size,omitempty"`
 	Quality string  `json:"quality,omitempty"`
 	Count   int     `json:"count,omitempty"`
@@ -249,8 +250,13 @@ func MediaGenerateImageHandler(deps *ToolDeps) ToolHandler {
 			return fail, nil
 		}
 
+		style, ok := NormalizeImageStyle(a.Style)
+		if !ok {
+			return errorToolResultWriteFree("invalid_arguments", "style must be \"illustrative\" or \"photographic\" — illustrative renders flat/painterly conceptual art; photographic renders photorealistic atmosphere (cityscapes, architecture, objects — never people, never named real landmarks)"), nil
+		}
+
 		result, err := deps.ImageGeneration.DispatchImage(ctx, ImageGenerationRequest{
-			Prompt:  WrapEditorialImagePrompt(strings.TrimSpace(a.Prompt)),
+			Prompt:  WrapEditorialImagePrompt(strings.TrimSpace(a.Prompt), style),
 			Size:    a.Size,
 			Quality: a.Quality,
 			Count:   count,
@@ -276,9 +282,9 @@ func MediaGenerateImageHandler(deps *ToolDeps) ToolHandler {
 		// Meter immediately after successful dispatch, before ingestion:
 		// the billable unit is generation, and ingestion outcomes must
 		// never unmeter spend that already happened (spec §6.2 amendment).
-		costUSD := meterGeneratedImages(ctx, deps, userID, result, size, quality, len(result.Images))
+		costUSD := meterGeneratedImages(ctx, deps, userID, result, size, quality, style, len(result.Images))
 
-		entries, ingestFail := ingestGeneratedImages(ctx, deps, userID, result, strings.TrimSpace(a.Prompt), size, quality)
+		entries, ingestFail := ingestGeneratedImages(ctx, deps, userID, result, strings.TrimSpace(a.Prompt), size, quality, style)
 		if ingestFail != nil {
 			return ingestFail, nil
 		}
@@ -341,7 +347,7 @@ type generatedImageEntry struct {
 // first insert: metering already recorded the generation spend before
 // ingestion began, so the call is never mutation-free and the idempotency
 // key must stay cached against a double-billing retry (§103 step 4).
-func ingestGeneratedImages(ctx context.Context, deps *ToolDeps, userID pgtype.UUID, result ImageGenerationResult, promptText, size, quality string) ([]generatedImageEntry, *ToolResult) {
+func ingestGeneratedImages(ctx context.Context, deps *ToolDeps, userID pgtype.UUID, result ImageGenerationResult, promptText, size, quality, style string) ([]generatedImageEntry, *ToolResult) {
 	entries := make([]generatedImageEntry, 0, len(result.Images))
 
 	for i, img := range result.Images {
@@ -350,6 +356,7 @@ func ingestGeneratedImages(ctx context.Context, deps *ToolDeps, userID pgtype.UU
 			imgToolKeyProvider: result.Provider,
 			imgToolKeyModel:    result.Model,
 			imgToolKeyPrompt:   promptText,
+			"style":            style,
 			"size":             size,
 			"quality":          quality,
 			"generated_at":     nowUTCString(),
@@ -420,13 +427,14 @@ func ingestionFailureResult(code, msg string, entries []generatedImageEntry) *To
 // meterGeneratedImages records the successful generation's spend: per-image
 // cost with zero token counts and parameters in meta, plus the unified
 // daily cost accumulator.
-func meterGeneratedImages(ctx context.Context, deps *ToolDeps, userID pgtype.UUID, result ImageGenerationResult, size, quality string, count int) float64 {
+func meterGeneratedImages(ctx context.Context, deps *ToolDeps, userID pgtype.UUID, result ImageGenerationResult, size, quality, style string, count int) float64 {
 	costUSD := deps.ImageGeneration.EstimateImageCost(ctx, result.Provider, result.Model, size, quality, count)
 
 	meta, _ := json.Marshal(map[string]any{
 		"size":          size,
 		"quality":       quality,
 		imgToolKeyCount: count,
+		"style":         style,
 	})
 	deps.ImageGeneration.RecordImageUsage(ctx, userID, result.Provider, result.Model, "media.generate_image", costUSD, meta)
 	deps.ImageGeneration.RecordImageCost(ctx, userID, costUSD)

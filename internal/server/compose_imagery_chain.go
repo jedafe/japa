@@ -311,6 +311,7 @@ type composeGeneratedImageProvider struct {
 	}
 	costs     *ai.CostEstimator
 	flagCheck func(ctx context.Context) bool
+	settings  composerImagerySettings
 }
 
 // composeGeneratedImageSize / composeGeneratedImageQuality pin the
@@ -345,8 +346,10 @@ func (p *composeGeneratedImageProvider) ComposeImages(ctx context.Context, req p
 		return nil, nil
 	}
 
+	style := p.styleFor(ctx, req.EntityType)
+
 	result, err := p.dispatcher.DispatchImage(ctx, ai.ImageGenerationRequest{
-		Prompt:  ai.WrapEditorialImagePrompt(subject),
+		Prompt:  ai.WrapEditorialImagePrompt(subject, style),
 		Size:    composeGeneratedImageSize,
 		Quality: composeGeneratedImageQuality,
 		Count:   want,
@@ -356,11 +359,11 @@ func (p *composeGeneratedImageProvider) ComposeImages(ctx context.Context, req p
 		return nil, nil // degrade — never fail the leg hard
 	}
 
-	images := p.ingestGeneratedImages(ctx, result, subject, req)
+	images := p.ingestGeneratedImages(ctx, result, subject, style, req)
 	// The billable unit is generation, not ingestion — metering counts the
 	// images the provider produced even when ingestion loses some (spec
 	// §6.2 amendment).
-	p.meterGeneration(ctx, result, len(result.Images))
+	p.meterGeneration(ctx, result, style, len(result.Images))
 
 	return images, nil
 }
@@ -368,11 +371,11 @@ func (p *composeGeneratedImageProvider) ComposeImages(ctx context.Context, req p
 // ingestGeneratedImages stores each generation with its provenance and
 // returns the compose-ready assets. Ingestion failures skip their image —
 // the leg degrades rather than failing.
-func (p *composeGeneratedImageProvider) ingestGeneratedImages(ctx context.Context, result ai.ImageGenerationResult, subject string, req promoter.ComposeImageRequest) []promoter.ComposeImage {
+func (p *composeGeneratedImageProvider) ingestGeneratedImages(ctx context.Context, result ai.ImageGenerationResult, subject, style string, req promoter.ComposeImageRequest) []promoter.ComposeImage {
 	images := make([]promoter.ComposeImage, 0, len(result.Images))
 
 	for _, generated := range result.Images {
-		provenance := generatedImageProvenance(result, subject, composeGeneratedImageSize, composeGeneratedImageQuality)
+		provenance := generatedImageProvenance(result, subject, composeGeneratedImageSize, composeGeneratedImageQuality, style)
 
 		mediaID, _, err := p.media.StoreFromBytesWithProvenance(ctx, p.uploaderID, generated.PNGBytes, "ai-illustration.png", nil, media.IngestionSystem, provenance)
 		if err != nil {
@@ -401,12 +404,47 @@ func (p *composeGeneratedImageProvider) ingestGeneratedImages(ctx context.Contex
 	return images
 }
 
+// styleFor resolves the rendering style for an entity type through
+// ai.image_generation.compose_styles (spec §6.6) — operator configuration,
+// never pipeline inference. Unmapped types, an absent/unparsable setting,
+// and invalid style values all resolve to the illustrative default with
+// the same degrade-and-warn posture as compose.imagery_chain.
+func (p *composeGeneratedImageProvider) styleFor(ctx context.Context, entityType string) string {
+	if p.settings == nil {
+		return ai.ImageStyleIllustrative
+	}
+
+	raw := strings.TrimSpace(p.settings.GetStringOr(ctx, "ai.image_generation.compose_styles", ""))
+	if raw == "" {
+		return ai.ImageStyleIllustrative
+	}
+
+	var styles map[string]string
+	if err := json.Unmarshal([]byte(raw), &styles); err != nil {
+		slog.Warn("composer imagery: ai.image_generation.compose_styles unparsable — using illustrative", "error", err)
+		return ai.ImageStyleIllustrative
+	}
+
+	configured, ok := styles[entityType]
+	if !ok {
+		return ai.ImageStyleIllustrative
+	}
+
+	style, valid := ai.NormalizeImageStyle(configured)
+	if !valid {
+		slog.Warn("composer imagery: compose_styles entry has invalid style — using illustrative", "entity_type", entityType, "configured", configured)
+		return ai.ImageStyleIllustrative
+	}
+
+	return style
+}
+
 // meterGeneration records the pipeline spend once per successful dispatch —
 // per-image pricing times the images actually produced, zero tokens,
 // parameters in meta (spec §6.2/§4). Pipeline spend carries no user
 // attribution; metering errors are logged and swallowed exactly like
 // text-pipeline usage recording.
-func (p *composeGeneratedImageProvider) meterGeneration(ctx context.Context, result ai.ImageGenerationResult, count int) {
+func (p *composeGeneratedImageProvider) meterGeneration(ctx context.Context, result ai.ImageGenerationResult, style string, count int) {
 	if count == 0 || p.usage == nil || p.costs == nil {
 		return
 	}
@@ -416,6 +454,7 @@ func (p *composeGeneratedImageProvider) meterGeneration(ctx context.Context, res
 		imageryMetaKeySize:    composeGeneratedImageSize,
 		imageryMetaKeyQuality: composeGeneratedImageQuality,
 		imageryMetaKeyCount:   count,
+		"style":              style,
 	})
 
 	if err := p.usage.RecordAIUsageMeta(ctx, pgtype.UUID{}, result.Provider, result.Model, "image_generation", "composer", 0, 0, 0, cost, meta); err != nil {
@@ -466,12 +505,13 @@ func composeGeneratedAlt(req promoter.ComposeImageRequest) string {
 // subject — the wrapper is constant platform policy and storing it on
 // every row would be noise; revised_prompt carries whatever the provider
 // actually expanded.
-func generatedImageProvenance(result ai.ImageGenerationResult, subject, size, quality string) json.RawMessage {
+func generatedImageProvenance(result ai.ImageGenerationResult, subject, size, quality, style string) json.RawMessage {
 	prov := map[string]any{
 		"kind":                imageryLegGenerated,
 		"provider":            result.Provider,
 		"model":               result.Model,
 		imageryMetaKeyPrompt:  subject,
+		"style":               style,
 		imageryMetaKeySize:    size,
 		imageryMetaKeyQuality: quality,
 		"generated_at":        time.Now().UTC().Format(time.RFC3339),
@@ -534,6 +574,7 @@ func composeImageryProvider(deps composeImageryDeps) promoter.ComposeImageProvid
 			uploaderID: deps.uploaderID,
 			usage:      deps.usage,
 			costs:      deps.costs,
+			settings:   deps.settings,
 			flagCheck: func(ctx context.Context) bool {
 				if deps.flags == nil {
 					return false

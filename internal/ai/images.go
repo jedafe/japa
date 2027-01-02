@@ -483,13 +483,57 @@ func isImageClientError(err error) bool {
 	return statusErr.Status == http.StatusBadRequest || statusErr.Status == http.StatusUnprocessableEntity
 }
 
-// WrapEditorialImagePrompt applies the non-overridable platform editorial
-// constraints to every member-facing or pipeline image-generation prompt
-// (spec 2026-12-31-content-imagery §6.4/§3.2): illustrative style, never
-// evidentiary. The wrapper is platform policy applied server-side — callers
-// supply only the subject.
-func WrapEditorialImagePrompt(subject string) string {
-	return `Editorial illustration for a relocation-and-immigration knowledge
+// Editorial image-generation styles (spec 2026-12-31-content-imagery
+// §6.4). Style selects the rendering directive only — it never relaxes a
+// subject prohibition, and the prohibitions are absolute across both
+// styles.
+const (
+	// ImageStyleIllustrative is the default everywhere: flat/painterly
+	// conceptual editorial art.
+	ImageStyleIllustrative = "illustrative"
+
+	// ImageStylePhotographic renders photorealistic documentary-style
+	// atmosphere — cityscapes, architecture, interiors, landscapes,
+	// objects, textures. The people prohibition is absolute in this
+	// style (any photographic human is photorealistic by construction),
+	// and named real landmarks are forbidden because a generated image
+	// of a real place is a false visual claim about that place.
+	ImageStylePhotographic = "photographic"
+)
+
+// NormalizeImageStyle validates a caller-supplied style value. Empty
+// resolves to the illustrative default; anything outside the valid set
+// is rejected — never silently coerced (spec §6.4).
+func NormalizeImageStyle(raw string) (string, bool) {
+	switch strings.TrimSpace(raw) {
+	case "", ImageStyleIllustrative:
+		return ImageStyleIllustrative, true
+	case ImageStylePhotographic:
+		return ImageStylePhotographic, true
+	}
+
+	return "", false
+}
+
+// editorialPhotographicPromptWrapper is the photographic-style wrapper
+// verbatim from spec §6.4 — platform policy constant.
+const editorialPhotographicPromptWrapper = `Editorial photograph for a relocation-and-immigration knowledge platform.
+Photorealistic documentary editorial photography — natural light,
+realistic texture and depth of field, generic atmospheric scene. STRICT
+CONSTRAINTS: no people whatsoever — no faces, bodies, silhouettes,
+crowds, or body parts; no specific named landmarks, buildings, campuses,
+or addresses — a generic evocative scene, never a depiction of a real
+identifiable place; no government emblems, crests, flags, official seals,
+or logos; no passports, visas, certificates, forms, documents, or
+ID-like artifacts; no user interfaces, screens, or anything resembling a
+real website or app screenshot; no legible text, signage, license plates,
+or branding; no watermarks. Suitable subjects: cityscapes, street scenes,
+architecture, interiors, landscapes, objects, food, textures. Subject:
+`
+
+// editorialIllustrativePromptWrapper is the illustrative-style wrapper
+// verbatim from spec §6.4 — platform policy constant.
+const editorialIllustrativePromptWrapper = `Editorial illustration for a relocation-and-immigration knowledge
 platform. Flat or painterly illustrative style. STRICT CONSTRAINTS:
 no photorealistic people and no identifiable faces; no government
 emblems, crests, flags-as-credentials, or official logos; no passports,
@@ -497,5 +541,20 @@ visas, certificates, forms, documents, or ID-like artifacts; no user
 interfaces, screens, or anything resembling a real website or app
 screenshot; no watermarks or embedded text unless the prompt explicitly
 asks for a typographic poster. Subject:
-` + subject
+`
+
+// WrapEditorialImagePrompt applies the non-overridable platform editorial
+// constraints to every member-facing or pipeline image-generation prompt
+// (spec 2026-12-31-content-imagery §6.4/§3.2): the style directive is
+// selected per call, the subject prohibitions bind both styles, and the
+// wrapper is platform policy applied server-side — callers supply only
+// the subject, never the constraints. Style must be pre-validated through
+// NormalizeImageStyle; an unrecognized value falls back to illustrative
+// because every caller validates at its boundary first.
+func WrapEditorialImagePrompt(subject, style string) string {
+	if style == ImageStylePhotographic {
+		return editorialPhotographicPromptWrapper + subject
+	}
+
+	return editorialIllustrativePromptWrapper + subject
 }

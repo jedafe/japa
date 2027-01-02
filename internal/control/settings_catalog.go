@@ -615,6 +615,7 @@ var settingsCatalog = map[string]settingMeta{
 	"studio.default_persona_id":         {Type: "string", DefaultValue: "", Description: "Pre-selected persona UUID in new-job form.", Panel: "control"},
 	"studio.auto_promote_intel_records": {Type: "bool", DefaultValue: "false", Description: "When true, high-confidence intel_records are automatically promoted to Studio jobs for editorial generation (ADR-076 Amendment 1).", Panel: "control"},
 	"compose.imagery_chain":             {Type: "json", DefaultValue: "", Description: `Composition imagery leg ordering per entity type (spec 2026-12-31 §8.1). JSON map of entity type → ordered legs, e.g. {"guide": ["screenshot","stock","generated"], "default": ["stock"]}. Empty uses the built-in defaults (screenshot-first for instructional types).`, Panel: "control"},
+	"ai.image_generation.compose_styles": {Type: "json", DefaultValue: "", Description: `Per-entity-type generation style for the composer generated leg (spec 2026-12-31 §6.6). JSON map of entity type → "illustrative"|"photographic", e.g. {"wiki_page": "photographic"}. Empty/unmapped types render illustrative. Photographic is atmosphere-only — never people, never named landmarks (§3.2).`, Panel: "control"},
 
 	// Participation Orchestration (§76, ADR-077)
 	"participation.enabled":              {Type: "bool", DefaultValue: "true", Description: "Global kill-switch for all persona activity.", Panel: "control"},

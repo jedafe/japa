@@ -116,3 +116,81 @@ func TestDispatchImageSkipsIncapableProviders(t *testing.T) {
 		t.Fatalf("wrong provider: %s", result.Provider)
 	}
 }
+
+func TestNormalizeImageStyle(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		raw   string
+		want  string
+		valid bool
+	}{
+		{"", ImageStyleIllustrative, true},
+		{"illustrative", ImageStyleIllustrative, true},
+		{"photographic", ImageStylePhotographic, true},
+		{"cinematic", "", false},
+		{"photo", "", false},
+		{"PHOTOGRAPHIC", "", false}, // style values are exact — never coerced
+	}
+
+	for _, tc := range cases {
+		got, valid := NormalizeImageStyle(tc.raw)
+		if got != tc.want || valid != tc.valid {
+			t.Fatalf("NormalizeImageStyle(%q) = (%q, %v), want (%q, %v)", tc.raw, got, valid, tc.want, tc.valid)
+		}
+	}
+}
+
+func TestWrapEditorialImagePromptIllustrativeDefault(t *testing.T) {
+	t.Parallel()
+
+	wrapped := WrapEditorialImagePrompt("a lighthouse at dusk", ImageStyleIllustrative)
+
+	if !strings.Contains(wrapped, "Flat or painterly illustrative style") {
+		t.Fatalf("illustrative directive missing: %s", wrapped)
+	}
+
+	if !strings.Contains(wrapped, "a lighthouse at dusk") {
+		t.Fatal("subject not appended")
+	}
+}
+
+func TestWrapEditorialImagePromptPhotographic(t *testing.T) {
+	t.Parallel()
+
+	wrapped := WrapEditorialImagePrompt("a coastal city hillside at golden hour", ImageStylePhotographic)
+
+	// The photographic directive, and the tightening that makes the style
+	// honest: people are absolutely forbidden (any photographic human is
+	// photorealistic by construction) and named real landmarks are
+	// forbidden (a generated depiction of a real place is a false visual
+	// claim) — spec §6.4/§3.2.
+	for _, required := range []string{
+		"Photorealistic documentary editorial photography",
+		"no people whatsoever",
+		"no specific named landmarks",
+		"a coastal city hillside at golden hour",
+	} {
+		if !strings.Contains(wrapped, required) {
+			t.Fatalf("photographic wrapper missing %q:\n%s", required, wrapped)
+		}
+	}
+
+	if strings.Contains(wrapped, "Flat or painterly") {
+		t.Fatal("photographic wrapper must not carry the illustrative directive")
+	}
+}
+
+func TestWrapEditorialImagePromptUnknownStyleFallsBackToIllustrative(t *testing.T) {
+	t.Parallel()
+
+	// Every caller validates through NormalizeImageStyle at its boundary,
+	// but the wrapper itself never produces an unwrapped prompt — an
+	// unrecognized value renders illustrative rather than skipping the
+	// constraints.
+	wrapped := WrapEditorialImagePrompt("subject", "bogus")
+
+	if !strings.Contains(wrapped, "STRICT CONSTRAINTS") || !strings.Contains(wrapped, "Flat or painterly") {
+		t.Fatalf("unknown style did not fall back to the illustrative wrapper: %s", wrapped)
+	}
+}

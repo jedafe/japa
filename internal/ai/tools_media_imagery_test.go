@@ -31,6 +31,7 @@ type stubImageGeneration struct {
 	recordedCost  float64
 	usageRows     int
 	costPerImage  float64
+	lastUsageMeta json.RawMessage
 }
 
 func (s *stubImageGeneration) DispatchImage(_ context.Context, req ImageGenerationRequest) (ImageGenerationResult, error) {
@@ -52,8 +53,9 @@ func (s *stubImageGeneration) EstimateImageCost(_ context.Context, _, _, _, _ st
 	return s.costPerImage * float64(count)
 }
 
-func (s *stubImageGeneration) RecordImageUsage(_ context.Context, _ pgtype.UUID, _, _, _ string, _ float64, _ json.RawMessage) {
+func (s *stubImageGeneration) RecordImageUsage(_ context.Context, _ pgtype.UUID, _, _, _ string, _ float64, meta json.RawMessage) {
 	s.usageRows++
+	s.lastUsageMeta = meta
 }
 
 func (s *stubImageGeneration) CheckImageCostBudget(_ context.Context, _ pgtype.UUID) error {
@@ -751,5 +753,108 @@ func TestScreenshotCaptureErrorResultIngestionFailureStaysCached(t *testing.T) {
 	res2 := screenshotCaptureErrorResult(captureErr)
 	if !res2.ReleaseOperationKey {
 		t.Fatal("capture-phase failure is mutation-free — the key must release for retry")
+	}
+}
+
+func TestMediaGenerateImageRejectsUnknownStyle(t *testing.T) {
+	t.Parallel()
+
+	deps, _ := imageryTestDeps()
+	genSvc := &stubImageGeneration{enabled: true, result: generationResult(), costPerImage: 0.04}
+	deps.ImageGeneration = genSvc
+
+	handler := MediaGenerateImageHandler(deps)
+
+	res, err := handler(context.Background(), json.RawMessage(`{"prompt":"a harbor","alt_text":"A harbor","style":"cinematic"}`), userUUID())
+	if err != nil {
+		t.Fatalf("handler error: %v", err)
+	}
+
+	if res.Status != ToolCallStatusError {
+		t.Fatalf("expected error result, got: %v", res.Status)
+	}
+
+	if !strings.Contains(res.Content, "invalid_arguments") || !strings.Contains(res.Content, "illustrative") {
+		t.Fatalf("error should name the valid style set: %s", res.Content)
+	}
+
+	// The rejection is pre-dispatch — no spend, no generation.
+	if genSvc.dispatchCalls != 0 {
+		t.Fatalf("invalid style must never reach dispatch, got %d calls", genSvc.dispatchCalls)
+	}
+}
+
+func TestMediaGenerateImagePhotographicStyle(t *testing.T) {
+	t.Parallel()
+
+	deps, svc := imageryTestDeps()
+	genSvc := &stubImageGeneration{enabled: true, result: generationResult(), costPerImage: 0.04}
+	deps.ImageGeneration = genSvc
+
+	handler := MediaGenerateImageHandler(deps)
+
+	res, err := handler(context.Background(), json.RawMessage(`{"prompt":"a hillside coastal city at golden hour","alt_text":"Photograph-style hillside coastal city","style":"photographic"}`), userUUID())
+	if err != nil {
+		t.Fatalf("handler error: %v", err)
+	}
+
+	if res.Status == ToolCallStatusError {
+		t.Fatalf("unexpected error result: %v", res)
+	}
+
+	// The photographic wrapper, not the illustrative one.
+	if !strings.Contains(genSvc.lastRequest.Prompt, "Photorealistic documentary editorial photography") {
+		t.Fatalf("photographic wrapper not applied: %s", genSvc.lastRequest.Prompt)
+	}
+
+	if strings.Contains(genSvc.lastRequest.Prompt, "Flat or painterly") {
+		t.Fatal("photographic dispatch must not carry the illustrative directive")
+	}
+
+	// Provenance records the selected style (spec §4 amendment).
+	var prov map[string]any
+	if err := json.Unmarshal(svc.storedProvenance, &prov); err != nil {
+		t.Fatalf("provenance unparseable: %v", err)
+	}
+
+	if prov["style"] != "photographic" {
+		t.Fatalf("provenance missing style: %v", prov)
+	}
+
+	// Metering meta carries the generation parameters including style.
+	if !strings.Contains(string(genSvc.lastUsageMeta), `"style":"photographic"`) {
+		t.Fatalf("usage meta missing style: %s", genSvc.lastUsageMeta)
+	}
+}
+
+func TestMediaGenerateImageDefaultStyleIsIllustrative(t *testing.T) {
+	t.Parallel()
+
+	deps, svc := imageryTestDeps()
+	genSvc := &stubImageGeneration{enabled: true, result: generationResult(), costPerImage: 0.04}
+	deps.ImageGeneration = genSvc
+
+	handler := MediaGenerateImageHandler(deps)
+
+	res, err := handler(context.Background(), json.RawMessage(`{"prompt":"a compass on a map","alt_text":"Illustration of a compass"}`), userUUID())
+	if err != nil {
+		t.Fatalf("handler error: %v", err)
+	}
+
+	if res.Status == ToolCallStatusError {
+		t.Fatalf("unexpected error result: %v", res)
+	}
+
+	if !strings.Contains(genSvc.lastRequest.Prompt, "Flat or painterly") {
+		t.Fatalf("default style should render the illustrative wrapper: %s", genSvc.lastRequest.Prompt)
+	}
+
+	var prov map[string]any
+	if err := json.Unmarshal(svc.storedProvenance, &prov); err != nil {
+		t.Fatalf("provenance unparseable: %v", err)
+	}
+
+	if prov["style"] != "illustrative" {
+		t.Fatalf("default provenance style should be illustrative: %v", prov)
 	}
 }

@@ -255,3 +255,66 @@ func TestTruncateAltTextRuneSafety(t *testing.T) {
 		t.Fatalf("truncation exceeded limit: %d runes in %q", runeCount, out)
 	}
 }
+
+func TestComposeGeneratedStyleForResolution(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name       string
+		settings   composerImagerySettings
+		entityType string
+		want       string
+	}{
+		{
+			name:       "nil settings resolve illustrative",
+			settings:   nil,
+			entityType: "wiki_page",
+			want:       "illustrative",
+		},
+		{
+			name:       "absent setting resolves illustrative",
+			settings:   stubSettings{},
+			entityType: "wiki_page",
+			want:       "illustrative",
+		},
+		{
+			name:       "mapped photographic type resolves photographic",
+			settings:   stubSettings{"ai.image_generation.compose_styles": `{"wiki_page":"photographic"}`},
+			entityType: "wiki_page",
+			want:       "photographic",
+		},
+		{
+			name:       "unmapped type stays illustrative beside a mapping",
+			settings:   stubSettings{"ai.image_generation.compose_styles": `{"wiki_page":"photographic"}`},
+			entityType: "guide",
+			want:       "illustrative",
+		},
+		{
+			name:       "explicit illustrative mapping resolves illustrative",
+			settings:   stubSettings{"ai.image_generation.compose_styles": `{"guide":"illustrative","wiki_page":"photographic"}`},
+			entityType: "guide",
+			want:       "illustrative",
+		},
+		{
+			name:       "invalid style value degrades to illustrative",
+			settings:   stubSettings{"ai.image_generation.compose_styles": `{"wiki_page":"cinematic"}`},
+			entityType: "wiki_page",
+			want:       "illustrative",
+		},
+		{
+			name:       "unparsable setting degrades to illustrative",
+			settings:   stubSettings{"ai.image_generation.compose_styles": `not json`},
+			entityType: "wiki_page",
+			want:       "illustrative",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			provider := &composeGeneratedImageProvider{settings: tc.settings}
+			if got := provider.styleFor(context.Background(), tc.entityType); got != tc.want {
+				t.Fatalf("styleFor(%q) = %q, want %q", tc.entityType, got, tc.want)
+			}
+		})
+	}
+}
