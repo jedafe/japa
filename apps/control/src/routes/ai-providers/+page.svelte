@@ -92,6 +92,8 @@
 		claudecli: { label: t('ai_providers.type_claudecli', 'Claude Code CLI (subscription)'), baseUrlHint: 'Leave empty — no endpoint, no API key: turns execute on the service user\'s claude.ai subscription login. Requires claude binary on the API host + agent.cli.* settings (spec 2026-12-21)', modelHint: 'claude-code, claude-code-sonnet, claude-code-opus, claude-code-haiku' },
 		codexcli: { label: t('ai_providers.type_codexcli', 'Codex CLI (ChatGPT subscription)'), baseUrlHint: 'Leave empty — turns execute on the service user\'s ChatGPT login via the codex binary. Requires ~/.codex/config.toml with mcp_servers.japaconnect (spec 2026-12-21-multi)', modelHint: 'codex-cli' },
 		devincli: { label: t('ai_providers.type_devincli', 'Devin CLI (Devin account)'), baseUrlHint: 'Leave empty — turns execute on the service user\'s Devin login via the devin binary. Requires ~/.config/devin/mcp_config.json + permissions.allow mcp__japaconnect__* in config.json — MCP calls are rejected without it. Per-conversation continuity via cwd-scoped `-c` chains (spec 2026-12-21-multi)', modelHint: 'devin-cli' },
+		'openai-images': { label: t('ai_providers.type_openai_images', 'OpenAI Images (metered)'), baseUrlHint: 'https://api.openai.com/v1 — image_generation category only (spec 2026-12-31 §6)', modelHint: 'gpt-image-2.5-sunburst, gpt-image-2.6-sunburst' },
+		'cloudflare-images': { label: t('ai_providers.type_cloudflare_images', 'Cloudflare Workers AI (FLUX)'), baseUrlHint: 'REQUIRED: https://api.cloudflare.com/client/v4/accounts/{account_id} — no default exists. Free tier: 10k neurons/day (~96 klein-4b images)', modelHint: '@cf/black-forest-labs/flux-2-klein-4b' },
 		custom: { label: t('ai_providers.type_custom', 'Custom'), baseUrlHint: 'Any OpenAI-compatible /v1 endpoint' }
 	};
 
@@ -195,7 +197,8 @@ const providerPresets: ProviderPreset[] = [
 		embedding: t('ai_providers.cat_embedding', 'Embedding'),
 		moderation: t('ai_providers.cat_moderation', 'Moderation'),
 		extraction: t('ai_providers.cat_extraction', 'Extraction'),
-		classification: t('ai_providers.cat_classification', 'Classification')
+		classification: t('ai_providers.cat_classification', 'Classification'),
+		image_generation: t('ai_providers.cat_image_generation', 'Image Generation')
 	};
 
 	// Fetch valid provider types and categories from the API (Rule 16).

@@ -527,6 +527,25 @@ func NewProviderFromConfig(cfg ProviderConfig, apiKey string) (Provider, error) 
 		p := NewOpenAIImagesProvider(cfg.Name, apiKey, cfg.BaseURL, cfg.Model)
 
 		return p, nil
+	case CloudflareImagesProviderType:
+		// Cloudflare Workers AI (FLUX family) — the second image-only
+		// backend (spec 2026-12-31 §6.5). Same category restriction as
+		// openai-images. The base URL carries no default: it is the
+		// account-scoped REST base and the account id is not derivable
+		// from the token.
+		if err := validateImageProviderCategories(cfg); err != nil {
+			return nil, err
+		}
+
+		if cfg.BaseURL != "" {
+			if err := validateEndpointAllowHTTP(cfg.BaseURL); err != nil {
+				return nil, fmt.Errorf("ai: invalid base URL for cloudflare-images provider: %w", err)
+			}
+		}
+
+		p := NewCloudflareImagesProvider(cfg.Name, apiKey, cfg.BaseURL, cfg.Model)
+
+		return p, nil
 	case TypeSafeProviderType:
 		// TypeSafe Jev / compatible System One endpoint — typed judgments only,
 		// not generative chat. Base URL defaults to https://api.typesafe.ai and
@@ -710,7 +729,7 @@ func validateSystemOneProviderCategories(cfg ProviderConfig) error {
 // the image_generation category — they cannot serve prompt/chat dispatch
 // and must never be chained into generative categories.
 func validateImageProviderCategories(cfg ProviderConfig) error {
-	if cfg.ProviderType != OpenAIImagesProviderType {
+	if cfg.ProviderType != OpenAIImagesProviderType && cfg.ProviderType != CloudflareImagesProviderType {
 		return nil
 	}
 
@@ -777,6 +796,13 @@ func ValidateProviderConfig(cfg ProviderConfig, apiKey string) error {
 		}
 	}
 
+	// cloudflare-images carries no base URL default — the account-scoped
+	// REST base is unguessable without the account id, and a row saved
+	// without it would load as a permanently-dead provider.
+	if cfg.ProviderType == CloudflareImagesProviderType && strings.TrimSpace(cfg.BaseURL) == "" {
+		return fmt.Errorf("base_url is required for provider_type %q — use the account-scoped REST base https://api.cloudflare.com/client/v4/accounts/{account_id}", cfg.ProviderType)
+	}
+
 	// An empty key loads as a dead provider — LoadAndRegisterProviders
 	// skips apiKey=="" rows and the env chain silently takes over. Keyless
 	// types are exempt: the cli provider authenticates as the service
@@ -807,6 +833,7 @@ func SupportedProviderTypes() []string {
 		DevinCliProviderType,
 		TypeSafeProviderType,
 		OpenAIImagesProviderType,
+		CloudflareImagesProviderType,
 	}
 }
 
