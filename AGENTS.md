@@ -46,6 +46,11 @@ The private registry is the dominant disk consumer on the VPS — it reached 86G
 - **Render is in the pipeline** since 2026-12-31 (`services/render/**` filter): env-agnostic like the api, it promotes by retag — but from `:staging` rather than the sha tag, because render changes rarely and the promote-commit sha tag usually does not exist for it. Deploy webhooks no-op gracefully when the per-environment `COOLIFY_WEBHOOK_RENDER[_STAGING]` secret is unset.
 - Planned but deferred: migrating registry storage to Cloudflare R2 (zero egress — the structural fit for a pull-heavy deploy pipeline, ~$1.30/month at current sizes). With retention in place the pressure is lower but the migration remains the architectural fix.
 
+## Production edge behavior (api.japa.to behind Cloudflare)
+
+- **Cloudflare error 1010 blocks stock bot UA signatures at the edge** — a python `urllib`/`requests` client with the default `Python-urllib/3.x` user agent probing `api.japa.to` (including `/api/v1/mcp`) gets a 403 `error_code 1010` ("blocked based on your browser's signature") before the request ever reaches the API. It looks exactly like an auth failure but is not one — the key was never evaluated. Scripted probes and e2e tests must set a custom `User-Agent` (any non-stock string works). If legitimate MCP client populations ever hit this at scale, the answer is a Cloudflare WAF exception for the API hostname/path — never ask users to weaken the edge globally.
+- Production api containers are named `uyzm7p7h4wziludyzmdv98zb-<timestamp>` (Coolify service id), postgres is `postgres-il5vnpdzh6clq0oc03dopnto` (db `japaconnect`, user `japa`), and boot logs confirm the release sha in the `error tracking initialized release=<sha>` line — check it after every promotion.
+
 ## Mail operations (stalwart / newsletter pipeline)
 
 Production mail is self-hosted Stalwart (`stalwart-vskbbofvjg7ofoxnblrhck6g`, compose in Coolify service `vskbbofvjg7ofoxnblrhck6g`). The December 2026 silent-outage incident produced these hard-won facts — read before touching anything in this pipeline:
