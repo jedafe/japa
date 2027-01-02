@@ -358,7 +358,7 @@ All keys live in Control → Settings (catalog: `internal/control/settings_catal
 | `agent.cli.devin_model` | empty | same |
 | `agent.cli.codex_network_access` | `true` | sandbox network for research |
 | `agent.cli.max_concurrent` | `2` | per kind. Interactive reservation: one-shot turns (extraction/generation) may use at most cap−1 slots, so continuous background load can never starve chat of the last slot. Raise to 3+ if extraction throughput matters more |
-| `agent.cli.turn_timeout_seconds` | `1800` | hard ceiling per turn |
+| `agent.cli.turn_timeout_seconds` | `1800` | hard ceiling per turn. INVARIANT: the §103 agent loop budget (`agent.timeout_seconds`) must EXCEED this value with margin — a CLI turn internalizes the whole agentic workflow (research, tool calls, generation) in one platform-level iteration, so a loop budget below the turn ceiling kills every substantive task mid-turn with a misleading spawn/context error at exactly the deadline. Production runs `agent.timeout_seconds = 2000` (1800 + iteration overhead margin); the §103 default of 60–300s is correct only for metered-API providers whose iterations are seconds each |
 | `agent.cli.knowledge_dir` | `/var/lib/japaconnect/agent-knowledge` | corpus location — deliberately outside the workspace (write-scope isolation); read-only between syncs |
 | `agent.cli.allow_nonproduction` | `false` | escape hatch for the production-only invariant — see below. Enable ONLY for deliberate dev verification |
 | `agent.cli.mcp_url` | empty (= `https://api.japa.to/api/v1/mcp`) | MCP endpoint the devin ACP transport hands each session explicitly; credential is `JC_MCP_API_KEY` |
